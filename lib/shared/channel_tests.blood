@@ -98,6 +98,16 @@ test "releasing a shared request cannot wake an unrelated queue" {
     }
 }
 
+test "a hard drain with an expired deadline still records the timeout during reconnect" {
+    let bus = SharedClient.new(2, 100)?
+    defer release_shared(move bus)
+    broadcast(bus.listeners, Event { kind: .Reconnecting })
+    provide { std.sys.Clock.Live } {
+        assert (try bus.drain_and_close(0)) is .Err(Error { kind: .Timeout, .. })
+        assert bus.is_closed() && bus.failure() is .Some(Error { kind: .Timeout, .. })
+    }
+}
+
 test "stop before startup releases admission and settles every queued request" {
     let bus = SharedClient.new(4, 30000)?
     defer release_shared(move bus)

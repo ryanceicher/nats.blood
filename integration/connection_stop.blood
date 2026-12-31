@@ -2,8 +2,9 @@ namespace verify
 
 // The scripted peer signals exactly when it is withholding a response.
 // Stop is scheduled from a separate task while the driver is in setup.
-priv fn stop_during_handshake(reconnect: bool)
+priv fn stop_during_handshake(mode: str)
     needs { nats.Network, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { nats.Error } {
+    let reconnect = mode != "stop-handshake"
     let target = std.sys.Env.var("NATS_ADDR") ?? ""
     if std.sys.Env.var("NATS_STOP_WS") is .Some("1") { target = "ws://$target/" }
     let seed = std.sys.Env.var("NATS_FIRST") ?? ""
@@ -27,9 +28,18 @@ priv fn stop_during_handshake(reconnect: bool)
         while (try std.sys.Fs.lstat(gate)).is_err() && std.sys.Clock.now() < until {
             std.sys.Clock.sleep(std.time.millis(1))
         }
-        bus.stop()
+        let outcome: Result<(), nats.Error> = if mode == "drain-reconnect" {
+            try bus.drain_and_close(250)
+        } else { bus.stop(); .Ok(()) }
+        let closed = bus.is_closed()
+        if !closed { bus.stop() }
         let stopped = std.tasks.Task.join(move driver)
-        result_ok(std.tasks.Task.join(move handover))?
+        let switched = std.tasks.Task.join(move handover)
+        if mode == "drain-reconnect" {
+            let .Err(e) = outcome else { fail invalid("drained a stalled reconnect") }
+            expect(e.kind == .Disconnected && closed, "expected disconnected and closed, got ${e.kind}, closed=$closed")?
+        }
+        result_ok(switched)?
         result_ok(stopped)?
         expect(bus.failure().is_none(), "stop during handshake")?
     }

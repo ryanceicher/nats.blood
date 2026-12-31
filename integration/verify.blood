@@ -28,8 +28,8 @@ priv fn entry() -> u8 needs { nats.Network, std.tasks.Tasks, std.sys.Env, std.sy
         else if mode.starts_with("soak-") { soak(mode)? }
         else if mode == "stop-tail" { stop_after_post()? }
         else if mode == "stop-write" || mode == "stop-post" { stop_during_write(mode == "stop-post")? }
-        else if mode == "stop-handshake" || mode == "stop-reconnect" {
-            stop_during_handshake(mode == "stop-reconnect")?
+        else if mode == "stop-handshake" || mode == "stop-reconnect" || mode == "drain-reconnect" {
+            stop_during_handshake(mode)?
         }
         else if mode == "cancel-read" { direct_cancellation()? }
         else if mode == "cancel-startup" || mode == "stop-startup" || mode == "stop-readiness" || mode == "cancel-publish" {

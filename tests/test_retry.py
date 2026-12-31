@@ -130,6 +130,21 @@ class Retry(unittest.TestCase):
                     if stage != "tls":
                         self.assertEqual(reader.read(1), b"")
 
+    def test_drain_interrupts_stalled_reconnect(self):
+        with server() as seed, tempfile.TemporaryDirectory() as temp:
+            for stage in ("info", "restore"):
+                gate = Path(temp) / stage
+                with self.subTest(stage=stage), scripted(
+                    "drain-reconnect", binary=VERIFY, NATS_FIRST=seed["NATS_ADDR"],
+                    NATS_STOP_FILE=str(gate), BLOOD_RT_LOCKDEP="strict",
+                ) as (p, conn, reader):
+                    if stage == "restore":
+                        handshake(conn, reader)
+                        self.assertEqual(reader.readline(), b"PING\r\n")
+                    gate.touch()
+                    p.communicate(timeout=2)
+                    self.assertEqual(reader.read(1), b"")
+
     def test_stop_still_sends_admitted_work_on_a_writable_socket(self):
         with scripted("stop-tail", binary=VERIFY, BLOOD_RT_LOCKDEP="strict") as (_, conn, reader):
             handshake(conn, reader)
