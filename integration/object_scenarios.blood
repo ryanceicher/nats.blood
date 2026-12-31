@@ -61,6 +61,22 @@ priv fn read_slices(store: nats.ObjectStore, mut c: nats.Client, name: str, expe
     expect(r.next_chunk(mut c)?.is_none() && r.read(mut c, mut buf)? == 0, "EOF not stable")?
 }
 
+priv fn read_after_deadline(store: nats.ObjectStore, mut c: nats.Client, name: str)
+    needs { nats.Network } fails { nats.Error } {
+    let end = std.sys.Clock.now() + 500000000
+    let r = store.open_reader_with_context(mut c, name, .Some(.Until(end)))?
+    defer nats.release_reader(mut c, move r)
+    let buf = [77u8; 1]
+    expect(r.read(mut c, mut buf[0..0])? == 0 && r.chunks_read == 0, "empty read fetched a chunk")?
+    while std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(5)) }
+    let empty = try r.read(mut c, mut buf[0..0])
+    expect(empty is .Err(nats.Error { kind: .DeadlineExceeded, .. }), "empty read ignored the deadline")?
+    expect(r.failure() is .Some(nats.Error { kind: .DeadlineExceeded, .. }), "missing terminal error")?
+    let next = try r.read(mut c, mut buf)
+    expect(next is .Err(nats.Error { kind: .DeadlineExceeded, .. }) && buf[0] == 77 && r.chunks_read == 0,
+           "expired reader consumed data")?
+}
+
 priv fn read_marker(store: nats.ObjectStore, mut c: nats.Client, name: str, target: str)
     needs { nats.Network } fails { nats.Error } {
     let reader = store.open_reader_including_deleted(mut c, name)?
@@ -91,6 +107,7 @@ priv fn scenario_objects(js: nats.JetStream, mut c: nats.Client) needs { nats.Ne
     let info = store.put(mut c, meta, data.view_of())?
     expect(info.size == data.len() && info.chunks == 49 && info.digest.starts_with("SHA-256="), "object metadata")?
     read_slices(store, mut c, meta.name, data.view_of())?
+    read_after_deadline(store, mut c, meta.name)?
     let got = store.get_bytes(mut c, meta.name)?
     expect(std.bytes.eq(got.view_of(), data.view_of()), "multi-chunk binary data")?
     let too_big = try store.get_bytes_limited(mut c, meta.name, 100)

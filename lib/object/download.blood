@@ -139,14 +139,14 @@ priv fn verify_chunk(mut check: ChunkCheck, info: ObjectInfo, mut bytes_read: u6
     true
 }
 
-priv fn ObjectReader.fill(mut r: ObjectReader, mut c: Client) -> bool
+priv fn ObjectReader.prepare_read(mut r: ObjectReader, mut c: Client, want_data: bool) -> bool
     needs { Network } fails { Error } {
     check_read(r.buffer)?
-    if r.verified { return false }
-    if r.deadline_ns != std.u64.MAX && std.sys.Clock.now() >= r.deadline_ns {
+    if !r.verified && r.deadline_ns != std.u64.MAX && std.sys.Clock.now() >= r.deadline_ns {
         r.buffer.failure = .Some(deadline_exceeded())
         fail deadline_exceeded()
     }
+    if r.verified || !want_data { return false }
     if r.buffer.chunk.is_empty() {
         let delivery = try reader_delivery(mut r, mut c)
         load_chunk(mut r.buffer, mut r.check, r.info, mut r.chunks_read, move delivery)?
@@ -157,7 +157,7 @@ priv fn ObjectReader.fill(mut r: ObjectReader, mut c: Client) -> bool
 /// Return the unconsumed part of the current chunk or the next complete one.
 pub fn ObjectReader.next_chunk(mut r: ObjectReader, mut c: Client) -> Option<std.bytes.Bytes>
     needs { Network } fails { Error } {
-    if !r.fill(mut c)? { return .None }
+    if !r.prepare_read(mut c, true)? { return .None }
     .Some(take_chunk(mut r.buffer, mut r.bytes_read, mut r.verified))
 }
 
@@ -165,8 +165,8 @@ pub fn ObjectReader.next_chunk(mut r: ObjectReader, mut c: Client) -> Option<std
 /// destination zero means verified EOF. The remaining bytes of dst are intact.
 pub fn ObjectReader.read(mut r: ObjectReader, mut c: Client, mut dst: [u8]) -> u64
     needs { Network } fails { Error } {
-    if dst.is_empty() { check_read(r.buffer)?; return 0 }
-    if !r.fill(mut c)? { return 0 }
+    // An empty read observes cancellation and the deadline without fetching a chunk.
+    if !r.prepare_read(mut c, !dst.is_empty())? { return 0 }
     copy_chunk(mut r.buffer, mut r.bytes_read, mut r.verified, mut dst)
 }
 
