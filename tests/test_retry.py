@@ -55,6 +55,25 @@ class Retry(unittest.TestCase):
                         self.assertEqual(reader.readline(), b"PING\r\n")
                         retry.sendall(b"PONG\r\n")
 
+    def test_startup_preserves_error_when_retries_run_out(self):
+        with socket.create_server(("127.0.0.1", 0)) as backup:
+            backup.settimeout(4)
+            address = "127.0.0.1:%d" % backup.getsockname()[1]
+            # Removing the malformed seed during backoff also retires its diagnostic.
+            for mode, expected in (("startup-retry", b"invalid server INFO JSON"),
+                                   ("startup-replace", b"ErrorKind.Timeout")):
+                with self.subTest(mode=mode), scripted(
+                    mode, binary=VERIFY, NATS_NEXT=address, expected_exit=1, BLOOD_RT_LOCKDEP="strict",
+                ) as (proc, seed, _):
+                    seed.sendall(b"INFO {bad}\r\n")
+                    for _ in range(2):  # Initial attempt and the one allowed retry.
+                        silent, _ = backup.accept()
+                        with silent:
+                            silent.settimeout(3)
+                            self.assertEqual(silent.recv(1), b"")
+                    _, error = proc.communicate(timeout=2)
+                    self.assertIn(expected, error)
+
     @unittest.skipUnless(sys.platform == "linux" and Path("/proc/net/tcp").is_file(), "uses the Linux TCP state table")
     def test_stop_interrupts_pending_connect(self):
         # Fill a local listen queue without accepting. A second TCP handshake
