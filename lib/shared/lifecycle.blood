@@ -88,6 +88,16 @@ pub fn SharedClient.drain(bus: SharedClient, timeout_ms: u64) needs { std.sys.Cl
 /// the failure and leaves running handlers to return on their own. A
 /// disconnected client stops retrying immediately.
 pub fn SharedClient.drain_and_close(bus: SharedClient, timeout_ms: u64) needs { std.sys.Clock } fails { Error } {
+    // The driver cannot service a drain during a handshake. A failed
+    // restore publishes Disconnected, but the recovery epoch spans all
+    // attempts and distinguishes this from a client that hasn't started.
+    if timeout_ms > 0 && !std.tasks.scope_cancelled() && !bus.is_closed() {
+        let state = bus.status()
+        if state == .Reconnecting || (state == .Disconnected && bus.reply_epoch.load(.Acquire) == RECOVERING_EPOCH) {
+            bus.stop()
+            fail Error { kind: .Disconnected, reason: "connection is disconnected" }
+        }
+    }
     if (try bus.drain(timeout_ms)) is .Err(e) {
         if e.kind == .Timeout || e.kind == .Disconnected {
             if e.kind == .Timeout { remember_failure(bus, e) }

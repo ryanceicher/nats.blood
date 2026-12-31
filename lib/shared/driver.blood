@@ -88,9 +88,12 @@ priv fn frames_per_turn(c: Client, waiting: PendingJobs) -> u64 {
     std.num.max(n, 1u64)
 }
 
+// No reply inbox belongs to a live session until recovery completes.
+priv const RECOVERING_EPOCH: u64 = std.u64.MAX
+
 priv fn run_driver(bus: SharedClient, mut c: Client, mut waiting: PendingJobs, cancel: std.tasks.CancelToken)
     needs { Network, std.tasks.Tasks } fails { Error } {
-    let generation = if c.initial_connect { std.u64.MAX } else { c.stats.reconnects }
+    let generation = if c.initial_connect { RECOVERING_EPOCH } else { c.stats.reconnects }
     install_waker(bus, mut c)?
     loop {
         // Rearm before inspecting any of the queues. A submission racing
@@ -110,7 +113,7 @@ priv fn run_driver(bus: SharedClient, mut c: Client, mut waiting: PendingJobs, c
         if c.status == .Disconnected {
             if bus.is_closed() { return }
             // Invalidate old reply inboxes before a new dial can block.
-            bus.reply_epoch.store(std.u64.MAX, .Release)
+            bus.reply_epoch.store(RECOVERING_EPOCH, .Release)
             recover_driver(bus, mut c, mut waiting, cancel)?
             if c.status == .Disconnected { return }
         }
