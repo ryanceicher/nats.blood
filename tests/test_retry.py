@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 
-from support import VERIFY, execute, handshake, local_env, scripted, server, worker
+from support import VERIFY, backoff_peer, execute, handshake, local_env, scripted, server, worker
 
 
 class Retry(unittest.TestCase):
@@ -159,12 +159,9 @@ class Retry(unittest.TestCase):
             execute(env, "max-subscriptions", binary=VERIFY)
 
     def test_replace_during_backoff(self):
-        with server() as alternate, scripted("shared-replace", binary=VERIFY, one_shot=True,
-                                             NATS_NEXT=alternate["NATS_ADDR"]) as (p, conn, reader):
-            handshake(conn, reader)
+        with server() as alternate, backoff_peer(
+                "shared-replace", timeout=3, NATS_NEXT=alternate["NATS_ADDR"]) as (conn, reader):
             self.assertEqual(reader.readline(), b"SUB restored 1\r\n")
             self.assertEqual(reader.readline(), b"PING\r\n")
             conn.sendall(b"PONG\r\n")
-            conn.shutdown(2)
-            p.communicate(timeout=3)
 

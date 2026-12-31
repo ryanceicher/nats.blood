@@ -217,7 +217,7 @@ priv fn shared_scenarios(mode: str) needs { nats.Network, std.sys.Env, std.sys.F
                 else if mode == "shared-idle" { shared_idle(bus)? }
                 else if mode == "shared-backoff" {
                     bus.flush()?
-                    std.sys.Clock.sleep(std.time.millis(100))
+                    wait_for_backoff(bus)?
                     bus.publish("offline", "one")?
                 }
                 else { shared_examples(bus)? }
