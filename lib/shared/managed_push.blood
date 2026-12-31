@@ -83,10 +83,10 @@ pub fn SharedManagedPush.stop(p: SharedManagedPush) needs { Inboxes } {
     if Inboxes.owns(p.inbox) && !p.done.is_set() && !p.stopped.swap(true, .AcqRel) { Inboxes.release(p.inbox) }
 }
 
-priv fn delete_shared_lease(p: SharedManagedPush, created: str) needs { Messaging } fails { Error } {
+priv fn delete_shared_lease(p: SharedManagedPush, identity: PushIdentity) needs { Messaging } fails { Error } {
     let js = p.js.shared()
     let current = js.consumer_info(p.key)?
-    if current.created != created { fail Error { kind: .Conflict, reason: "consumer was replaced before unsubscribe" } }
+    check_push_identity(p.key, identity, current)?
     js.delete_consumer(p.key)?
 }
 
@@ -94,10 +94,10 @@ priv fn finish_managed_worker(p: SharedManagedPush, move sub: SharedPushSubscrip
     needs { Inboxes, Messaging, PushEvents } fails { Error } {
     defer p.done.notify_all()
     let cleanup = sub.created_here && (p.stopped.load(.Acquire) || p.draining.load(.Acquire))
-    let created = sub.created.clone()
+    let identity = sub.identity.clone()
     if p.stopped.load(.Acquire) { sub.stopped = true }
     release_shared_push(move sub)
-    if cleanup && (try delete_shared_lease(p, created)) is .Err(e) {
+    if cleanup && (try delete_shared_lease(p, identity)) is .Err(e) {
         PushEvents.report(p.sid(), e)
         fail e
     }

@@ -16,7 +16,29 @@ pub struct PushOptions {
 priv struct ConsumerLease {
     js: JetStream,
     key: Consumer,
+    identity: PushIdentity,
+}
+
+// A broker can recreate a durable within the same clock tick. Remember
+// the delivery endpoint chosen at creation as well as the timestamp.
+@derive(Eq)
+priv struct PushIdentity {
     created: str,
+    deliver_subject: str,
+    deliver_group: str,
+}
+
+priv fn push_identity(info: ConsumerInfo) -> PushIdentity {
+    PushIdentity {
+        created: info.created.clone(), deliver_subject: info.config.deliver_subject.clone(),
+        deliver_group: info.config.deliver_group.clone(),
+    }
+}
+
+priv fn check_push_identity(key: Consumer, owned: PushIdentity, current: ConsumerInfo) fails { Error } {
+    if current.consumer() != key || push_identity(current) != owned {
+        fail Error { kind: .Conflict, reason: "consumer was replaced before unsubscribe" }
+    }
 }
 
 priv fn subscription_name(cfg: ConsumerConfig) -> str {

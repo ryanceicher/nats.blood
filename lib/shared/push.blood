@@ -9,7 +9,7 @@ pub linear struct SharedPushSubscription {
     priv heartbeat_deadline: u64 = 0,
     priv start_sequence: u64,
     priv initial_pending: u64,
-    priv created: str,
+    priv identity: PushIdentity,
     priv created_here: bool = false,
     priv draining: bool = false,
     priv stopped: bool = false,
@@ -23,7 +23,7 @@ pub fn SharedPushSubscription.initial_consumer_pending(sub: SharedPushSubscripti
 
 priv fn shared_push(info: ConsumerInfo, inbox: DeliveryInbox) -> SharedPushSubscription {
     SharedPushSubscription {
-        created: info.created.clone(), initial_pending: initial_push_pending(info),
+        identity: push_identity(info), initial_pending: initial_push_pending(info),
         consumer: info.consumer(), inbox, ack_none: info.config.ack_policy == .None, heartbeat_ms: push_heartbeat(info), start_sequence: initial_ordered_sequence(info),
     }
 }
