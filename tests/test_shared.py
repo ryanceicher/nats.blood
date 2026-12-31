@@ -2,7 +2,7 @@ import socket
 import time
 import unittest
 
-from support import VERIFY, execute, handshake, read_line, scripted, server
+from support import VERIFY, backoff_peer, execute, handshake, read_line, scripted, server
 
 
 class Shared(unittest.TestCase):
@@ -129,14 +129,9 @@ class Shared(unittest.TestCase):
             self.assertGreaterEqual(count, 4)
 
     def test_interrupt_backoff(self):
-        with scripted("shared-backoff", binary=VERIFY, one_shot=True) as (p, conn, r):
-            handshake(conn, r)
+        with backoff_peer("shared-backoff", timeout=2) as (conn, r):
             self.assertEqual(r.readline(), b"PING\r\n")
             conn.sendall(b"PONG\r\n")
-            # Close the only connection. Subsequent dials get connection refused.
-            conn.shutdown(2)
-            p.communicate(timeout=2)
-
 
     def test_shared_drain_preserves_arrival_order(self):
         with server() as env:

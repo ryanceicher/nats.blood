@@ -50,18 +50,37 @@ def worker(env, *args, binary=CLI, ready=b"Subscribed to", expected_exit=0, **op
 
 
 @contextmanager
-def scripted(*args, binary=CLI, one_shot=False, **options):
-    """Script server frames or withhold a reply deterministically."""
+def _scripted_peer(*args, binary, **options):
     with socket.create_server(("127.0.0.1", 0)) as listener:
         listener.settimeout(5)
         env = local_env("127.0.0.1:%d" % listener.getsockname()[1])
         with worker(env, *args, binary=binary, ready=None, **options) as p:
             conn, _ = listener.accept()
-            if one_shot:
-                listener.close()
             with conn, conn.makefile("rb") as reader:
                 conn.settimeout(4)
-                yield p, conn, reader
+                yield p, conn, reader, listener
+
+
+@contextmanager
+def scripted(*args, binary=CLI, one_shot=False, **options):
+    """Script server frames or withhold a reply deterministically."""
+    with _scripted_peer(*args, binary=binary, **options) as (p, conn, reader, listener):
+        if one_shot:
+            listener.close()
+        yield p, conn, reader
+
+
+@contextmanager
+def backoff_peer(mode, timeout, **options):
+    """Fail one reconnect before INFO, then bound the time to interrupt backoff."""
+    with _scripted_peer(mode, binary=VERIFY, **options) as (p, conn, reader, listener):
+        handshake(conn, reader)
+        yield conn, reader
+        conn.shutdown(socket.SHUT_RDWR)
+        # A closed listening port can take seconds to refuse on Windows.
+        retry, _ = listener.accept()
+        retry.close()
+        p.communicate(timeout=timeout)
 
 
 def handshake(conn, reader, info=b'{"max_payload":1048576,"proto":1,"headers":true}'):

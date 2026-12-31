@@ -88,15 +88,19 @@ priv fn retry_scenarios(mode: str) needs { nats.Network, std.sys.Env } fails { n
     }
 }
 
-priv fn shared_replace(bus: nats.SharedClient, target: str) needs { std.sys.Clock } fails { nats.Error } {
-    let sid = bus.subscribe("restored")?
-    bus.flush()?
+priv fn wait_for_backoff(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
     let start = std.sys.Clock.now()
     loop {
         if std.sys.Clock.now() - start > 1500000000 { fail invalid("driver never entered backoff") }
         if bus.next_event() is .Some(e) && e.kind == .ReconnectFailed { break }
         std.sys.Clock.sleep(std.time.millis(1))
     }
+}
+
+priv fn shared_replace(bus: nats.SharedClient, target: str) needs { std.sys.Clock } fails { nats.Error } {
+    let sid = bus.subscribe("restored")?
+    bus.flush()?
+    wait_for_backoff(bus)?
     bus.publish("restored", "queued")?
     let offline = try bus.wait_connected(15)
     expect(offline is .Err(nats.Error { kind: .Timeout, .. }), "recovery was not waiting")?
