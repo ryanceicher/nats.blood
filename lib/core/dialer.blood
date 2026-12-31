@@ -92,7 +92,7 @@ priv fn serial_tcp(targets: Vec<std.sys.SocketAddr>, deadline_ns: u64) -> Dialed
         let addr = targets[i]
         let ns = remaining(address_deadline(deadline_ns, targets.len() - i)?)?
         let timeout = std.os.Timespec { sec: (ns / 1000000000).to_i64(), nsec: (ns % 1000000000).to_i64() }
-        let outcome = try std.sys.Net.connect(addr, .Some(timeout))
+        let outcome = try std.sys.Net.connect(socket_target(addr), .Some(timeout))
         match move outcome {
             .Ok(fd) => return Dialed { fd, remote: addr, multipath: .Some(false) },
             .Err(e) => { failure = network_error(e) },

@@ -23,6 +23,16 @@ priv fn close_lane(move lane: DialLane) needs { std.sys.Net } {
     if move pending is .Some(route) { close_route(move route) }
 }
 
+// Winsock's IPv6-only sockets reject IPv4-mapped addresses. Translate just
+// the socket destination, keeping the original route and TLS identity.
+priv fn socket_target(addr: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if std.os.target() is .Windows && addr is .V6 { ip, port, scope_id: 0 } &&
+       ip.hi == 0 && (ip.lo >> 32) == 0xffff {
+        return .V4 { ip: std.sys.Ipv4Addr.from_bits((ip.lo & 0xffffffff).to_u32()), port }
+    }
+    addr
+}
+
 priv fn start_route(addr: std.sys.SocketAddr, mut mptcp: bool) -> std.os.TcpConnectStart
     needs { std.sys.Net, Native } fails { Error } {
     if std.os.target() is .Linux && mptcp {
@@ -35,7 +45,7 @@ priv fn start_route(addr: std.sys.SocketAddr, mut mptcp: bool) -> std.os.TcpConn
             },
         }
     }
-    std.sys.Net.connect_start(addr) catch { e => fail network_error(e) }
+    std.sys.Net.connect_start(socket_target(addr)) catch { e => fail network_error(e) }
 }
 
 priv fn next_route(mut lane: DialLane, targets: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller,
@@ -150,4 +160,18 @@ priv fn connect_routes(targets: Vec<std.sys.SocketAddr>, end: u64, delay: i64, m
         if move b is .Some(route) { return route }
         let _ = remaining(end)?
     }
+}
+
+test "only unscoped IPv4-mapped destinations use IPv4 sockets on Windows" {
+    let mapped = std.sys.SocketAddr.parse_ip("::ffff:192.0.2.33", 4222)?
+    let v4 = std.sys.SocketAddr.parse_ip("192.0.2.33", 4222)?
+    let expected = if std.os.target() is .Windows { v4 } else { mapped }
+    assert socket_target(mapped) == expected
+    assert socket_target(v4) == v4
+    for literal in ["::1", "::192.0.2.33", "64:ff9b::192.0.2.33", "2001:db8::ffff:c000:221"] {
+        let v6 = std.sys.SocketAddr.parse_ip(literal, 4222)?
+        assert socket_target(v6) == v6
+    }
+    let scoped = std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.parse("::ffff:c000:221")?, port: 4222, scope_id: 2 }
+    assert socket_target(scoped) == scoped
 }

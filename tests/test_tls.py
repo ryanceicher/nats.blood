@@ -42,6 +42,15 @@ class TLS(unittest.TestCase):
                     execute(env, "startup-pool", binary=VERIFY, TEST_CA=self.ca,
                             NATS_ADDR=("wss://" if ws else "tls://") + address, NATS_NEXT=target)
 
+    def test_ipv4_mapped_address_preserves_tls_identity(self):
+        # The certificate covers 127.0.0.1 and localhost. Changing the socket
+        # family must not silently change the address used for verification.
+        with server(config=tls_config(self.root)) as env:
+            port = env["NATS_ADDR"].rsplit(":", 1)[1]
+            env.update(NATS_ADDR=f"tls://[::ffff:127.0.0.1]:{port}", NATS_CA_FILE=self.ca)
+            execute(env, "info", error=b"verification failed: IP address mismatch")
+            execute(env, "demo", NATS_TLS_NAME="localhost")
+
     def test_required_and_peer_identity(self):
         with server(config=tls_config(self.root)) as env:
             # A server requiring TLS triggers the upgrade even on nats://.
