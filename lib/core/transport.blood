@@ -151,6 +151,19 @@ priv fn socket_send_failure(mut w: Socket, e: std.sys.IoError) -> Error {
     network_error(e)
 }
 
+// Winsock can accept a multi-megabyte nonblocking send even when the
+// peer has stopped reading. Bound each submission so backpressure and
+// the operation deadline can take effect before the whole record queues.
+priv const WINSOCK_SEND_LIMIT: u64 = 65536
+
+priv fn send_buffer(fd: std.os.Fd, data: std.bytes.Bytes, offset: u64)
+    -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    if std.os.target() is .Windows && data.len() - offset > WINSOCK_SEND_LIMIT {
+        return std.sys.Net.send_vectored2(fd, data.view_of()[offset..offset + WINSOCK_SEND_LIMIT], "")?
+    }
+    std.sys.Net.send_from(fd, data, offset)?
+}
+
 priv fn write_socket(mut w: Socket, data: std.bytes.Bytes, deadline: u64) needs { Network } fails { Error } {
     let offset: u64 = 0
     while offset < data.len() {
@@ -164,7 +177,7 @@ priv fn write_socket(mut w: Socket, data: std.bytes.Bytes, deadline: u64) needs 
         }
         let _ = remaining(deadline)?
         let .Some(fd) = w.fd else { fail Error { kind: .Disconnected, reason: "no socket" } }
-        let sent = std.sys.Net.send_from(fd, data, offset) catch {
+        let sent = send_buffer(fd, data, offset) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
                 wait_io(mut w, true, deadline)?
                 continue
@@ -180,12 +193,15 @@ priv fn write_socket(mut w: Socket, data: std.bytes.Bytes, deadline: u64) needs 
 // Complete both slices, even if the kernel stops partway through either.
 priv fn write_pair(mut w: Socket, first: [u8], second: [u8], deadline: u64) needs { Network } fails { Error } {
     let offset: u64 = 0
-    while offset < first.len() + second.len() {
+    let total = first.len() + second.len()
+    while offset < total {
         let _ = remaining(deadline)?
         let a = std.num.min(offset, first.len())
         let b = offset - a
+        let end = if std.os.target() is .Windows { std.num.min(total, offset + WINSOCK_SEND_LIMIT) } else { total }
+        let first_end = std.num.min(end, first.len())
         let .Some(fd) = w.fd else { fail Error { kind: .Disconnected, reason: "no socket" } }
-        let n = std.sys.Net.send_vectored2(fd, first[a..first.len()], second[b..second.len()]) catch {
+        let n = std.sys.Net.send_vectored2(fd, first[a..first_end], second[b..end - first_end]) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
                 wait_io(mut w, true, deadline)?
                 continue
