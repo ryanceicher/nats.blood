@@ -108,6 +108,20 @@ test "a hard drain with an expired deadline still records the timeout during rec
     }
 }
 
+test "a cancelled hard drain leaves a reconnecting client open" {
+    let bus = SharedClient.new(2, 100)?
+    defer release_shared(move bus)
+    broadcast(bus.listeners, Event { kind: .Reconnecting })
+    provide { std.sys.Clock.Live, std.tasks.Tasks.Deterministic } {
+        scope {
+            std.tasks.scope_token().cancel()
+            assert (try bus.drain_and_close(100)) is .Err(Error { kind: .Cancelled, .. })
+        }
+    }
+    assert !bus.is_closed() && bus.failure().is_none()
+    bus.stop()
+}
+
 test "stop before startup releases admission and settles every queued request" {
     let bus = SharedClient.new(4, 30000)?
     defer release_shared(move bus)
