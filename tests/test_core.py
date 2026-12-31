@@ -173,6 +173,16 @@ class Core(unittest.TestCase):
         with server() as env:
             execute(env, "dialer", binary=VERIFY)
 
+    def test_ipv4_mapped_ipv6_endpoints(self):
+        with server() as env:
+            port = env["NATS_ADDR"].rsplit(":", 1)[1]
+            for host in ("::ffff:127.0.0.1", "::ffff:7f00:1"):
+                address = f"[{host}]:{port}"
+                with self.subTest(host=host, client="direct"):
+                    execute(env, "demo", NATS_ADDR=address)
+                with self.subTest(host=host, client="shared"):
+                    execute(env, "shared", binary=VERIFY, NATS_ADDR=address)
+
     def test_local_address_matches_peer(self):
         for family, ip in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]:
             with self.subTest(ip=ip):
