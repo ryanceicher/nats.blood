@@ -33,6 +33,7 @@ priv fn recover_driver(bus: SharedClient, mut c: Client, mut waiting: PendingJob
         if failure.kind == .Server { failure.reason = failure.normalized_reason() }
         fail failure
     }
+    let failure_revision = c.pool_revision
     let cursor = begin_recovery(mut c)
     if c.initial_connect { cursor.since_wait = c.servers.len() }
     while choose_reconnect(mut c, mut cursor)? is .Some(choice) {
@@ -46,7 +47,11 @@ priv fn recover_driver(bus: SharedClient, mut c: Client, mut waiting: PendingJob
         let .Some(e) = try_reconnect(mut c, mut cursor, choice.index, std.u64.MAX) else { return }
         if bus.is_closed() { return }
         forward_events(bus, mut c)
-        failure = e
+        // A replacement pool starts its own diagnostic history.
+        if !c.initial_connect || failure_revision != c.pool_revision || prefer_startup_error(failure.kind, e.kind) {
+            failure = e
+            failure_revision = c.pool_revision
+        }
     }
     fail failure
 }
