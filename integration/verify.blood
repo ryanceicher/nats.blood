@@ -42,6 +42,7 @@ priv fn entry() -> u8 needs { nats.Network, std.tasks.Tasks, std.sys.Env, std.sy
         else if mode.starts_with("retry-") { retry_scenarios(mode)? }
         else if mode == "max-subscriptions" { max_subscriptions()? }
         else if mode.starts_with("heartbeat-") { heartbeat_scenario(mode)? }
+        else if mode == "startup-retry" { startup_retry()? }
         else if mode == "startup-pool" {
             let pem = std.sys.Fs.read(std.sys.Env.var("TEST_CA") ?? "")?
             provide { std.sys.TlsRoots.Test } {

@@ -27,7 +27,9 @@ priv fn recover_driver(bus: SharedClient, mut c: Client, mut waiting: PendingJob
     let _ = settle(bus, mut c, mut waiting)
     forward_events(bus, mut c)
     let failure = c.last_error.clone() ?? Error { kind: .Disconnected, reason: "connection lost" }
-    if !retryable(failure) || (!manual && c.options.max_reconnect == 0) {
+    // Startup already found an eligible seed. The diagnostic may come
+    // from a different seed that has exhausted its attempts.
+    if (!c.initial_connect && !retryable(failure)) || (!manual && c.options.max_reconnect == 0) {
         if failure.kind == .Server { failure.reason = failure.normalized_reason() }
         fail failure
     }
