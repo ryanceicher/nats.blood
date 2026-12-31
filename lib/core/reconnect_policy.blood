@@ -64,6 +64,12 @@ priv fn choose_reconnect(mut c: Client, mut cursor: RetryCursor) -> Option<Recon
     .Some(choice)
 }
 
+// A refused or silent backup must not hide a broker or credential error.
+// Select the startup diagnostic independently of per-server eligibility.
+priv fn prefer_startup_error(previous: ErrorKind, candidate: ErrorKind) -> bool {
+    previous == .Disconnected || (candidate != .Disconnected && candidate != .Timeout)
+}
+
 priv fn repeat_auth(ep: Endpoint, e: Error, options: Options) -> bool {
     if options.ignore_auth_error_abort || e.kind != .Authentication { return false }
     let .Some(prev) = ep.error else { return false }
