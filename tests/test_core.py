@@ -42,6 +42,13 @@ class Core(unittest.TestCase):
             self.assertLess(len(payload), 131072)
             self.assertEqual(payload, b"a" * len(payload))
 
+    def test_large_plaintext_publications_preserve_frame_boundaries(self):
+        # Cross the Winsock send limit in both the buffered prefix and
+        # the direct payload. The client checks every byte in order.
+        with server() as env:
+            result = execute(env, "traffic", "varying", 257, 196608, 5, NATS_WRITE_BUFFER="131072")
+            self.assertEqual(result.stdout.split()[0], b"257")
+
     def test_cli_connection_limits(self):
         with server() as env:
             execute(env, "demo", NATS_READ_BUFFER="13", NATS_WRITE_BUFFER="0",
