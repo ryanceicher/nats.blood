@@ -1,0 +1,168 @@
+namespace nats
+
+pub struct WebSocketOptions {
+    /// Override the URL path for the HTTP upgrade. Omit the query and fragment.
+    proxy_path: str = "",
+    /// Additional HTTP headers. Reserved upgrade and framing headers are rejected.
+    headers: Headers = Headers {},
+    /// Reload headers on each upgrade via WebSocketHeaders. Leave headers empty.
+    header_provider: str = "",
+    /// Offer permessage-deflate without context takeover in either direction.
+    compression: bool = false,
+}
+
+/// Called separately for every HTTP upgrade, including reconnects. The
+/// server argument contains the scheme and authority without credentials.
+pub shareable service WebSocketHeaders default WebSocketHeaders.Disabled {
+    fn get(provider: str, server: str) -> Headers fails { Error };
+}
+
+pub layer WebSocketHeaders.Disabled: WebSocketHeaders {
+    fn get(_provider: str, _server: str) -> Headers fails { Error } {
+        fail invalid("dynamic WebSocket headers require a WebSocketHeaders layer")
+    }
+}
+
+priv const WS_HTTP_LIMIT: u64 = 16384
+priv const WS_EXTENSION: str = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+
+priv fn ws_accept(key: str) -> str {
+    let joined = "${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    std.enc.base64_str(std.crypto.sha1(joined), .Standard)
+}
+
+priv fn ws_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    let s_bytes: [u8] = s
+    for b in s_bytes {
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue }
+        if std.bytes.find_byte_opt("!#$$%&'*+-.^_|~", b).is_none() && b != 96 { return false }
+    }
+    true
+}
+
+priv fn validate_ws(opts: WebSocketOptions) fails { Error } {
+    if !opts.header_provider.is_empty() && !opts.headers.is_empty() {
+        fail invalid("choose static or dynamic WebSocket headers")
+    }
+    let proxy_path_bytes: [u8] = opts.proxy_path
+    for b in proxy_path_bytes {
+        if b <= 32 || b >= 127 || b == '#' || b == '?' { fail invalid("invalid WebSocket proxy path") }
+    }
+    if opts.headers.status != 0 || !opts.headers.description.is_empty() {
+        fail invalid("unexpected status in WebSocket headers")
+    }
+    for h in opts.headers.fields {
+        check_header(h.name, h.value)?
+        let key = std.text.ascii_lower_str(h.name)
+        if !ws_token(key) || key == "host" || key == "upgrade" || key == "connection" ||
+            key == "content-length" || key == "transfer-encoding" || key.starts_with("sec-websocket-") {
+            fail invalid("invalid or reserved WebSocket header")
+        }
+    }
+}
+
+priv fn ws_request(ep: Endpoint, opts: WebSocketOptions, key: str) -> std.bytes.Bytes fails { Error } {
+    let path = ep.path.clone()
+    if !opts.proxy_path.is_empty() {
+        path = opts.proxy_path.clone()
+        if !path.starts_with("/") { path = "/$path" }
+        if (try ep.path.split_once("?")) is .Ok(query) { path.push("?${query.after}") }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("GET $path HTTP/1.1\r\nHost: ${authority(ep)}\r\n")
+    buf.push_str("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n")
+    buf.push_str("Sec-WebSocket-Key: $key\r\n")
+    if opts.compression { buf.push_str("Sec-WebSocket-Extensions: $WS_EXTENSION\r\n") }
+    for h in opts.headers.fields {
+        buf.push_str("${h.name}: ${h.value}\r\n")
+        if buf.len() > WS_HTTP_LIMIT { fail invalid("WebSocket request too large") }
+    }
+    buf.push_str("\r\n")
+    if buf.len() > WS_HTTP_LIMIT { fail invalid("WebSocket request too large") }
+    buf
+}
+
+priv fn ws_contains_token(value: str, token: str) -> bool {
+    for part in value.split_views(",") {
+        if std.text.ascii_lower_str(part.trim()) == token { return true }
+    }
+    false
+}
+
+priv fn ws_deflate_extension(value: str) -> bool {
+    let parts = std.text.ascii_lower_str(value).split(";")
+    if parts.len() != 3 || parts[0].trim() != "permessage-deflate" { return false }
+    let server = false
+    let client = false
+    for i in 1..parts.len() {
+        let name = parts[i].trim()
+        if name == "server_no_context_takeover" { server = true }
+        if name == "client_no_context_takeover" { client = true }
+    }
+    server && client
+}
+
+// RFC 6455 section 4.1. No redirect follows a request containing credentials.
+priv fn ws_response(raw: [u8], key: str, compress: bool) -> bool fails { Error } {
+    let .Ok(text) = try std.text.from_utf8_slice(raw) else { fail Error { reason: "invalid HTTP response" } }
+    let lines = text.split_views("\r\n")
+    if lines.len() == 0 || !(lines[0] == "HTTP/1.1 101" || lines[0].starts_with("HTTP/1.1 101 ")) {
+        fail Error { reason: "WebSocket upgrade refused" }
+    }
+    let upgrade = false
+    let connection = false
+    let accepted = false
+    let deflate = false
+    for i in 1..lines.len() {
+        let .Ok(pair) = try lines[i].split_once(":") else { fail Error { reason: "malformed HTTP response header" } }
+        let name = std.text.ascii_lower_str(pair.before)
+        let value = pair.after.trim()
+        if !ws_token(name) { fail Error { reason: "invalid HTTP response header" } }
+        if name == "upgrade" { upgrade = upgrade || ws_contains_token(value, "websocket") }
+        if name == "connection" { connection = connection || ws_contains_token(value, "upgrade") }
+        if name == "sec-websocket-accept" {
+            if accepted || value != ws_accept(key) { fail Error { reason: "invalid WebSocket accept key" } }
+            accepted = true
+        }
+        if name == "sec-websocket-extensions" {
+            if !compress || deflate || !ws_deflate_extension(value) {
+                fail Error { reason: "unsupported WebSocket extension" }
+            }
+            deflate = true
+        }
+        if name == "sec-websocket-protocol" { fail Error { reason: "unsolicited WebSocket subprotocol" } }
+    }
+    if !upgrade || !connection || !accepted { fail Error { reason: "incomplete WebSocket upgrade" } }
+    deflate
+}
+
+priv fn upgrade_ws(mut w: Wire, ep: Endpoint, opts: WebSocketOptions, deadline: u64)
+    needs { Network } fails { Error } {
+    let .Ok(bytes) = try std.sys.Random.bytes(16) else { fail invalid("system randomness unavailable") }
+    let key = std.enc.base64_str(bytes, .Standard)
+    let config = opts.clone()
+    if !opts.header_provider.is_empty() {
+        config.headers = WebSocketHeaders.get(opts.header_provider, redacted(ep))?
+        config.header_provider = ""
+        validate_ws(config)?
+    }
+    let req = ws_request(ep, config, key)?
+    defer req.zeroize()
+    write_stream(mut w.stream, req, deadline)?
+    let pos: u64 = 0
+    loop {
+        read_stream(mut w.stream, mut w.ws.rx, 4096, deadline)?
+        let size = w.ws.rx.len()
+        let end = std.bytes.find(w.ws.rx.view_of(), pos, size, "\r\n\r\n")
+        if end > WS_HTTP_LIMIT { fail Error { reason: "WebSocket response too large" } }
+        if end < size {
+            w.ws.compress = ws_response(w.ws.rx.view_range(0, end), key, opts.compression)?
+            w.ws.pos = end + 4
+            w.ws.active = true
+            return
+        }
+        pos = if size > 3 { size - 3 } else { 0 }
+    }
+}
+

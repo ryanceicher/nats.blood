@@ -1,0 +1,116 @@
+namespace nats
+
+priv fn open_route(bus: SharedClient, s: MicroService, subject: str, queue: str, limits: Option<PendingLimits>)
+    -> DeliveryInbox needs { std.sys.Clock } fails { Error } {
+    let job = Job.Listen { subject: subject.clone(), queue: queue.clone(), group: service_group(s), limits }
+    let .Opened(box) = call_driver(bus, move job, bus.timeout_ms)? else { fail driver_closed() }
+    box
+}
+
+/// A single service instance owns its routes and statistics. The handler
+/// may make requests through bus while the driver serves other tasks.
+pub fn SharedClient.add_service(bus: SharedClient, config: ServiceConfig)
+    -> MicroService needs { std.sys.Clock, std.sys.Random, ServiceHooks } fails { Error } {
+    let s = new_service(config)?
+    errdefer release_shared_service(bus, move s)
+    let controls = control_routes(s)?
+    for route in controls {
+        let box = open_route(bus, s, route.subject, "", .None)?
+        s.owner = box.owner
+        s.routes.push(ServiceRoute { sid: box.sid, control: .Some(route.verb) })
+    }
+    bus.flush()?
+    for route in s.routes {
+        if bus.subscription_stats(route.sid)?.denied { fail denied_error() }
+    }
+    if config.endpoint is .Some(endpoint) { let _ = s.add_endpoint_shared(bus, endpoint)? }
+    register_service(bus.listeners, s.routes[0].sid)?
+    s.registered = true
+    s
+}
+
+pub fn MicroService.add_endpoint_shared(mut s: MicroService, bus: SharedClient, cfg: EndpointConfig)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    let _ = service_anchor(s)?
+    let info = endpoint_info(s, cfg)?
+    let box = open_route(bus, s, info.subject, info.queue_group, cfg.limits)?
+    errdefer release_inbox(bus, box)
+    bus.flush()?
+    if bus.subscription_stats(box.sid)?.denied { fail denied_error() }
+    record_endpoint(mut s, box.sid, move info)
+    box.sid
+}
+
+priv fn stop_shared_routes(bus: SharedClient, owner: u64, routes: Vec<ServiceRoute>) {
+    if bus.is_closed() || bus.owner.load(.Acquire) != owner { return }
+    bus.releases.with { mut queued =>
+        for route in routes { queued.pending.push(.Inbox(service_inbox(owner, route.sid))) }
+    }
+    bus.retiring.store(true, .Release)
+    notify_driver(bus)
+}
+
+pub fn MicroService.stop_shared(mut s: MicroService, bus: SharedClient) needs { std.sys.Clock, ServiceHooks } fails { Error } {
+    if s.stopped { return }
+    if bus.owner.load(.Acquire) != s.owner { fail invalid("service belongs to another connection") }
+    stop_shared_routes(bus, s.owner, s.routes)
+    service_finished(mut s)
+    bus.flush()?
+}
+
+pub fn release_shared_service(bus: SharedClient, move s: MicroService) needs { ServiceHooks } {
+    if !s.stopped { stop_shared_routes(bus, s.owner, s.routes) }
+    service_finished(mut s)
+    let MicroService { .. } = s
+}
+
+pub fn MicroService.next_shared(mut s: MicroService, bus: SharedClient, timeout_ms: u64)
+    -> ServiceRequest needs { std.sys.Clock, ServiceHooks } fails { Error } {
+    service_next_shared(s, bus, timeout_ms) catch {
+        e => { service_delivery_error(mut s, e); fail e },
+    }
+}
+
+priv fn service_next_shared(s: MicroService, bus: SharedClient, timeout_ms: u64)
+    -> ServiceRequest needs { std.sys.Clock, ServiceHooks } fails { Error } {
+    let group = service_anchor(s)?
+    let deadline = deadline_ms(timeout_ms)
+    loop {
+        let result = call_before(bus, .NextGroup(group), deadline)?
+        let .Message(m) = result else { fail driver_closed() }
+        let i = find_route(s, m.sid)?
+        if s.routes[i].control is .Some(verb) {
+            let data = control_response(s, verb)
+            if m.reply.is_empty() { ServiceHooks.failed(s, m.subject, missing_service_reply()) }
+            else { bus.respond(m, data)? }
+            continue
+        }
+        return service_request(s, s.routes[i].index, move m)
+    }
+}
+
+pub fn MicroService.respond_shared(mut s: MicroService, bus: SharedClient, move req: ServiceRequest, reply: ServiceReply)
+    needs { std.sys.Clock } fails { Error } {
+    respond_service(mut s, bus.owner.load(.Acquire), move req, reply) { subject, headers, data =>
+        bus.publish_headers(subject, "", headers, data)?
+    }?
+}
+
+pub fn MicroService.serve_one_shared(mut s: MicroService, bus: SharedClient, timeout_ms: u64)
+    needs { std.sys.Clock, EndpointHandler, ServiceHooks } fails { Error } {
+    let req = s.next_shared(bus, timeout_ms)?
+    serve_request_shared(mut s, bus, move req)?
+}
+
+priv fn serve_request_shared(mut s: MicroService, bus: SharedClient, move req: ServiceRequest)
+    needs { std.sys.Clock, EndpointHandler, ServiceHooks } fails { Error } {
+    let result = try handle_request(mut s, req)
+    match result {
+        .Ok(.None) => { let ServiceRequest { .. } = req },
+        .Ok(.Some(reply)) => s.respond_shared(bus, move req, reply)?,
+        .Err(e) => {
+            let ServiceRequest { .. } = req
+            fail e
+        },
+    }
+}

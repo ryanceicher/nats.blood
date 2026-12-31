@@ -1,0 +1,99 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn internal_reconnect_round(mut c: Client, js: JetStream, mut sub: PushSubscription, data: str)
+    needs { Network } fails { Error } {
+    for i in 0..5 {
+        let result = try js.publish(mut c, "foo", data)
+        if result.is_ok() { break }
+        if i == 4 { let _ = joined(move result)? }
+        wait_ms(250)?
+    }
+    let m = sub.next(mut c, 1000)?
+    check(m.text()? == data, "wrong message after reconnect")?
+    m.double_ack(mut c, 250)?
+}
+
+// @go test/js_internal.TestJetStreamSubscribeReconnect js
+priv fn internal_push_reconnect() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.reconnect_wait_ms = 50
+    let c = connect_with(o)?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 250 }
+    let _ = js.create_stream(mut c, stream_spec("TEST", "foo"))?
+    let sub = js.subscribe_push(mut c, "TEST", ConsumerConfig { filter_subject: "foo", durable_name: "bar" })?
+    defer release_push(mut c, move sub)
+    internal_reconnect_round(mut c, js, mut sub, "msg1")?
+    let .Some(fd) = c.wire.stream.socket.fd else { fail invalid("no connected descriptor") }
+    std.os.shutdown_write(fd) catch { _ => fail invalid("shutdown failed") }
+    // On a direct connection, drive the reader until the peer closes the
+    // old session. The client restores the durable delivery subscription.
+    let end = deadline_ms(1000)
+    while !has_event(mut c, .Reconnected) {
+        let wait = std.num.min(200u64, remaining_ms(end)?)
+        want_error(try sub.next(mut c, wait), .Timeout)?
+    }
+    internal_reconnect_round(mut c, js, mut sub, "msg2")?
+}
+
+priv fn publish_twenty() needs { Inboxes, std.sys.Clock } fails { Error } {
+    let pub = SharedJetStream {}.publisher()?
+    defer release_shared_publisher(move pub)
+    for i in 1..=20 {
+        let msg = Message.new("a", "msg_$i")
+        msg.headers.set("data", "true")?
+        let _ = pub.publish_msg(msg)?
+    }
+    let end = deadline_ms(1000)
+    pub.complete_with { move result => let _ = result.ack()? }?
+    let _ = remaining_ms(end)?
+}
+
+priv fn auto_unsub_after_gap(bus: SharedClient, o: Options, plan: std.sync.Mutex<LossPlan>)
+    needs { Network } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let _ = js.create_stream(StreamConfig { name: "OBJECT", subjects: ["a"], storage: .Memory })?
+        let sub = js.ordered_push("OBJECT", OrderedConfig { filter_subjects: ["a"] }, OrderedPushOptions { heartbeat_ms: 250 })?
+        defer { let _ = release_shared_ordered_push(move sub) }
+        bus.auto_unsubscribe(sub.sid(), 10)?
+        publish_twenty()?
+        let end = deadline_ms(1000)
+        let count = 0u64
+        while std.sys.Clock.now() < end {
+            let result = try sub.next(remaining_ms(end)?)
+            if result is .Ok(.Some(_)) { count += 1; continue }
+            if result is .Err(e) && e.kind != .Timeout && e.kind != .NoSubscription { fail e.clone() }
+            break
+        }
+        let active = (try bus.subscription_stats(sub.sid())).is_ok()
+        wait_ms(500)?
+        let before = bus.stats()?.in_msgs
+        let c = connect_with(o)?
+        defer close(move c)
+        let _ = JetStream {}.publish(mut c, "a", "should not be received")?
+        bus.flush()?
+        let after = bus.stats()?.in_msgs
+        check(loss_count(plan)? == 1, "the fifth message was not lost")?
+        check(count == 10 && !active && before == after,
+              "expected automatic stop at 10, got $count, active=$active, inbound before/after $before/$after")?
+    }
+}
+
+priv fn auto_gap_filter(o: Options, plan: std.sync.Mutex<LossPlan>)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    let options = o.clone()
+    options.filter_subject = "a"
+    provide { PortLoss(plan) } {
+        with_shared(options, SharedOptions {}) { bus => auto_unsub_after_gap(bus, o, plan)? }?
+    }
+}
+
+// @go test/js_internal.TestJetStreamOrderedConsumerWithAutoUnsub js
+priv fn internal_auto_unsubscribe() needs { TestHost } fails { Error } {
+    let o = opts()?
+    let plan = std.sync.Mutex.new(LossPlan { pattern: "fifth" })
+    defer { let _ = std.sync.Mutex.into_inner(move plan) }
+    auto_gap_filter(o, plan)?
+}

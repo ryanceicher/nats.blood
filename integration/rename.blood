@@ -1,0 +1,81 @@
+namespace verify
+
+// The destination metadata is now visible. Pause the first bounded purge
+// so that another session can replace the source, and optionally the target.
+priv layer HoldRename(entered: std.sync.WaitFlag, resume: std.sync.WaitFlag): nats.ClientTrace {
+    fn request_sent(subject: str, _data: [u8]) {
+        if subject == "$$JS.API.STREAM.PURGE.OBJ_MOVE" && !entered.is_set() {
+            entered.notify_all()
+            let _ = resume.wait_timeout(5000000000)
+        }
+    }
+    fn response_received(_subject: str, _data: [u8], _headers: nats.Headers) {}
+    fn request_failed(_subject: str, _error: nats.Error) {}
+}
+
+priv fn shared_rename(bus: nats.SharedClient, js: nats.JetStream, meta: nats.ObjectMeta)
+    needs { nats.ClientTrace, std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        provide { nats.Messaging.Traced(js.prefix) } {
+            let store = js.shared().object_store("MOVE")?
+            let _ = store.update_meta("source", meta)?
+        }
+    }
+}
+
+priv fn rename_during_replace(url: str, shared: bool, entered: std.sync.WaitFlag, resume: std.sync.WaitFlag)
+    needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    let js = nats.JetStream {}
+    let meta = nats.ObjectMeta { name: "target" }
+    let result = try {
+        provide { HoldRename(entered, resume) } {
+            if shared {
+                nats.with_shared(nats.Options { servers: [url.clone()] }, nats.SharedOptions {}) { bus =>
+                    shared_rename(bus, js, meta)?
+                }?
+            } else {
+                let c = nats.connect_url(url)?
+                defer nats.close(move c)
+                let store = js.object_store(mut c, "MOVE")?
+                let _ = store.update_meta(mut c, "source", meta)?
+            }
+        }
+    }
+    expect(result is .Err(nats.Error { kind: .Conflict, .. }), "rename missed concurrent source replacement")?
+}
+
+priv fn race_rename(mode: str) needs { nats.Network, std.tasks.Tasks, std.sys.Env } fails { nats.Error } {
+    let url = std.sys.Env.var("NATS_ADDR") ?? ""
+    let c = nats.connect_url(url)?
+    defer nats.close(move c)
+    let js = nats.JetStream {}
+    let config = nats.ObjectStoreConfig { bucket: "MOVE", storage: if mode.ends_with("-file") { .File } else { .Memory } }
+    let store = js.create_object_store(mut c, config)?
+    let _ = store.put_bytes(mut c, "source", "first")?
+    let entered = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move entered)
+    let resume = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move resume)
+    let both = mode.contains("-both-")
+    let shared = mode.starts_with("rename-shared-")
+    scope {
+        let attempt = fork { rename_during_replace(url, shared, entered, resume)? }
+        let replaced = try {
+            expect(entered.wait_timeout(3000000000), "rename did not reach source purge")?
+            expect(store.get_string(mut c, "target")? == "first", "destination missing before purge")?
+            let _ = store.put_bytes(mut c, "source", "second")?
+            if both { let _ = store.put_bytes(mut c, "target", "third")? }
+        }
+        resume.notify_all()
+        let renamed = std.tasks.Task.join(move attempt)
+        result_ok(replaced)?
+        result_ok(renamed)?
+    }
+    expect(store.get_string(mut c, "source")? == "second", "rename removed newer source")?
+    if both {
+        expect(store.get_string(mut c, "target")? == "third", "cleanup removed newer destination")?
+    } else {
+        let other = try store.info(mut c, "target")
+        expect(other is .Err(nats.Error { kind: .NotFound, .. }), "rename left orphaned destination metadata")?
+    }
+}

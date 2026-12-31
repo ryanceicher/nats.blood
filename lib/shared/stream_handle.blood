@@ -1,0 +1,131 @@
+namespace nats
+
+/// The same cache can be used with a driver or a directly owned client.
+pub fn SharedJetStream.stream(s: SharedJetStream, name: str) -> Stream needs { Messaging } fails { Error } {
+    let info = s.stream_info(name)?
+    s.context.bind_stream(move info)?
+}
+
+pub fn Stream.refresh_shared(mut s: Stream) needs { Messaging } fails { Error } {
+    let info = s.js.shared().stream_info(s.cache.config.name)?
+    refresh_stream(mut s, move info)?
+}
+
+pub fn Stream.info_shared(mut s: Stream, filter: str, deleted: bool)
+    -> StreamInfo needs { Messaging } fails { Error } {
+    let info = s.js.shared().stream_details(s.cache.config.name, filter, deleted)?
+    cache_summary(mut s, move info)?
+}
+
+pub fn Stream.refresh_details_shared(mut s: Stream, filter: str, deleted: bool) needs { Messaging } fails { Error } {
+    let info = s.js.shared().stream_details(s.cache.config.name, filter, deleted)?
+    refresh_stream(mut s, move info)?
+}
+
+pub fn Stream.get_message_shared(s: Stream, opts: GetOptions) -> StoredMessage needs { Messaging } fails { Error } {
+    s.js.shared().get_message(s.cache.config.name, opts, s.cache.config.allow_direct)?
+}
+
+pub fn Stream.get_msg_shared(s: Stream, seq: u64) -> StoredMessage needs { Messaging } fails { Error } {
+    s.get_message_shared(GetOptions { seq })?
+}
+
+pub fn Stream.get_last_msg_shared(s: Stream, subject: str) -> StoredMessage needs { Messaging } fails { Error } {
+    s.get_message_shared(GetOptions { last_by_subj: subject.clone() })?
+}
+
+pub fn Stream.purge_shared(s: Stream, opts: PurgeOptions) -> u64 needs { Messaging } fails { Error } {
+    s.js.shared().purge_stream(s.cache.config.name, opts)?
+}
+
+pub fn Stream.delete_msg_shared(s: Stream, seq: u64) needs { Messaging } fails { Error } {
+    s.js.shared().delete_msg(s.cache.config.name, seq)?
+}
+
+pub fn Stream.secure_delete_msg_shared(s: Stream, seq: u64) needs { Messaging } fails { Error } {
+    s.js.shared().secure_delete_msg(s.cache.config.name, seq)?
+}
+
+pub fn Stream.create_consumer_shared(s: Stream, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Messaging, std.sys.Random } fails { Error } {
+    s.js.shared().create_consumer(s.cache.config.name, cfg)?
+}
+
+pub fn Stream.update_consumer_shared(s: Stream, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Messaging, std.sys.Random } fails { Error } {
+    s.js.shared().update_consumer(s.cache.config.name, cfg)?
+}
+
+pub fn Stream.create_or_update_consumer_shared(s: Stream, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Messaging, std.sys.Random } fails { Error } {
+    s.js.shared().create_or_update_consumer(s.cache.config.name, cfg)?
+}
+
+pub fn Stream.consumer_info_shared(s: Stream, name: str) -> ConsumerInfo needs { Messaging } fails { Error } {
+    s.js.shared().consumer_info(s.consumer_key(name)?)?
+}
+
+/// Resolve a pull consumer. Use push_consumer_shared for push delivery.
+pub fn Stream.consumer_shared(s: Stream, name: str) -> PullConsumer needs { Messaging } fails { Error } {
+    s.js.shared().pull_consumer(s.consumer_key(name)?)?
+}
+
+pub fn Stream.push_consumer_shared(s: Stream, name: str) -> PushConsumer needs { Messaging } fails { Error } {
+    s.js.shared().push_consumer(s.consumer_key(name)?)?
+}
+
+pub fn Stream.ordered_messages_shared(s: Stream, cfg: OrderedConfig, opts: ConsumeOptions)
+    -> SharedMessages needs { Messaging, std.sys.Random } fails { Error } {
+    s.js.shared().ordered_messages(s.cache.config.name, cfg, opts)?
+}
+
+pub fn Stream.subscribe_push_shared(s: Stream, cfg: ConsumerConfig)
+    -> SharedPushSubscription needs { Messaging, Inboxes, std.sys.Random } fails { Error } {
+    s.js.shared().subscribe_push(s.cache.config.name, cfg)?
+}
+
+pub fn Stream.delete_consumer_shared(s: Stream, name: str) needs { Messaging } fails { Error } {
+    s.js.shared().delete_consumer(s.consumer_key(name)?)?
+}
+
+pub fn Stream.list_consumers_shared(s: Stream) -> Vec<ConsumerInfo> needs { Messaging } fails { Error } {
+    s.js.shared().list_consumers(s.cache.config.name)?
+}
+
+pub fn Stream.consumer_names_shared(s: Stream) -> Vec<str> needs { Messaging } fails { Error } {
+    s.js.shared().consumer_names(s.cache.config.name)?
+}
+
+pub fn Stream.pause_consumer_shared(s: Stream, name: str, until: str)
+    -> ConsumerPause needs { Messaging } fails { Error } {
+    s.js.shared().pause_consumer(s.consumer_key(name)?, until)?
+}
+
+pub fn Stream.resume_consumer_shared(s: Stream, name: str)
+    -> ConsumerPause needs { Messaging } fails { Error } {
+    s.js.shared().resume_consumer(s.consumer_key(name)?)?
+}
+
+pub fn Stream.reset_consumer_shared(s: Stream, name: str, seq: u64)
+    -> ConsumerInfo needs { Messaging } fails { Error } {
+    s.js.shared().reset_consumer(s.consumer_key(name)?, seq)?
+}
+
+pub fn Stream.unpin_consumer_shared(s: Stream, name: str, group: str) needs { Messaging } fails { Error } {
+    s.js.shared().unpin_consumer(s.consumer_key(name)?, group)?
+}
+
+pub fn Stream.create_push_consumer_shared(s: Stream, cfg: ConsumerConfig)
+    -> PushConsumer needs { Messaging, std.sys.Random } fails { Error } {
+    s.js.shared().create_push_consumer(s.cache.config.name, cfg)?
+}
+
+pub fn Stream.update_push_consumer_shared(s: Stream, cfg: ConsumerConfig)
+    -> PushConsumer needs { Messaging, std.sys.Random } fails { Error } {
+    s.js.shared().update_push_consumer(s.cache.config.name, cfg)?
+}
+
+pub fn Stream.create_or_update_push_consumer_shared(s: Stream, cfg: ConsumerConfig)
+    -> PushConsumer needs { Messaging, std.sys.Random } fails { Error } {
+    s.js.shared().create_or_update_push_consumer(s.cache.config.name, cfg)?
+}

@@ -1,0 +1,76 @@
+namespace verify
+
+priv fn endpoint_scenario() needs { nats.Network, std.sys.Env, std.sys.Stdio } fails { nats.Error } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? "")?
+    defer nats.close(move c)
+    std.sys.Stdio.write_out(nats.local_addr(c)) catch { _ => fail invalid("endpoint output") }
+}
+
+priv layer Route(port: u16, dials: std.sync.Atomic<u64>): nats.Dialer
+    needs { std.sys.Clock, std.sys.Net, std.sys.Dns } {
+    fn connect(host: str, requested: u16, deadline_ns: u64) -> nats.Dialed fails { nats.Error } {
+        expect(host == "service.invalid" && requested == 4222, "unexpected dialer endpoint")?
+        expect(deadline_ns > std.sys.Clock.now(), "missing dial deadline")?
+        let _ = dials.fetch_add(1, .Relaxed)
+        nats.dial_tcp("127.0.0.1", port, deadline_ns)?
+    }
+}
+
+priv fn routed_connection(target: str) needs { nats.Network } fails { nats.Error } {
+    let c = nats.connect_url("nats://service.invalid")?
+    defer nats.close(move c)
+    let original = nats.local_addr(c)
+    expect(original == "127.0.0.1:${nats.local_port(c)?}", "wrong local address")?
+    let sid = nats.subscribe(mut c, "routed")?
+    nats.force_reconnect(mut c, 1500)?
+    let resumed = nats.snapshot(c)
+    expect(resumed.url == "nats://service.invalid:4222" && resumed.address == target, "dialer lost service URL")?
+    expect(resumed.local_address != original && resumed.local_address == nats.local_addr(c), "old local address")?
+    nats.publish(mut c, "routed", "after")?
+    expect(nats.next_for(mut c, sid, 500)?.text()? == "after", "routed session")?
+}
+
+// Supply DNS answers and let the connection owner drive both TCP lanes.
+// The preferred IPv6-mapped loopback refuses, the IPv4 fallback succeeds.
+priv layer Resolve(port: u16, resolutions: std.sync.Atomic<u64>): nats.Dialer needs { std.sys.Clock } {
+    fn connect(_host: str, _port: u16, _deadline: u64) -> nats.Dialed fails { nats.Error } {
+        fail invalid("resolved targets went through connect")
+    }
+    fn routes(host: str, requested: u16, deadline: u64, multipath: Option<bool>) -> Option<nats.TcpRoutes> fails { nats.Error } {
+        expect(host == "service.invalid" && requested == 4222, "unexpected resolver endpoint")?
+        expect(deadline > std.sys.Clock.now() && multipath is .Some(false), "resolver policy")?
+        let .Ok(down) = try std.sys.SocketAddr.parse_ip("::ffff:127.0.0.2", port) else { fail invalid("mapped route") }
+        let .Ok(up) = try std.sys.SocketAddr.parse_ip("127.0.0.1", port) else { fail invalid("local route") }
+        let _ = resolutions.fetch_add(1, .Relaxed)
+        .Some(nats.TcpRoutes { targets: [down, up] })
+    }
+}
+
+priv fn resolved_connection(target: str) needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    let opts = nats.Options { servers: ["nats://service.invalid"], multipath: .Some(false) }
+    nats.with_shared(opts, nats.SharedOptions {}) { bus =>
+        let sid = bus.subscribe("resolved")?
+        bus.force_reconnect(1500)?
+        let resumed = bus.snapshot()?
+        expect(resumed.url == "nats://service.invalid:4222" && resumed.address == target, "resolver lost service URL")?
+        bus.publish("resolved", "after")?
+        expect(bus.next_for(sid, 500)?.text()? == "after", "resolved session")?
+    }?
+}
+
+priv fn dialer_scenario() needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let target = std.sys.Env.var("NATS_ADDR") ?? ""
+    let .Ok(pair) = try target.rsplit_once(":") else { fail invalid("missing test port") }
+    let port = std.num.parse_u16(pair.after) ?? 0
+    let count = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move count) }
+    with_routes(target, port, count)?
+}
+
+priv fn with_routes(target: str, port: u16, count: std.sync.Atomic<u64>)
+    needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    provide { Route(port, count) } { routed_connection(target)? }
+    expect(count.load(.Relaxed) == 2, "missed reconnect dial")?
+    provide { Resolve(port, count) } { resolved_connection(target)? }
+    expect(count.load(.Relaxed) == 4, "missed shared resolution")?
+}

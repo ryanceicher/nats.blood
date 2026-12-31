@@ -1,0 +1,168 @@
+namespace nats
+
+/// Atomic publish (ADR-50). The server holds uncommitted messages for a
+/// limited time. Release without a commit never sends a commit marker.
+pub linear struct AtomicBatch {
+    priv id: str,
+    priv stream: str,
+    priv subjects: Vec<str>,
+    priv timeout_ms: u64,
+    priv connection: u64,
+    priv generation: u64,
+    priv last_subject: str = "",
+    priv count: u64 = 0,
+    priv closed: bool = false,
+}
+
+pub fn AtomicBatch.id(b: AtomicBatch) -> str { b.id.clone() }
+pub fn AtomicBatch.count(b: AtomicBatch) -> u64 { b.count }
+pub fn AtomicBatch.closed(b: AtomicBatch) -> bool { b.closed }
+
+/// Check the actual stream configuration before the first publication.
+/// An old server ignoring an unknown header could otherwise store it normally.
+pub fn JetStream.begin_atomic(js: JetStream, mut c: Client, stream: str) -> AtomicBatch
+    needs { Network } fails { Error } {
+    let cfg = js.stream_info(mut c, stream)?.config
+    new_atomic(js, move cfg, c.inbox_id, c.stats.reconnects)?
+}
+
+priv fn new_atomic(js: JetStream, move cfg: StreamConfig, owner: u64, epoch: u64)
+    -> AtomicBatch needs { std.sys.Random } fails { Error } {
+    if !cfg.allow_atomic || cfg.no_ack {
+        fail Error { kind: .Unsupported, reason: "stream requires allow_atomic and acknowledgments" }
+    }
+    AtomicBatch {
+        id: random_id()?, stream: cfg.name, subjects: cfg.subjects,
+        timeout_ms: js.timeout_ms, connection: owner, generation: epoch,
+    }
+}
+
+priv fn batch_subject(b: AtomicBatch, subject: str) fails { Error } {
+    validate_subject(subject, false)?
+    for pattern in b.subjects { if subject_matches(pattern, subject) { return } }
+    fail invalid("batch subject is outside the target stream")
+}
+
+priv fn atomic_headers(b: AtomicBatch, headers: Headers, commit: str) -> Headers fails { Error } {
+    let h = headers.clone()
+    for field in h.fields {
+        let key = std.text.ascii_lower_str(field.name)
+        if key.starts_with("nats-batch-") || key == "nats-required-api-level" ||
+           key == "nats-expected-last-msg-id" || (key == "nats-expected-stream" && field.value != b.stream) {
+            fail invalid("conflicting or unsupported atomic publish header")
+        }
+    }
+    h.set("Nats-Expected-Stream", b.stream)?
+    h.set("Nats-Required-Api-Level", if commit == "eob" { "4" } else { "2" })?
+    h.set("Nats-Batch-Id", b.id)?
+    h.set("Nats-Batch-Sequence", "${b.count + 1}")?
+    set_if(mut h, "Nats-Batch-Commit", commit)?
+    h
+}
+
+priv fn batch_open(b: AtomicBatch) fails { Error } {
+    if b.closed { fail Error { kind: .Closed, reason: "batch already committed or abandoned" } }
+}
+
+priv fn check_batch(b: AtomicBatch, c: Client) fails { Error } {
+    batch_open(b)?
+    if b.connection != c.inbox_id || b.generation != c.stats.reconnects {
+        fail Error { kind: .Disconnected, reason: "atomic batch lost its session" }
+    }
+    check_open(c)?
+}
+
+priv fn confirm_stage(reply: Message) fails { Error } {
+    if reply.data.len() != 0 || reply.headers.status >= 300 {
+        let _ = parse_ack(reply)?
+        fail Error { reason: "expected empty intermediate batch acknowledgment" }
+    }
+}
+
+priv fn stage_atomic(mut b: AtomicBatch, mut c: Client, subject: str, data: [u8], headers: Headers, confirm: bool)
+    needs { Network } fails { Error } {
+    check_batch(b, c)?
+    errdefer { b.closed = true }
+    batch_subject(b, subject)?
+    let h = atomic_headers(b, headers, "")?
+    if confirm {
+        let reply = request_headers(mut c, subject, h, data, b.timeout_ms)?
+        confirm_stage(reply)?
+    } else {
+        publish_headers(mut c, subject, "", h, data)?
+    }
+    b.last_subject = subject.clone()
+    b.count += 1
+}
+
+/// Wait for server acceptance of this stage. No data is visible until commit.
+pub fn AtomicBatch.append(mut b: AtomicBatch, mut c: Client, subject: str, data: [u8], opts: PublishOptions)
+    needs { Network } fails { Error } {
+    let headers = batch_headers(opts)?
+    stage_atomic(mut b, mut c, subject, data, headers, true)?
+}
+
+priv fn finish_atomic(mut b: AtomicBatch, mut c: Client, subject: str, data: [u8], headers: Headers, commit: str)
+    -> PubAck needs { Network } fails { Error } {
+    check_batch(b, c)?
+    b.closed = true
+    batch_subject(b, subject)?
+    let h = atomic_headers(b, headers, commit)?
+    // A lost commit response is ambiguous. Never retry the transaction.
+    let reply = request_headers(mut c, subject, h, data, b.timeout_ms)?
+    confirm_commit(mut b, reply, commit)?
+}
+
+priv fn confirm_commit(mut b: AtomicBatch, reply: Message, commit: str) -> PubAck fails { Error } {
+    let ack = parse_ack(reply)?
+    let count = if commit == "eob" { b.count } else { b.count + 1 }
+    if ack.stream != b.stream || ack.batch != b.id || ack.count != count || ack.seq < count {
+        fail Error { reason: "inconsistent atomic batch acknowledgment" }
+    }
+    b.count = count
+    ack
+}
+
+/// Commit a final stored message. Requires server API level 2 or newer.
+pub fn AtomicBatch.commit_with(mut b: AtomicBatch, mut c: Client, subject: str, data: [u8], opts: PublishOptions)
+    -> PubAck needs { Network } fails { Error } {
+    let headers = batch_headers(opts)?
+    finish_atomic(mut b, mut c, subject, data, headers, "1")?
+}
+
+/// Commit all staged messages without adding a stored message (API level 4).
+pub fn AtomicBatch.commit(mut b: AtomicBatch, mut c: Client) -> PubAck needs { Network } fails { Error } {
+    if b.count == 0 { fail invalid("cannot commit an empty batch") }
+    let subject = b.last_subject.clone()
+    finish_atomic(mut b, mut c, subject, "", Headers {}, "eob")?
+}
+
+pub fn release_atomic(move b: AtomicBatch) {
+    let AtomicBatch { .. } = b
+}
+
+/// Publish a complete batch. After confirming the first stage, pipeline all
+/// intermediate messages. The server checks for gaps at the final commit.
+pub fn JetStream.publish_atomic(js: JetStream, mut c: Client, stream: str, messages: [Message])
+    -> PubAck needs { Network } fails { Error } {
+    if messages.len() == 0 { fail invalid("cannot publish an empty batch") }
+    let b = js.begin_atomic(mut c, stream)?
+    defer release_atomic(move b)
+    batch_input(b, messages)?
+    let last = messages.len() - 1
+    for i in 0..last {
+        let m = messages[i]
+        stage_atomic(mut b, mut c, m.subject, m.data.view_of(), m.headers, i == 0)?
+    }
+    let tail = messages[last]
+    finish_atomic(mut b, mut c, tail.subject, tail.data.view_of(), tail.headers, "1")?
+}
+
+
+
+priv fn batch_input(b: AtomicBatch, messages: [Message]) fails { Error } {
+    for m in messages {
+        if !m.reply.is_empty() { fail invalid("cannot override the batch reply subject") }
+        batch_subject(b, m.subject)?
+    }
+}

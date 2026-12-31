@@ -1,0 +1,110 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn port_ws_options() -> Options needs { std.sys.Env } fails { Error } {
+    let addr = setting("NATS_ADDR")?
+    Options { servers: ["ws://$addr"] }
+}
+
+// @go nats.TestTLSAfterInfoWebSocket wire.ws-tls
+// @go ws.TestWSTlsNoConfig wire.ws-tls
+priv fn ws_tls_after_info() needs { TestHost } fails { Error } {
+    let addr = setting("NATS_ADDR")?
+    let seed = "wss://$addr"
+    let o = Options { servers: [seed.clone()] }
+    let pool = endpoints(o)?
+    check(pool.len() == 1 && pool[0].scheme == "wss", "secure WebSocket requires TLS by default")?
+    // The CA here is only for trusting this ephemeral loopback certificate.
+    o.tls.ca_file = "ca.crt"
+    let c = connect_with(o)?
+    defer close(move c)
+    verified(c)?
+    check(server_info(c).websocket && server_info(c).tls_required, "secure WebSocket handshake")?
+    if port_id().ends_with("TlsNoConfig") {
+        check(c.options.tls.enabled, "TLS not inherited")?
+        check(discovered_servers(c) == ["wss://1.2.3.4:443"], "bare discovered authority lost wss")?
+    }
+}
+
+priv fn reject_mixed_pool(servers: Vec<str>) needs { Network } fails { Error } {
+    let e = connect_failure(Options { servers: servers.clone() })?
+    check(e.kind == .Invalid && e.reason.contains("WebSocket") && e.reason.contains("TCP"),
+          "expected a mixed transport error, got ${e.reason}")?
+}
+
+// @go ws.TestWSNoMixingScheme
+priv fn ws_mixed_schemes() needs { TestHost } fails { Error } {
+    let rows: Vec<Vec<str>> = [
+        ["ws://127.0.0.1:1234", "nats://127.0.0.1:1235"],
+        ["ws://127.0.0.1:1234", "ws://127.0.0.1:1235", "nats://127.0.0.1:1236"],
+        ["ws://127.0.0.1:1234", "wss://127.0.0.1:1235", "nats://127.0.0.1:1236"],
+        ["wss://127.0.0.1:1234", "nats://127.0.0.1:1235"],
+        ["wss://127.0.0.1:1234", "wss://127.0.0.1:1235", "nats://127.0.0.1:1236"],
+        ["wss://127.0.0.1:1234", "ws://127.0.0.1:1235", "nats://127.0.0.1:1236"],
+        ["ws://127.0.0.1:1234,nats://127.0.0.1:1235"],
+        ["ws://127.0.0.1:1234,tcp://127.0.0.1:1235"],
+        ["ws://127.0.0.1:1234,tls://127.0.0.1:1235"],
+        ["nats://127.0.0.1:1234,ws://127.0.0.1:1235"],
+        ["nats://127.0.0.1:1234,wss://127.0.0.1:1235"],
+        ["nats://127.0.0.1:1234,tls://127.0.0.1:1235,ws://127.0.0.1:1236"],
+        ["nats://127.0.0.1:1234,tls://127.0.0.1:1235,wss://127.0.0.1:1236"],
+        ["nats://127.0.0.1:1235", "ws://127.0.0.1:1236"],
+        ["nats://127.0.0.1:1235", "wss://127.0.0.1:1236"],
+        ["ws://127.0.0.1:1235", "nats://127.0.0.1:1236"],
+        ["wss://127.0.0.1:1235", "nats://127.0.0.1:1236"],
+    ]
+    let issues = ""
+    for i in 0..rows.len() { go_row(mut issues, i, try reject_mixed_pool(rows[i])) }
+    check(issues.is_empty(), issues)?
+}
+
+priv fn ws_probe(path: str, proxy: str) needs { TestHost } fails { Error } {
+    let o = port_ws_options()?
+    o.servers[0].push(path)
+    o.websocket.proxy_path = proxy.clone()
+    let _ = connect_failure(o)?
+}
+
+// @go ws.TestWSProxyPath wire.ws-proxy
+priv fn ws_proxy_paths() needs { TestHost } fails { Error } {
+    ws_probe("", "proxy1")?
+    row_ok(0)
+    ws_probe("", "/proxy1")?
+    row_ok(1)
+}
+
+// @go ws.TestWSURLPath wire.ws-path
+priv fn ws_url_paths() needs { TestHost } fails { Error } {
+    let paths = ["/mypath", "/my/nested/path", "/mypath?token=abc&foo=bar", "/?token=abc",
+                 "/mypath?msg=hello%20world", "/mypath/?key=val"]
+    for i in 0..paths.len() { ws_probe(paths[i], "")?; row_ok(i) }
+    ws_probe("/url-path", "/override")?
+    row_ok(6)
+    ws_probe("/ignored?token=secret", "/proxy")?
+    row_ok(7)
+}
+
+priv fn upgrade_headers(dynamic: bool) -> Headers fails { Error } {
+    let h = Headers {}
+    h.set("Authorization", if dynamic { "Bearer FromHandler" } else { "Bearer Random Token" })?
+    let prefix = if dynamic { "h" } else { "v" }
+    h.add("X-Multi", "${prefix}1")?
+    h.add("X-Multi", "${prefix}2")?
+    h
+}
+
+priv layer PortWsHeaders: WebSocketHeaders {
+    fn get(provider: str, server: str) -> Headers fails { Error } {
+        check(provider == "auth" && server.starts_with("ws://"), "wrong WebSocket provider input")?
+        upgrade_headers(true)?
+    }
+}
+
+// @go ws.TestWSHeaders_StaticAppliedOnHandshake wire.ws-static
+// @go ws.TestWSHeaders_HandlerAppliedOnHandshake wire.ws-provider
+priv fn ws_captured_headers() needs { TestHost } fails { Error } {
+    let o = port_ws_options()?
+    if port_id().contains("Static") { o.websocket.headers = upgrade_headers(false)? }
+    else { o.websocket.header_provider = "auth" }
+    provide { PortWsHeaders } { let _ = connect_failure(o)? }
+}

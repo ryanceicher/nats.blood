@@ -1,0 +1,29 @@
+namespace verify
+
+// Advance the clock exactly when the pending PONG gets its mask. Network
+// timing and frame splitting cannot move the timeout to a different step.
+priv layer ExpirePong: std.sys.Random needs { std.sys.Random, std.sys.Clock.TestControl } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let mask = std.sys.Random.bytes(n)?
+        std.sys.Clock.Test.advance(std.time.millis(2000))
+        mask
+    }
+}
+
+priv fn resume_ws_control(write: bool) needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let addr = std.sys.Env.var("NATS_ADDR") ?? ""
+    let c = nats.connect_url(addr)?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "ready")?
+    nats.send_pending(mut c)?
+    provide { std.sys.Clock.Test, ExpirePong } {
+        let result = try nats.next_for(mut c, sid, 1000)
+        expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expected an expired control write")?
+    }
+    expect(nats.status(c) == .Connected, "lost session before the PONG write")?
+    if write {
+        nats.publish(mut c, "resume", "")?
+        nats.send_pending(mut c)?
+    }
+    expect(nats.next_for(mut c, sid, 2000)?.text()? == "ok", "lost delivery after control write")?
+}

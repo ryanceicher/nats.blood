@@ -1,0 +1,45 @@
+namespace nats
+
+/// Hooks for JetStream API traffic. Payloads can contain stored application
+/// data. Handlers choose which, if any, fields to record. No logging by default.
+pub shareable service ClientTrace default ClientTrace.Disabled {
+    fn request_sent(subject: str, payload: [u8]);
+    fn response_received(subject: str, payload: [u8], headers: Headers);
+    fn request_failed(subject: str, error: Error);
+}
+
+pub layer ClientTrace.Disabled: ClientTrace {
+    fn request_sent(_subject: str, _payload: [u8]) {}
+    fn response_received(_subject: str, _payload: [u8], _headers: Headers) {}
+    fn request_failed(_subject: str, _error: Error) {}
+}
+
+priv fn traced_request(trace: TraceOptions, subject: str, data: [u8], send: () -> Result<Message, Error>)
+    -> Message needs { ClientTrace } fails { Error } {
+    if trace.request_sent { ClientTrace.request_sent(subject, data) }
+    match send() {
+        .Ok(m) => {
+            if trace.response_received { ClientTrace.response_received(subject, m.data.view_of(), m.headers) }
+            m
+        },
+        .Err(e) => {
+            if trace.request_failed { ClientTrace.request_failed(subject, e) }
+            fail e
+        },
+    }
+}
+
+/// Wrap a shared Messaging implementation with the same tracing service.
+/// Only API subjects under the specified prefix are observed.
+pub layer Messaging.Traced(prefix: str): Messaging needs { Messaging, ClientTrace } {
+    fn publish(subject: str, reply: str, headers: Headers, data: [u8]) fails { Error } {
+        Messaging.publish(subject, reply, headers, data)?
+    }
+    fn flush(timeout_ms: u64) fails { Error } { Messaging.flush(timeout_ms)? }
+    fn request(subject: str, headers: Headers, data: [u8], timeout_ms: u64) -> Message fails { Error } {
+        if !subject.starts_with("$prefix.") {
+            return Messaging.request(subject, headers, data, timeout_ms)?
+        }
+        traced_request(TraceOptions {}, subject, data) { try Messaging.request(subject, headers, data, timeout_ms) }?
+    }
+}

@@ -1,0 +1,179 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Go's Barrier enqueues a callback. Blood normally waits for completion.
+// Split the same driver command into submission and waiting so a callback
+// can register a barrier without waiting on itself.
+priv fn queue_callback_barrier(bus: SharedClient, out: std.sync.Channel<ReplyPort>)
+    needs { std.sys.Clock } fails { Error } {
+    let reply = begin_call(bus, .Barrier, deadline_ms(2000), .None)?
+    let sent = out.try_send(move reply)
+    match move sent {
+        .Ok(_) => {},
+        .Err(.Full { item }) => { release_port(move item); fail invalid("extra barrier") },
+        .Err(.Closed { item }) => { release_port(move item); fail invalid("barrier channel closed") },
+    }
+}
+
+priv fn await_callback_barrier(bus: SharedClient, out: std.sync.Channel<ReplyPort>)
+    needs { std.sys.Clock } fails { Error } {
+    let result = out.recv_timeout(2000000000)
+    let .Ok(port) = move result else { fail invalid("callback did not register barrier") }
+    defer release_port(move port)
+    let _ = finish_call(bus, port, deadline_ms(2000))?
+}
+
+priv fn wait_listening(bus: SharedClient, sid: u64) needs { std.sys.Clock } fails { Error } {
+    let end = deadline_ms(1000)
+    while !bus.subscription_stats(sid)?.listening { let _ = remaining(end)?; wait_ms(1)? }
+}
+
+priv fn ordered_barrier(bus: SharedClient, out: std.sync.Channel<ReplyPort>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let data = bus.subscribe("pub")?
+    let last = bus.subscribe("close")?
+    let count = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move count) }
+    scope {
+        let left = fork {
+            bus.listen(data, 2000) { mut _m =>
+                let n = count.fetch_add(1, .AcqRel) + 1
+                wait_ms(250)?
+                if n == 2 { Flow.Stop } else { Flow.Continue }
+            }?
+        }
+        let right = fork {
+            bus.listen(last, 2000) { mut _m => queue_callback_barrier(bus, out)?; .Stop }?
+        }
+        let outcome = try {
+            wait_listening(bus, data)?
+            wait_listening(bus, last)?
+            for _ in 0..2 { bus.publish("pub", "pub msg")? }
+            bus.publish("close", "closing")?
+            await_callback_barrier(bus, out)?
+            check(count.load(.Acquire) == 2, "barrier ran before second delivery")?
+        }
+        let a = std.tasks.Task.join(move left)
+        let b = std.tasks.Task.join(move right)
+        joined(move outcome)?
+        check(joined(move a)? == 2 && joined(move b)? == 1, "subscriber counts")?
+    }
+    bus.barrier(1000)?
+}
+
+priv fn unsubscribed_barrier(bus: SharedClient, out: std.sync.Channel<ReplyPort>, auto: bool)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    if auto { bus.auto_unsubscribe(sid, 1)? }
+    scope {
+        let listener = fork {
+            bus.listen(sid, 2000) { mut _m =>
+                if auto { queue_callback_barrier(bus, out)? }
+                else { wait_ms(250)?; bus.unsubscribe(sid)? }
+                .Continue
+            }?
+        }
+        let operation = try {
+            wait_listening(bus, sid)?
+            post_n(bus, "foo", "hello", if auto { 2 } else { 1 })?
+            if auto { await_callback_barrier(bus, out)? }
+            else { bus.barrier(1500)? }
+        }
+        let observed = std.tasks.Task.join(move listener)
+        joined(move operation)?
+        check(joined(move observed)? == 1, "expected single callback")?
+    }
+}
+
+priv fn barrier_mixed_subs(bus: SharedClient, out: std.sync.Channel<ReplyPort>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let ch = std.sync.Channel.new<Message>(1)
+    defer std.sync.Channel.release(move ch)
+    let sid = bus.subscribe("foo")?
+    let sync = bus.subscribe("foo")?
+    let channel = bus.channel_subscribe("foo", ch)?
+    scope {
+        let listener = fork {
+            bus.listen(sid, 2000) { mut _m => queue_callback_barrier(bus, out)?; .Stop }?
+        }
+        let outcome = try {
+            wait_listening(bus, sid)?
+            post_n(bus, "foo", "hello", 1)?
+            await_callback_barrier(bus, out)?
+            check(bus.next_for(sync, 1000)?.text()? == "hello", "barrier consumed sync message")?
+            check(ch.try_recv().is_ok(), "channel lost message")?
+        }
+        let count = std.tasks.Task.join(move listener)
+        joined(move outcome)?
+        check(joined(move count)? == 1, "missing callback")?
+    }
+    bus.unsubscribe(sync)?
+    bus.unsubscribe(channel)?
+}
+
+priv fn publish_after_barrier(bus: SharedClient, out: std.sync.Channel<ReplyPort>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    scope {
+        let listener = fork {
+            bus.listen(sid, 2000) { mut m =>
+                if m.text()? == "first" { queue_callback_barrier(bus, out)?; Flow.Continue }
+                else { check(m.text()? == "second", "unexpected delivery")?; Flow.Stop }
+            }?
+        }
+        let outcome = try {
+            bus.publish("foo", "first")?
+            await_callback_barrier(bus, out)?
+            bus.publish("foo", "second")?
+            bus.flush()?
+        }
+        let count = std.tasks.Task.join(move listener)
+        joined(move outcome)?
+        check(joined(move count)? == 2, "missed delivery after barrier")?
+    }
+}
+
+priv fn pending_close_barrier(bus: SharedClient, out: std.sync.Channel<ReplyPort>)
+    needs { std.sys.Clock } fails { Error } {
+    let closed = bus.watch_events(EventFilter { kinds: [.Closed] })?
+    defer release_listener(move closed)
+    let sid = bus.subscribe("bar")?
+    bus.publish("bar", "hello")?
+    let listen_result = try bus.listen(sid, 1000) { mut _m =>
+        queue_callback_barrier(bus, out)?
+        bus.stop()
+        let _ = await_kind(closed, .Closed, 1000)?
+        let pending = out.try_recv()
+        let .Ok(port) = move pending else { fail invalid("registered barrier missing") }
+        let early = abandoned(port)
+        let sent = out.try_send(move port)
+        match move sent {
+            .Ok(_) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => { release_port(move item); fail invalid("lost barrier") },
+        }
+        check(!early, "barrier settled inside its own callback")?
+        .Stop
+    }
+    if listen_result.is_err() { want_error(listen_result, .Closed)? }
+    want_error(try bus.barrier(500), .Closed)?
+    check((try await_callback_barrier(bus, out)).is_ok(), "queued barrier was lost during close")?
+}
+
+priv fn barrier_workload(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let pending = std.sync.Channel.new<ReplyPort>(1)
+    defer std.sync.Channel.close_drain(move pending) { move p => release_port(move p) }
+    ordered_barrier(bus, pending)?
+    for auto in [false, true] { unsubscribed_barrier(bus, pending, auto)? }
+    barrier_mixed_subs(bus, pending)?
+    publish_after_barrier(bus, pending)?
+    pending_close_barrier(bus, pending)?
+}
+
+// @go test/conn.TestBarrier core
+priv fn callback_barriers() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus =>
+        bus.barrier(1000)?
+        check(!bus.server_info()?.tls_required, "connection query following empty barrier")?
+    }?
+    with_test_driver(opts()?) { bus => barrier_workload(bus)? }?
+}

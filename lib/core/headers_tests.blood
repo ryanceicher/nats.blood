@@ -1,0 +1,189 @@
+namespace nats
+
+test "message size and equality include wire headers and ignore local delivery state" {
+    let a = Message.new("jobs", "data")
+    a.reply = "inbox"
+    let b = a.clone()
+    assert a.size() == 13
+    a.headers.add("Tag", "one")?
+    a.headers.add("Tag", "two")?
+    a.headers.set("ID", "42")?
+    b.sid = 3
+    b.acked = true
+    b.headers.add("Tag", "one")?
+    b.headers.add("ID", "42")?
+    b.headers.add("Tag", "two")?
+    assert a.equal(b) && b.equal(a)
+    assert a.size() == 13 + a.headers.encode()?.len()
+    b.headers.fields.swap(0, 2)
+    assert !a.equal(b)
+    b.headers.fields.swap(0, 2)
+    b.headers.status = 100
+    b.headers.description = "Flow Control"
+    assert !a.equal(b)
+    assert b.headers.wire_size() == b.headers.encode()?.len()
+    b.header_bytes = 73
+    assert b.size() == 86
+}
+
+test "headers preserve case and duplicates on the wire" {
+    let h = Headers {}
+    h.add("Trace", "one")?
+    h.add("Trace", "two")?
+    h.add("trace", "three")?
+    assert h.get("Trace") == "one"
+    assert h.values("Trace").len() == 2
+    let encoded = h.encode()?
+    assert encoded.to_str()? == "NATS/1.0\r\nTrace: one\r\nTrace: two\r\ntrace: three\r\n\r\n"
+    assert decode_headers(encoded.view_of())? == h
+    h.set("Trace", "ok")?
+    assert h.values("Trace").len() == 1
+    h.remove("Trace")
+    assert h.get("Trace") == ""
+    assert h.get("trace") == "three"
+}
+
+test "HMSG length includes headers, handles arbitrary read boundaries" {
+    let h = Headers { status: 100, description: "Idle Heartbeat" }
+    h.add("Nats-Last-Stream", "5")?
+    let header = h.encode()?
+    let n = header.len()
+    let raw = "hmsg   topic\t2 reply $n ${n + 3}\r\n${header.to_str()?}a\r\n\r\n"
+    let bytes: [u8] = raw
+    let message = Message.empty()
+    let pos: u64 = 0
+    for i in 0..bytes.len() {
+        assert decode(bytes[0..i], mut pos, mut message)?.is_none()
+        assert pos == 0
+    }
+    let .Some(.Delivery) = decode(bytes, mut pos, mut message)? else {
+        fail Error { reason: "missing delivery" }
+    }
+    assert message.subject == "topic"
+    assert message.reply == "reply"
+    assert message.sid == 2
+    assert message.headers == h
+    assert message.headers.get("Status") == "100"
+    assert message.data.to_str()? == "a\r\n"
+}
+
+test "HMSG no reply and zero payload" {
+    let message = Message.empty()
+    let pos: u64 = 0
+    let .Some(.Delivery) = decode("HMSG x 3 16 16\r\nNATS/1.0 503\r\n\r\n\r\n", mut pos, mut message)? else {
+        fail Error { reason: "missing status" }
+    }
+    assert message.headers.status == 503
+    assert message.reply == ""
+    assert message.data.len() == 0
+}
+
+test "invalid headers and length mismatches are rejected" {
+    let h = Headers {}
+    for key in ["", "a:b", "a b", "\r\nfoo"] {
+        let result = try h.add(key, "v")
+        assert result.is_err()
+    }
+    let injected = try h.set("Trace", "a\r\nInjected: yes")
+    assert injected.is_err()
+    for raw in ["", "\r\n", "BAD\r\n\r\n", "NATS/1.0\r\nBad\r\n\r\n", "NATS/1.0 5😆\r\n\r\n", "NATS/1.0\r\n\r\nx"] {
+        let result = try decode_headers(raw)
+        assert result.is_err()
+    }
+    for raw in ["HMSG x 1 12 11\r\n", "HMSG x 1 3 3\r\n", "HMSG x 1 12 12\r\nNATS/1.9\r\n\r\n\r\n"] {
+        let message = Message.empty()
+        let pos: u64 = 0
+        let result = try decode(raw, mut pos, mut message)
+        assert result.is_err()
+    }
+}
+
+test "subscription subject matching" {
+    assert subject_matches(">", "a")
+    assert subject_matches("a.*.c", "a.b.c")
+    assert !subject_matches("a.*", "a.b.c")
+    assert subject_matches("a.>", "a.b.c")
+    assert !subject_matches("a.>", "a")
+    assert !subject_matches("a.*", "a.>")
+}
+
+test "wire header errors are protocol errors even at whitespace boundaries" {
+    for raw in ["NATS/1.0\r\nBad Name: a\r\n\r\n", "NATS/1.0\r\n: b\r\n\r\n",
+                "NATS/1.0\r\nKey: \rvalue\r\n\r\n", "NATS/1.0\r\nKey: a\x7f\r\n\r\n",
+                "NATS/1.0\r\nKey: value\r\r\n\r\n", "NATS/1.0\r\nKey: v\r\n \x01bad\r\n\r\n",
+                "NATS/1.0 503 Missing\r\r\n\r\n", "NATS/1.0\r\nKey: ab\x00cd\r\n\r\n"] {
+        assert (try decode_headers(raw)) is .Err(Error { kind: .Protocol, .. })
+    }
+    let h = Headers {}
+    assert (try h.set("Bad Name", "value")) is .Err(Error { kind: .Invalid, .. })
+    assert (try h.add("Key", "a\x7f")) is .Err(Error { kind: .Invalid, .. })
+}
+
+test "header values preserve unicode, additional colons, duplicates and folding" {
+    let raw = "NATS/1.0\t 202  \r\nKey: one: two\r\n\t and three \t\r\nKey:\t雪\r\nZero:\r\n\r\n"
+    let headers = decode_headers(raw)?
+    assert headers.status == 202
+    assert headers.values("Key") == ["one: two and three", "雪"]
+    assert headers.fields[2].value.is_empty()
+    assert decode_headers(headers.encode()?.view_of())? == headers
+}
+
+test "standalone header decoding has the same byte limit as HMSG" {
+    let block = std.bytes.Bytes.new()
+    block.push_str("NATS/1.0\r\nK: ")
+    block.resize(MAX_HEADER - 4, 'x')
+    block.push_str("\r\n\r\n")
+    assert decode_headers(block.view_of())?.fields.len() == 1
+    block.push_byte('x')
+    assert (try decode_headers(block.view_of())) is .Err(Error { kind: .MaxPayload, .. })
+}
+
+test "header control masks match scalar validation at vector boundaries" {
+    for n in [1u64, 7u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64, 129u64] {
+        let field = std.bytes.Bytes.new()
+        field.resize(n, 'a')
+        for at in [0u64, n / 2, n - 1] {
+            for b in 0..256 {
+                field.set(at, b.to_u8())
+                assert valid_header_value(field.view_of()) == (b == 9 || (b >= 32 && b != 127))
+            }
+            field.set(at, 'a')
+        }
+    }
+    let invalid_text = std.bytes.Bytes.new()
+    invalid_text.push_str("NATS/1.0\r\nKey: ")
+    invalid_text.push_byte(255)
+    invalid_text.push_str("\r\n\r\n")
+    assert (try decode_headers(invalid_text.view_of())) is .Err(Error { kind: .Protocol, .. })
+}
+
+test "body budgets include the exact encoded header block" {
+    let h = Headers {}
+    assert h.max_body_size(std.u64.MAX)? == MAX_DATA
+    assert h.max_body_size(0)? == 0
+    h.explicit = true
+    assert h.max_body_size(12)? == 0
+    assert (try h.max_body_size(11)) is .Err(Error { kind: .MaxPayload, .. })
+    h.add("K", "one")?
+    h.add("K", "雪")?
+    h.status = 100
+    h.description = "Ready"
+    let wire = h.encode()?.len()
+    assert h.max_body_size(wire + 123)? == 123
+    h.status = 0
+    assert (try h.max_body_size(1024)) is .Err(Error { kind: .Invalid, .. })
+}
+
+test "a header block appends to an existing frame without a temporary allocation" {
+    let h = Headers { status: 100, description: "Flow Control" }
+    h.add("X-Trace", "0123456789abcdef0123456789abcdef")?
+    h.add("X-Tag", "one")?
+    h.add("X-Tag", "two")?
+    let frame = std.bytes.Bytes.with_capacity(1024)
+    frame.push_str("prefix")
+    let before = std.perf.heap_allocs()
+    append_header_block(mut frame, h)
+    assert std.perf.heap_allocs() == before
+    assert frame.len() == 6 + h.wire_size()
+    assert frame.to_str()? == "prefixNATS/1.0 100 Flow Control\r\nX-Trace: 0123456789abcdef0123456789abcdef\r\nX-Tag: one\r\nX-Tag: two\r\n\r\n"
+}

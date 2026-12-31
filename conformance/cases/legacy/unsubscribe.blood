@@ -1,0 +1,156 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Fetch the broker's view. Local unsubscription alone cannot prove that
+// JetStream removed the consumer, or left a borrowed consumer intact.
+priv fn legacy_consumers(mut c: Client, s: Stream, n: u64, ms: u64) needs { Network } fails { Error } {
+    let end = deadline_ms(ms)
+    loop {
+        let got = s.list_consumers(mut c)?.len()
+        if got == n { return }
+        if std.sys.Clock.now() >= end { fail invalid("expected $n server consumers, got $got") }
+        wait_ms(15)?
+    }
+}
+
+priv fn legacy_three_subjects(mut c: Client) -> Stream needs { Network } fails { Error } {
+    let js = JetStream { timeout_ms: 10000 }
+    let cfg = StreamConfig { name: "foo", subjects: ["foo.A", "foo.B", "foo.C"] }
+    js.bind_stream(js.create_stream(mut c, cfg)?)?
+}
+
+priv fn legacy_three_messages(mut c: Client, s: Stream, suffix: str) needs { Network } fails { Error } {
+    for subject in ["A", "B", "C"] { let _ = s.js.publish(mut c, "foo.$subject", "$subject$suffix")? }
+}
+
+priv fn legacy_unsub_row(mut c: Client, s: Stream, row: str) needs { Network, std.tasks.Tasks } fails { Error } {
+    if row == "stop" {
+        let subjects = ["A", "B", "C", "C"]
+        for i in 0..subjects.len() {
+            let subject = subjects[i]
+            let cfg = ConsumerConfig { filter_subject: "foo.$subject" }
+            if i == 1 || i == 3 {
+                cfg.durable_name = subject.clone()
+            }
+            let sub = s.js.managed_push(mut c, "foo", cfg)?
+            defer release_push(mut c, move sub)
+            sub.unsubscribe(mut c)?
+        }
+    } else if row == "external" {
+        let ci = s.create_consumer(mut c, ConsumerConfig { durable_name: "wq", filter_subject: "foo.C" })?
+        let p = s.js.pull_consumer(mut c, ci.consumer())?
+        legacy_consumers(mut c, s, 1, 1000)?
+        scope {
+            let f = s.js.start_fetch(mut c, p.key, FetchOptions { wait_ms: 2000 })?
+            defer release_fetch(mut c, move f)
+            let .Some(m) = f.next(mut c)? else { fail invalid("no message from borrowed pull consumer") }
+            check(m.text()? == "C", "filter on externally created consumer")?
+        }
+        legacy_consumers(mut c, s, 1, 1000)?
+        return
+    } else {
+        let cfg = ConsumerConfig { filter_subject: "foo.A" }
+        if row == "durable drain" { cfg.filter_subject = "foo.B"; cfg.durable_name = "B" }
+        let sub = s.js.managed_push(mut c, "foo", cfg)?
+        defer release_push(mut c, move sub)
+        legacy_consumers(mut c, s, 1, 1000)?
+        sub.drain(mut c)?
+        while sub.next_optional(mut c, 1000)?.is_some() {}
+    }
+    legacy_consumers(mut c, s, 0, 1000)?
+}
+
+// @go test/js.TestJetStream_Unsubscribe js
+priv fn legacy_unsubscribe() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = legacy_three_subjects(mut c)?
+    legacy_three_messages(mut c, s, "")?
+    let errors = ""
+    let rows = ["stop", "external", "ephemeral drain", "durable drain"]
+    for i in 0..rows.len() {
+        go_row(mut errors, i, try legacy_unsub_row(mut c, s, rows[i]))
+        for ci in s.list_consumers(mut c)? { s.js.delete_consumer(mut c, ci.consumer())? }
+    }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn legacy_conn_drain() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sub = JetStream {}.managed_push(mut c, "foo", ConsumerConfig { filter_subject: "foo.C" })?
+    defer release_push(mut c, move sub)
+    drain(mut c, 2000)?
+    check(status(c) == .Closed, "drain did not close connection")?
+}
+
+priv fn legacy_close_bound(mut admin: Client, s: Stream) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let a = s.js.managed_push(mut c, "foo", ConsumerConfig { filter_subject: "foo.A" })?
+    defer release_push(mut c, move a)
+    let b = s.js.managed_push(mut c, "foo", ConsumerConfig { durable_name: "B", filter_subject: "foo.B" })?
+    defer release_push(mut c, move b)
+    check(b.next(mut c, 2000)?.text()? == "B.1", "first durable message")?
+    legacy_consumers(mut admin, s, 2, 0)?
+}
+
+priv fn legacy_rebind_b(mut admin: Client, s: Stream) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    legacy_consumers(mut admin, s, 2, 0)?
+    let sub = s.js.bind_push(mut c, port_consumer("foo", "B"))?
+    defer release_push(mut c, move sub)
+    legacy_consumers(mut admin, s, 2, 0)?
+    check(sub.next(mut c, 2000)?.text()? == "B.2", "reattached durable message")?
+    let _ = s.js.publish(mut admin, "foo.B", "B.3")?
+    check(sub.next(mut c, 1000)?.text()? == "B.3", "live durable message")?
+    sub.unsubscribe(mut c)?
+    legacy_consumers(mut admin, s, 2, 0)?
+}
+
+// @go test/js.TestJetStream_UnsubscribeCloseDrain js
+priv fn legacy_unsubscribe_close_drain() needs { TestHost } fails { Error } {
+    let admin = open_test()?
+    defer close(move admin)
+    let s = legacy_three_subjects(mut admin)?
+    let errors = ""
+    go_row(mut errors, 0, try {
+        legacy_conn_drain()?
+        legacy_consumers(mut admin, s, 0, 0)?
+    })
+    for ci in s.list_consumers(mut admin)? { s.js.delete_consumer(mut admin, ci.consumer())? }
+    legacy_three_messages(mut admin, s, ".1")?
+    go_row(mut errors, 1, try {
+        legacy_close_bound(mut admin, s)?
+        legacy_consumers(mut admin, s, 2, 0)?
+    })
+    legacy_three_messages(mut admin, s, ".2")?
+    go_row(mut errors, 2, try legacy_rebind_b(mut admin, s))
+    check(errors.is_empty(), errors)?
+}
+
+// @go test/js.TestJetStream_UnsubscribeDeleteNoPermissions js-no-delete
+priv fn legacy_delete_permission() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "foo")?
+    let _ = s.js.publish(mut c, "foo", "test")?
+    let sub = s.js.managed_push(mut c, "foo", ConsumerConfig { filter_subject: "foo" })?
+    defer release_push(mut c, move sub)
+    let _ = sub.next(mut c, 2000)?
+    let result = try sub.unsubscribe(mut c)
+    if result is .Err(e) && e.kind == .Permission && e.reason.contains(r"$JS.API.CONSUMER.DELETE") { return }
+    let end = deadline_ms(2000)
+    if (try flush(mut c)) is .Err(err) && err.kind != .Permission { fail err.clone() }
+    loop {
+        while next_event(mut c) is .Some(e) {
+            if e.kind == .ServerError && e.detail.contains("Permissions Violation for Publish") &&
+                e.detail.contains(r"$JS.API.CONSUMER.DELETE") { return }
+        }
+        if std.sys.Clock.now() >= end { fail invalid("stop returned normally and no delete permission error arrived") }
+        if (try pump(mut c, end)) is .Err(err) && err.kind != .Permission && err.kind != .Timeout {
+            fail err.clone()
+        }
+    }
+}

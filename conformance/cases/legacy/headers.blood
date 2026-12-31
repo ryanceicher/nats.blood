@@ -1,0 +1,63 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/js.TestJetStreamAckTokens js
+priv fn legacy_ack_tokens() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let sub = s.js.subscribe_push(mut c, "TEST", ConsumerConfig { filter_subject: "foo" })?
+    defer release_push(mut c, move sub)
+    let m = Message.new("foo", "")
+    m.sid = sub.sid
+    let index = 0u64
+    let now = std.sys.Clock.wall().ns
+    for bad in ["1.2.3.4.5.6.7.8.9", "1.2.3.4.5.6.7.8.9.10.11.12", r"$JS.ACK.3.4.5.6.7.8", r"$JS.ACK.3.4.5.6.7.8.9.10"] {
+        m.reply = bad.clone()
+        check((try m.metadata()).is_err(), "invalid ACK accepted $bad")?
+        row_ok(index)
+        index += 1
+    }
+    let starts = ["", "_.ACCHASH.", "HUB.ACCHASH.", "HUB.ACCHASH."]
+    let ends = ["", ".abcde", ".abcde", ".abcde.ghijk.lmnop"]
+    for i in 0..4 {
+        m.reply = "$$JS.ACK.${starts[i]}TEST.cons.1.2.3.$now.4${ends[i]}"
+        let md = m.metadata()?
+        let domain = if i < 2 { "" } else { "HUB" }
+        check(md.timestamp_ns.to_i64() == now && md.domain == domain && md.stream == "TEST" && md.consumer == "cons" &&
+              md.num_delivered == 1 && md.stream_seq == 2 && md.consumer_seq == 3 && md.num_pending == 4, "ACK case $i")?
+        row_ok(4 + i)
+    }
+}
+
+// @go test/js.TestJetStreamMsgSubjectRewrite js
+priv fn legacy_subject_rewrite() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let delivery = inbox(mut c)
+    let sid = subscribe(mut c, delivery)?
+    let _ = s.create_consumer(mut c, ConsumerConfig { deliver_subject: delivery, deliver_policy: .All })?
+    let _ = s.js.publish(mut c, "foo", "msg")?
+    let m = next_for(mut c, sid, 1000)?
+    check(m.subject == "foo" && m.text()? == "msg", "expected original subject and payload")?
+}
+
+priv fn zero_sequence_headers(h: Headers) fails { Error } {
+    check(h.get("Nats-Expected-Last-Sequence") == "0" && h.get("Nats-Expected-Last-Subject-Sequence") == "0",
+          "zero sequence is different from an omitted expectation")?
+}
+
+// @go test/js.TestJetStreamPublishExpectZero js
+priv fn legacy_publish_zero() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "TEST", subjects: ["test", "foo", "bar"] })?
+    let sid = subscribe(mut c, "foo")?
+    let _ = js.publish_with(mut c, "foo", "bar", PublishOptions {
+        expected_last_seq: .Some(0), expected_last_subject_seq: .Some(0),
+    })?
+    zero_sequence_headers(js.get_msg(mut c, "TEST", 1)?.headers)?
+    zero_sequence_headers(next_for(mut c, sid, 1000)?.headers)?
+}

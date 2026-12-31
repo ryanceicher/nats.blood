@@ -1,0 +1,30 @@
+namespace nats
+
+// Keep this token distinct from both address-family lanes on a dial poller.
+priv const DRIVER_WAKE: u64 = 2
+
+// A direct client has no external stop handle. Inside a shared driver,
+// install a wake handle as soon as a connection gets a poller, before it
+// can block on TCP connect, INFO, TLS, the HTTP upgrade or a restore PONG.
+priv shareable service ConnectionAttempt default DirectAttempt {
+    fn background() -> bool;
+    fn watch(mut poller: std.sys.Poller) fails { Error };
+    fn stopped() -> bool;
+}
+
+priv layer DirectAttempt: ConnectionAttempt {
+    fn background() -> bool { false }
+    fn watch(mut _poller: std.sys.Poller) fails { Error } {}
+    fn stopped() -> bool { false }
+}
+
+priv layer SharedAttempt(bus: SharedClient): ConnectionAttempt {
+    fn background() -> bool { true }
+    fn watch(mut poller: std.sys.Poller) fails { Error } {
+        install_poll_waker(bus, mut poller)?
+        // Stop can race the transfer of the wake handle from the old socket.
+        if bus.stop_connect.is_set() { fail driver_closed() }
+    }
+
+    fn stopped() -> bool { bus.stop_connect.is_set() }
+}

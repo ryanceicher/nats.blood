@@ -1,0 +1,128 @@
+// Copyright 2024 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// syncx.Map is an upstream internal utility. Blood uses a Map under the
+// mutex protecting its owner (e.g. Targets.subscriptions).
+priv struct LockedMap {
+    items: std.sync.Mutex<Map<u64, str>>,
+}
+
+priv fn LockedMap.new() -> LockedMap {
+    LockedMap { items: std.sync.Mutex.new(Map.new<u64, str>()) }
+}
+
+priv fn drop_map(move m: LockedMap) {
+    let LockedMap { items } = m
+    let _ = std.sync.Mutex.into_inner(move items)
+}
+
+priv fn LockedMap.store(m: LockedMap, key: u64, value: str) {
+    m.items.with { mut items => items.insert(key, value.clone()) }
+}
+
+priv fn LockedMap.lookup(m: LockedMap, key: u64) -> Option<str> {
+    m.items.with { mut items => items.get_cloned(key) }
+}
+
+priv fn LockedMap.compare(m: LockedMap, key: u64, previous: str, next: Option<str>) -> bool {
+    m.items.with { mut items =>
+        if items.get_cloned(key) == .Some(previous.clone()) {
+            if next is .Some(value) { items.insert(key, value.clone()) }
+            else { let _ = items.remove(key) }
+            true
+        } else { false }
+    }
+}
+
+priv fn LockedMap.load_or_store(m: LockedMap, key: u64, value: str) -> (str, bool) {
+    m.items.with { mut items =>
+        let found = items.contains(key)
+        let stored = items.get_or_insert_with(key) { value.clone() }
+        (stored, found)
+    }
+}
+
+// @go internal/syncx/map.TestMapLoad
+priv fn map_load() fails { Error } {
+    let m = LockedMap.new()
+    defer drop_map(move m)
+    m.store(1, "one")
+    check(m.lookup(1) == .Some("one") && m.lookup(2).is_none(), "load present and absent")?
+}
+
+// @go internal/syncx/map.TestMapStore
+priv fn map_store() fails { Error } {
+    let m = LockedMap.new()
+    defer drop_map(move m)
+    m.store(1, "one")
+    check(m.lookup(1) == .Some("one"), "store then load")?
+}
+
+// @go internal/syncx/map.TestMapDelete
+priv fn map_delete() fails { Error } {
+    let m = LockedMap.new()
+    defer drop_map(move m)
+    m.store(1, "one")
+    let _ = m.items.with { mut items => items.remove(1) }
+    check(m.lookup(1).is_none(), "deleted")?
+}
+
+// @go internal/syncx/map.TestMapRange
+priv fn map_range() fails { Error } {
+    let m = LockedMap.new()
+    defer drop_map(move m)
+    m.store(1, "one")
+    m.store(2, "two")
+    let keys: Vec<u64> = []
+    let values: Vec<str> = []
+    m.items.with { mut items =>
+        items.for_each { key, value => keys.push(key); values.push(value.clone()) }
+    }
+    check(keys.len() == 2 && values.len() == 2, "enumeration")?
+}
+
+// @go internal/syncx/map.TestMapLoadOrStore
+priv fn map_load_or_store() fails { Error } {
+    let m = LockedMap.new()
+    defer drop_map(move m)
+    let (one, loaded) = m.load_or_store(1, "one")
+    check(!loaded && one == "one", "first insert")?
+    let (old, found) = m.load_or_store(1, "uno")
+    check(found && old == "one", "existing value wins")?
+}
+
+// @go internal/syncx/map.TestMapLoadAndDelete
+priv fn map_load_delete() fails { Error } {
+    let m = LockedMap.new()
+    defer drop_map(move m)
+    m.store(1, "one")
+    let v = m.items.with { mut items => items.remove(1) }
+    check(v == .Some("one") && m.lookup(1).is_none(), "return removed")?
+    let absent = m.items.with { mut items => items.remove(2) }
+    check(absent.is_none(), "absent")?
+}
+
+// @go internal/syncx/map.TestMapCompareAndSwap
+priv fn map_compare_swap() fails { Error } {
+    let m = LockedMap.new()
+    defer drop_map(move m)
+    m.store(1, "one")
+    check(m.compare(1, "one", .Some("uno")) && m.lookup(1) == .Some("uno"), "CAS")?
+}
+
+// @go internal/syncx/map.TestMapCompareAndDelete
+priv fn map_compare_delete() fails { Error } {
+    let m = LockedMap.new()
+    defer drop_map(move m)
+    m.store(1, "one")
+    check(m.compare(1, "one", .None) && m.lookup(1).is_none(), "compare and delete")?
+}
+
+// @go internal/syncx/map.TestMapSwap
+priv fn map_swap() fails { Error } {
+    let m = LockedMap.new()
+    defer drop_map(move m)
+    m.store(1, "one")
+    let v = m.items.with { mut items => items.replace(1, "uno") }
+    check(v == .Some("one") && m.lookup(1) == .Some("uno"), "swap")?
+}

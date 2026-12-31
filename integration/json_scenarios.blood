@@ -1,0 +1,62 @@
+namespace verify
+
+@derive(std.Json)
+priv struct Quote { id: u64, text: str, flags: Vec<bool> }
+
+@derive(std.Json)
+priv struct QuoteReply { id: u64, result: str }
+
+priv fn quote() -> Quote { Quote { id: 9007199254740993, text: "Δ <&>\r\n東京", flags: [true, false] } }
+
+priv fn verify_quote(value: Quote) fails { nats.Error } {
+    let expected = quote()
+    expect(value.id == expected.id && value.text == expected.text && value.flags == expected.flags, "bad JSON request")?
+}
+
+priv fn verify_quote_reply(value: QuoteReply) fails { nats.Error } {
+    let expected = quote()
+    expect(value.id == expected.id && value.result == expected.text, "bad JSON reply")?
+}
+
+priv fn json_interop(serve: bool)
+    needs { nats.Network, std.sys.Env, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    if serve {
+        let sid = nats.subscribe(mut c, "json.quote")?
+        nats.flush(mut c)?
+        std.sys.Stdio.write_out("ready\n")?
+        let m = nats.next_for(mut c, sid, 3000)?
+        let input: Quote = m.decode_json()?
+        verify_quote(input)?
+        nats.respond_json(mut c, m, QuoteReply { id: input.id, result: input.text })?
+    } else {
+        let r: QuoteReply = nats.request_json(mut c, "json.quote", quote(), 3000)?
+        verify_quote_reply(r)?
+    }
+}
+
+priv fn json_stores(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let data = quote()
+    let sid = nats.subscribe(mut c, "typed")?
+    nats.publish_json(mut c, "typed", data)?
+    verify_quote(nats.next_for(mut c, sid, 500)?.decode_json<Quote>()?)?
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "TYPED", subjects: ["stored"], storage: .Memory })?
+    let ack = js.publish_json(mut c, "stored", data)?
+    verify_quote(js.get_msg(mut c, ack.stream, ack.seq)?.decode_json<Quote>()?)?
+    let p = js.publisher(mut c)?
+    defer nats.release_publisher(mut c, move p)
+    let id = p.publish_json(mut c, "stored", data)?
+    expect(p.wait_ack(mut c, id)?.seq == 2, "async JSON receipt")?
+    let kv = js.create_key_value(mut c, nats.KeyValueConfig { bucket: "quotes", storage: .Memory })?
+    let rev = kv.create_json(mut c, "one", data)?
+    let value = kv.get(mut c, "one")?
+    verify_quote(value.decode_json<Quote>()?)?
+    let next = kv.update_json(mut c, "one", data, value.revision)?
+    expect(next > rev && kv.put_json(mut c, "two", data)? > next, "typed KV revisions")?
+    let obj = js.create_object_store(mut c, nats.ObjectStoreConfig { bucket: "files", storage: .Memory })?
+    let _ = obj.put_json(mut c, "document", data)?
+    verify_quote(obj.get_json<Quote>(mut c, "document", 1024)?)?
+    let limited = try obj.get_json<Quote>(mut c, "document", 2)
+    expect(limited is .Err(nats.Error { kind: .MaxPayload, .. }), "unbounded JSON download")?
+}

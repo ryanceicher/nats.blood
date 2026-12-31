@@ -1,0 +1,115 @@
+namespace nats
+
+priv fn pooled_failure(pool: ServicePool, subject: str, e: Error) needs { ServiceHooks } {
+    let snapshot = service_snapshot(pool)
+    defer discard_snapshot(move snapshot)
+    ServiceHooks.failed(snapshot, subject, e)
+}
+
+priv fn worker_read_error(pool: ServicePool, e: Error) needs { ServiceHooks } {
+    if e.kind == .Cancelled { return }
+    let subject = pool.state.with { mut state =>
+        let name = ""
+        if e.sid != 0 && (try find_route(state.service, e.sid)) is .Ok(i) {
+            let route = state.service.routes[i]
+            if route.control.is_none() {
+                name = state.service.endpoints[route.index].subject.clone()
+                state.service.counters[route.index].num_errors += 1
+                state.service.counters[route.index].last_error = service_error_text(name, e)
+            }
+        }
+        name
+    }
+    pooled_failure(pool, subject, e)
+}
+
+priv fn run_handler(bus: SharedClient, req: ServiceRequest)
+    -> str needs { EndpointHandler, std.sys.Clock } fails { Error } {
+    let reply = EndpointHandler.handle(req)?
+    if !reply.silent {
+        // A one-way sender cannot accept a reply. Record the individual
+        // request error without terminating the worker or its siblings.
+        if req.message.reply.is_empty() { return missing_service_reply().reason }
+        bus.publish_headers(req.message.reply, "", reply.headers, reply.data.view_of())?
+    }
+    service_detail(reply)
+}
+
+priv fn worker_request(pool: ServicePool, bus: SharedClient, move req: ServiceRequest)
+    needs { EndpointHandler, ServiceHooks, std.sys.Clock } fails { Error } {
+    let result = try run_handler(bus, req)
+    let ServiceRequest { message, index, started, .. } = req
+    let elapsed = std.sys.Clock.now() - started
+    let text = match result { .Ok(detail) => detail.clone(), .Err(e) => e.reason.clone() }
+    pool.state.with { mut state => count_endpoint(mut state.service.counters[index], elapsed, text) }
+    if result is .Err(e) {
+        pooled_failure(pool, message.subject, e)
+        fail e
+    }
+}
+
+priv fn run_worker(pool: ServicePool, bus: SharedClient, group: DeliveryInbox)
+    -> u64 needs { EndpointHandler, ServiceHooks, std.sys.Clock } fails { Error } {
+    let count: u64 = 0
+    loop {
+        if (pool.state.with { mut state => state.stopped || state.exhausted }) { return count }
+        let result = call_driver(bus, .NextGroup(group), bus.timeout_ms) catch {
+            Error { kind: .Timeout, .. } => continue,
+            e => {
+                if e.kind == .NoSubscription {
+                    let ended = pool.state.with { mut state =>
+                        if state.draining { state.exhausted = true }
+                        state.draining || state.stopped
+                    }
+                    if ended { return count }
+                }
+                worker_read_error(pool, e)
+                if e.kind == .SlowConsumer { continue }
+                fail e
+            },
+        }
+        let .Message(m) = move result else { fail driver_closed() }
+        let target = pool.state.with { mut state =>
+            if (try find_route(state.service, m.sid)) is .Ok(i) {
+                let route = state.service.routes[i]
+                let name = if route.control.is_some() { "" } else { state.service.endpoints[route.index].name.clone() }
+                Option.Some((route, state.service.id.clone(), name))
+            } else { Option.None }
+        }
+        let .Some((route, id, endpoint)) = target else { fail no_subscription() }
+        if route.control is .Some(verb) {
+            let data = pooled_control(pool, verb)
+            if m.reply.is_empty() { pooled_failure(pool, m.subject, missing_service_reply()) }
+            else { bus.respond(m, data)? }
+            continue
+        }
+        let req = ServiceRequest {
+            endpoint, service_id: id, index: route.index, message: m, started: std.sys.Clock.now(),
+        }
+        worker_request(pool, bus, move req)?
+        count += 1
+    }
+}
+
+/// Run one worker in the current task until drained or stopped. Idle waits
+/// are renewed. A handler error or transport failure stops the whole pool
+/// and preserves the cause in failure(). Service error replies are normal
+/// responses and allow this worker to continue serving.
+pub fn ServicePool.serve(pool: ServicePool, bus: SharedClient)
+    -> u64 needs { std.sys.Clock, ServiceHooks, EndpointHandler } fails { Error } {
+    check_pool_owner(pool, bus)?
+    let group = pool.anchor
+    pool.state.with { mut state => state.workers += 1 }
+    defer { pool.state.with { mut state => state.workers -= 1 } }
+    run_worker(pool, bus, group) catch {
+        e => {
+            if e.kind != .Cancelled {
+                pool.state.with { mut state =>
+                    if state.failure.is_none() { state.failure = .Some(e.clone()) }
+                }
+                halt_pool(pool, bus)
+            }
+            fail e
+        },
+    }
+}

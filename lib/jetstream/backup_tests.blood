@@ -1,0 +1,56 @@
+namespace nats
+
+test "snapshot ACK subjects must match the stream, session, chunk size and index" {
+    let token = ""
+    check_snapshot_subject(mut token, "EVENTS", r"$JS.SNAPSHOT.ACK.EVENTS.x.122.1", 122, 1)?
+    assert token == "x"
+    for reply in [
+        r"$JS.SNAPSHOT.ACK.EVENTS.y.66.2", r"$JS.SNAPSHOT.ACK.EVENTS.x.66.3",
+        r"$JS.SNAPSHOT.ACK.EVENTS.x.65.2", r"$JS.SNAPSHOT.ACK.X.x.66.2",
+        r"$JS.SNAPSHOT.ACK.EVENTS..66.2", "orders.data", r"$JS.SNAPSHOT.ACK.EVENTS.x.66.2.suffix",
+    ] {
+        assert (try check_snapshot_subject(mut token, "EVENTS", reply, 66, 2)).is_err()
+        assert token == "x"
+    }
+    check_snapshot_subject(mut token, "EVENTS", r"$JS.SNAPSHOT.ACK.EVENTS.x.66.2", 66, 2)?
+    for target in ["orders", r"$JS.SNAPSHOT.RESTORE.X.abc", r"$JS.SNAPSHOT.RESTORE.EVENTS.*"] {
+        assert (try restore_subject(RestoreTarget { deliver_subject: target.clone() }, "EVENTS")).is_err()
+    }
+}
+
+test "snapshot sink failure withholds the next acknowledgment" {
+    let calls: u64 = 0
+    let metadata = SnapshotMetadata { config: r#"{"name":"S"}"#, state: "{}" }
+    let failed = try receive_snapshot("S", metadata, SnapshotOptions {}, |_bytes| {
+        fail invalid("sink closed")
+    }) { _ack =>
+        calls += 1
+        let msg = Message.new("inbox", "abc")
+        msg.reply = r"$JS.SNAPSHOT.ACK.S.a.3.1"
+        .Ok(msg)
+    }
+    assert failed is .Err(Error { kind: .Invalid, reason: "sink closed", .. })
+    assert calls == 1
+}
+
+test "restore never sends the final block or EOF after a checksum failure" {
+    let manifest = StreamSnapshot {
+        bytes: 6, name: "S", manifest: r#"{"config":{"name":"S"},"state":{}}"#,
+        digest: "SHA-256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    }
+    let sent: u64 = 0
+    let input = std.bytes.of_str("abcdef")
+    let at: u64 = 0
+    let result = try read_snapshot(manifest, 2, |buf, limit| {
+        if at < input.len() && limit > 0 {
+            buf.push_byte(input[at])
+            at += 1
+            1u64
+        } else { 0u64 }
+    }) { part =>
+        sent += part.len()
+        .Ok(())
+    }
+    assert result is .Err(Error { kind: .DigestMismatch, .. })
+    assert sent == 4 && at == 6
+}

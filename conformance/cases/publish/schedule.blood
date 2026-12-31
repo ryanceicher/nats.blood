@@ -1,0 +1,165 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn scheduler_stream(mut c: Client, mode: str) -> Stream needs { Network } fails { Error } {
+    let cfg = StreamConfig {
+        name: "SCHED", subjects: ["schedule.>", "target.>"], allow_msg_schedules: true,
+        allow_rollup_hdrs: mode == "rollup", allow_msg_ttl: mode == "ttl",
+    }
+    if mode == "source" { cfg.subjects.push("source.>") }
+    let js = JetStream {}
+    js.bind_stream(js.create_stream(mut c, cfg)?)?
+}
+
+priv fn schedule_consumer(mut c: Client, s: Stream, filter: str) -> PullConsumer needs { Network } fails { Error } {
+    s.js.bind_pull(s.create_consumer(mut c, ConsumerConfig { filter_subject: filter.clone() })?)?
+}
+
+priv fn scheduled(mut c: Client, s: Stream, suffix: str, data: str, move schedule: Schedule, asynchronous: bool)
+    -> Headers needs { Network } fails { Error } {
+    let options = PublishOptions { schedule: .Some(schedule) }
+    let ack = publish_receipt(s.js, mut c, "schedule.$suffix", data, options, asynchronous)?
+    s.get_msg(mut c, ack.seq)?.headers
+}
+
+priv fn schedule_time(seconds: i64, truncate: bool) -> std.time.Timestamp needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns + seconds * 1000000000
+    std.time.Timestamp { ns: if truncate { ns - (ns % 1000000000) } else { ns } }
+}
+
+// @go jetstream/test/publish.TestPublishWithScheduleAt js
+priv fn js_schedule_at() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = scheduler_stream(mut c, "")?
+    let p = schedule_consumer(mut c, s, "target.>")?
+    let when = schedule_time(1, true)
+    let h = scheduled(mut c, s, "at", "hello", Schedule.at(when, "target.at"), false)?
+    check(h.get("Nats-Schedule") == "@at ${std.time.format_rfc3339(when)}" &&
+          h.get("Nats-Schedule-Target") == "target.at", "at headers")?
+    check(p.next_msg(mut c, 5000)?.text()? == "hello", "scheduled message")?
+}
+
+// @go jetstream/test/publish.TestPublishWithScheduleEvery js
+// @go jetstream/test/publish.TestPublishAsyncWithSchedule js
+priv fn js_schedule_every() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = scheduler_stream(mut c, "")?
+    let asynchronous = port_id().contains("Async")
+    let key = if asynchronous { "async" } else { "every" }
+    let plan = Schedule.every(std.time.millis(5000), "target.$key")?
+    let h = scheduled(mut c, s, key, "", move plan, asynchronous)?
+    if !asynchronous { want_error(try Schedule.every(std.time.millis(500), "target.every"), .Invalid)? }
+    check(h.get("Nats-Schedule-Target") == "target.$key", "schedule target")?
+    let actual = h.get("Nats-Schedule")
+    check(actual == "@every 5s", "wanted '@every 5s', got '$actual'")?
+}
+
+// @go jetstream/test/publish.TestPublishWithScheduleMissingTarget js
+priv fn js_schedule_no_target() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = scheduler_stream(mut c, "")?
+    let options = PublishOptions { schedule: .Some(Schedule.at(schedule_time(3600, false), "")) }
+    want_error(try s.js.publish_with(mut c, "schedule.notarget", "", options), .Invalid)?
+}
+
+// @go jetstream/test/publish.TestPublishWithScheduleCron js
+priv fn js_schedule_cron_headers() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = scheduler_stream(mut c, "")?
+    let one = Schedule.cron("0 30 * * * *", "target.cron1", "")?
+    let two = Schedule.cron("@hourly", "target.cron2", "")?
+    check(scheduled(mut c, s, "cron1", "", move one, false)?.get("Nats-Schedule") == "0 30 * * * *", "cron")?
+    row_ok(0)
+    check(scheduled(mut c, s, "cron2", "", move two, false)?.get("Nats-Schedule") == "@hourly", "hourly")?
+    row_ok(1)
+}
+
+// @go jetstream/test/publish.TestPublishWithScheduleSource js
+priv fn js_schedule_source() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = scheduler_stream(mut c, "source")?
+    let p = schedule_consumer(mut c, s, "target.>")?
+    let plan = Schedule.every(std.time.millis(1000), "target.sample")?
+    plan.source = "source.data"
+    let h = scheduled(mut c, s, "sample", "", move plan, false)?
+    check(h.get("Nats-Schedule-Source") == "source.data", "source header")?
+    let _ = s.js.publish(mut c, "source.data", "hello")?
+    check(p.next_msg(mut c, 5000)?.text()? == "hello", "wrong source data")?
+}
+
+// @go jetstream/test/publish.TestPublishWithScheduleTTL js
+priv fn js_schedule_ttl() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = scheduler_stream(mut c, "ttl")?
+    let values = ["10m0s", "never"]
+    for i in 0..2 {
+        let key = "ttl${i + 1}"
+        let plan = Schedule.every(std.time.millis(5000), "target.$key")?
+        plan.ttl = values[i].clone()
+        let h = scheduled(mut c, s, key, "", move plan, false)?
+        check(h.get("Nats-Schedule-TTL") == values[i], "schedule TTL")?
+        row_ok(i)
+    }
+}
+
+// @go jetstream/test/publish.TestPublishWithScheduleTimeZone js
+priv fn js_schedule_time_zone() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = scheduler_stream(mut c, "")?
+    let zone = "America/New_York"
+    let plan = Schedule.cron("0 0 9 * * *", "target.tz", zone)?
+    let h = scheduled(mut c, s, "tz", "", move plan, false)?
+    check(h.get("Nats-Schedule-Time-Zone") == zone, "schedule time zone")?
+}
+
+// @go jetstream/test/publish.TestPublishWithScheduleRollup js
+priv fn js_schedule_rollup() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = scheduler_stream(mut c, "rollup")?
+    let p = schedule_consumer(mut c, s, "target.rollup")?
+    let plan = Schedule.every(std.time.millis(1000), "target.rollup")?
+    plan.rollup = true
+    let h = scheduled(mut c, s, "rollup", "tick", move plan, false)?
+    check(h.get("Nats-Schedule-Rollup") == "sub", "missing schedule rollup")?
+    let first = p.next_msg(mut c, 5000)?
+    check(first.headers.get("Nats-Rollup") == "sub", "delivered without rollup")?
+    let seq = first.metadata()?.stream_seq
+    let _ = p.next_msg(mut c, 5000)?
+    expect_missing(try s.get_msg(mut c, seq))?
+    let async_plan = Schedule.every(std.time.millis(3600000), "target.rollup.async")?
+    async_plan.rollup = true
+    let headers = scheduled(mut c, s, "rollup.async", "", move async_plan, true)?
+    check(headers.get("Nats-Schedule-Rollup") == "sub", "async schedule rollup")?
+    row_ok(0)
+}
+
+// @go jetstream/test/publish.TestScheduleAtDelivery js
+// @go jetstream/test/publish.TestScheduleEveryDelivery js
+// @go jetstream/test/publish.TestScheduleCronDelivery js
+priv fn js_scheduled_deliveries() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = scheduler_stream(mut c, "")?
+    let id = port_id()
+    let key = if id.contains("AtDelivery") { "at" } else if id.contains("Cron") { "cron" } else { "every" }
+    let target = "target.$key"
+    let p = schedule_consumer(mut c, s, target)?
+    let data = if key == "at" { "scheduled payload" } else if key == "cron" { "cron payload" } else { "repeating" }
+    let plan = if key == "at" { Schedule.at(schedule_time(2, false), target) }
+               else if key == "cron" { Schedule.cron("* * * * * *", target, "")? }
+               else { Schedule.every(std.time.millis(1000), target)? }
+    let _ = s.js.publish_with(mut c, "schedule.$key", data, PublishOptions { schedule: .Some(plan) })?
+    let m = p.next_msg(mut c, 5000)?
+    check(m.text()? == data, "scheduled payload")?
+    if key == "at" { check(!m.headers.get("Nats-Scheduler").is_empty(), "scheduler missing")? }
+    if key == "cron" { check(!m.headers.get("Nats-Schedule-Next").is_empty(), "next firing missing")? }
+    if key == "every" { check(p.next_msg(mut c, 5000)?.text()? == data, "second firing")? }
+}

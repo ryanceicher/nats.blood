@@ -1,0 +1,37 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/norace.TestNoRaceJetStreamConsumerSlowConsumer js-million
+priv fn norace_million() needs { TestHost } fails { Error } {
+    if std.sys.Env.var("BLOOD_CONFORMANCE_STRESS") != .Some("1") {
+        return port_skip("Upstream skips this unstable slow-consumer workload. Use --stress for the million-message run.")?
+    }
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "PENDING_TEST", subjects: ["js.p"], storage: .Memory })?
+    for _ in 0..1000000 { publish(mut c, "js.p", "ok")? }
+    flush(mut c)?
+    let si = js.stream_info(mut c, "PENDING_TEST")?
+    // Keep the immediate Go assertion even if storage catches up during
+    // this diagnostic wait. Still measure delivery against a full stream.
+    let stored = si.state.messages
+    if stored != 1000000 {
+        wait_stream_count(mut c, "PENDING_TEST", 1000000, 10000) catch {
+            e => fail js_diagnostic(move e, "stored $stored at flush, after waiting for ingest"),
+        }
+    }
+    let sub = js.subscribe_push(mut c, "PENDING_TEST", ConsumerConfig { filter_subject: "js.p" })?
+    defer release_push(mut c, move sub)
+    let end = deadline_ms(5000)
+    let n = 0u64
+    let got = sub.consume(mut c, 5000) { conn, msg =>
+        n += 1
+        let meta = msg.metadata()?
+        check(meta.stream_seq == n, "expected sequence $n, received ${meta.stream_seq}")?
+        msg.ack(mut conn)?
+        if std.sys.Clock.now() >= end || n == 1000000 { .Stop } else { .Continue }
+    }?
+    check(stored == 1000000 && got == 1000000,
+          "stored $stored at the flush check, reached 1000000, delivered $got within five seconds")?
+}

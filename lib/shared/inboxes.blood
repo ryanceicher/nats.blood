@@ -1,0 +1,105 @@
+namespace nats
+
+/// A driver-owned subscription for service protocols. The connection ID
+/// prevents using a SID on a different connection by mistake.
+@derive(Copy)
+pub struct DeliveryInbox {
+    priv sid: u64,
+    priv owner: u64,
+    priv epoch: u64,
+    priv persistent: bool,
+    // Producer-side cap for staging an owned group from a borrowed slice.
+    priv batch_bytes: u32 = 65536,
+}
+
+pub fn DeliveryInbox.sid(box: DeliveryInbox) -> u64 { box.sid }
+
+/// Make a handle for a test or an application-provided Inboxes layer.
+/// Detached handles cannot authorize work on a live shared connection.
+pub fn DeliveryInbox.detached(sid: u64) -> DeliveryInbox {
+    DeliveryInbox { sid, owner: 0, epoch: 0, persistent: false }
+}
+
+priv fn delivery_inbox(c: Client, sid: u64, persistent: bool) -> DeliveryInbox {
+    DeliveryInbox { sid, owner: c.inbox_id, epoch: c.stats.reconnects, persistent }
+}
+
+priv fn check_inbox(c: Client, box: DeliveryInbox) fails { Error } {
+    if box.owner != c.inbox_id { fail invalid("inbox belongs to another connection") }
+    if !box.persistent && (box.epoch != c.stats.reconnects || c.status == .Disconnected) {
+        fail reply_interrupted()
+    }
+    let .Some(sub) = c.subs.get_view(box.sid) else { fail no_subscription() }
+    if !sub.internal || sub.multiplexed { fail no_subscription() }
+    if sub.stats.denied { fail denied_error() }
+    if !c.consumer_routes.is_empty() && c.consumer_routes.get_view(box.sid) is .Some(route) &&
+       route.credit is .Some(credit) && credit.view().failure is .Some(e) { fail e.clone() }
+    if sub.stats.dropped > 0 { fail Error { kind: .SlowConsumer, reason: "inbox delivery dropped" } }
+}
+
+@derive(Copy)
+priv enum Retiring { Inbox(DeliveryInbox), Callback(u64), Core(u64) }
+
+// A release must still work from a cancelled scope and with a saturated
+// command channel. Store only the small handle and wake the driver.
+priv fn release_inbox(bus: SharedClient, box: DeliveryInbox) {
+    if bus.is_closed() { return }
+    bus.releases.with { mut queued => queued.pending.push(.Inbox(box)) }
+    bus.retiring.store(true, .Release)
+    notify_driver(bus)
+}
+
+priv fn retire_inboxes(bus: SharedClient, mut c: Client) {
+    if !bus.retiring.load(.Acquire) { return }
+    let queued = bus.releases.with { mut releases =>
+        bus.retiring.store(false, .Release)
+        std.mem.replace(mut releases.pending, [])
+    }
+    for entry in queued {
+        if entry is .Core(sid) { retire(mut c, sid); continue }
+        if entry is .Callback(sid) { release_callback(mut c, sid); continue }
+        let .Inbox(box) = entry else { continue }
+        if box.owner == c.inbox_id && c.subs.get_view(box.sid) is .Some(s) && s.internal && !s.multiplexed {
+            retire(mut c, box.sid)
+        }
+    }
+}
+
+priv fn receive_inbox(bus: SharedClient, box: DeliveryInbox, deadline: u64)
+    -> Message needs { std.sys.Clock } fails { Error } {
+    let .Message(m) = call_before(bus, .Receive(box), deadline)? else { fail driver_closed() }
+    m
+}
+
+// A reply window is valid only for its original connection. A submission
+// can race the last disconnect check and get queued behind DNS, TLS or a
+// reconnect policy. Recheck the epoch while waiting for local acceptance.
+// This command is never resubmitted, including on an ambiguous write.
+priv fn send_window(bus: SharedClient, box: DeliveryInbox, move job: Job) needs { std.sys.Clock } fails { Error } {
+    if box.persistent { let _ = call_driver(bus, move job, bus.timeout_ms)?; return }
+    if box.owner != bus.owner.load(.Acquire) { fail invalid("inbox belongs to another connection") }
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    if bus.reply_epoch.load(.Acquire) != box.epoch { fail reply_interrupted() }
+    let end = deadline_ms(bus.timeout_ms)
+    let port = begin_call(bus, move job, end, .None)?
+    defer release_port(move port)
+    let outcome = port.cell.with { cell =>
+        while !cell.ready.is_set() && bus.reply_epoch.load(.Acquire) == box.epoch {
+            let ns = remaining(end) ?? 0
+            if ns == 0 || std.tasks.scope_cancelled() { break }
+            if cell.ready.wait_cancel(.Some(std.num.min(ns, 10000000u64))) { break }
+        }
+        claim_answer(cell)
+    }
+    match move outcome {
+        .Some(.Ok(_)) => {},
+        .Some(.Err(e)) => fail e,
+        .None => {
+            if std.tasks.scope_cancelled() { fail caller_cancelled() }
+            if bus.reply_epoch.load(.Acquire) != box.epoch { fail reply_interrupted() }
+            fail timed_out()
+        },
+    }
+}
+
+priv fn reply_interrupted() -> Error { Error { kind: .Disconnected, reason: "reply stream interrupted" } }

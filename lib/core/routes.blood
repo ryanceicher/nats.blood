@@ -1,0 +1,153 @@
+namespace nats
+
+// With both address families present keep at most two sockets open. The
+// first entry in the resolver's answer selects the preferred family. A
+// refusal advances that lane at once. A stalled route never consumes the
+// entire budget for the other addresses.
+priv linear struct DialLane {
+    family: Option<bool>,
+    token: u64,
+    index: u64 = 0,
+    left: u64,
+    pending: Option<Dialed> = .None,
+    expires: u64 = std.u64.MAX,
+}
+
+priv fn close_route(move route: Dialed) needs { std.sys.Net } {
+    let Dialed { fd, .. } = route
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_lane(move lane: DialLane) needs { std.sys.Net } {
+    let DialLane { pending, .. } = lane
+    if move pending is .Some(route) { close_route(move route) }
+}
+
+priv fn start_route(addr: std.sys.SocketAddr, mut mptcp: bool) -> std.os.TcpConnectStart
+    needs { std.sys.Net, Native } fails { Error } {
+    if std.os.target() is .Linux && mptcp {
+        let attempt = try start_multipath(addr)
+        match move attempt {
+            .Ok(started) => return started,
+            .Err(e) => {
+                if e.kind != .Unsupported { fail e }
+                mptcp = false
+            },
+        }
+    }
+    std.sys.Net.connect_start(addr) catch { e => fail network_error(e) }
+}
+
+priv fn next_route(mut lane: DialLane, targets: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller,
+                   mut mptcp: bool, end: u64, mut failure: Error) -> Option<Dialed>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Native } fails { Error } {
+    while lane.pending.is_none() && lane.index < targets.len() && lane.left > 0 {
+        let addr = targets[lane.index]
+        lane.index += 1
+        if lane.family is .Some(v6) && addr.is_v6() != v6 { continue }
+        let until = address_deadline(end, lane.left)?
+        lane.left -= 1
+        let attempt = try start_route(addr, mut mptcp)
+        match move attempt {
+            .Ok(.Connected { fd }) => {
+                let multipath: Option<bool> = if mptcp { query_multipath(fd) } else { .Some(false) }
+                return .Some(Dialed { fd, remote: addr, multipath })
+            },
+            .Ok(.InProgress { fd }) => {
+                errdefer std.sys.Net.close_quiet(move fd)
+                let interest = std.sys.Interest.of(.Writable)
+                let token = std.sys.Token { raw: lane.token }
+                std.sys.Poll.register_fd(mut poller, fd.borrow(), token, interest) catch { e => fail network_error(e) }
+                let multipath: Option<bool> = if mptcp { .None } else { .Some(false) }
+                let prior = std.mem.replace(mut lane.pending, .Some(Dialed { fd, remote: addr, multipath }))
+                if move prior is .Some(old) { close_route(move old) }
+                lane.expires = until
+            },
+            .Err(e) => failure = e,
+        }
+    }
+    .None
+}
+
+priv fn finish_route(mut lane: DialLane, mut poller: std.sys.Poller, ready: bool, mut failure: Error)
+    -> Option<Dialed> needs { std.sys.Net, std.sys.Poll, Native, std.sys.Clock } fails { Error } {
+    if !ready && std.sys.Clock.now() < lane.expires { return .None }
+    let pending = lane.pending.take()
+    let .Some(route) = move pending else { return .None }
+    lane.expires = std.u64.MAX
+    errdefer close_route(move route)
+    std.sys.Poll.deregister_fd(mut poller, route.fd.borrow()) catch { e => fail network_error(e) }
+    if !ready {
+        failure = timed_out()
+    } else if (try std.sys.Net.connect_finish(route.fd)) is .Err(e) {
+        failure = network_error(e)
+    } else {
+        if route.multipath.is_none() { route.multipath = query_multipath(route.fd) }
+        return .Some(move route)
+    }
+    close_route(move route)
+    .None
+}
+
+priv fn dial_routes(host: str, port: u16, end: u64, delay: i64, multipath: bool)
+    -> Dialed needs { std.sys.Net, std.sys.Dns, std.sys.Poll, Native, std.sys.Clock } fails { Error } {
+    let targets = addresses(host, port)?
+    provide { DirectAttempt } { connect_routes(targets, end, delay, multipath)? }
+}
+
+priv fn connect_routes(targets: Vec<std.sys.SocketAddr>, end: u64, delay: i64, multipath: bool)
+    -> Dialed needs { std.sys.Net, std.sys.Poll, Native, std.sys.Clock, ConnectionAttempt } fails { Error } {
+    let failure = Error { kind: .Disconnected, reason: "no resolved address" }
+    if targets.is_empty() { fail failure }
+    let mptcp = multipath && std.os.target() is .Linux
+    let preferred = targets[0].is_v6()
+    let others = 0u64
+    if delay >= 0 {
+        for addr in targets {
+            if addr.is_v6() != preferred { others += 1 }
+        }
+    }
+    // A shared driver needs a wakeable poll even for a single IPv4 address.
+    if others == 0 && !mptcp && !ConnectionAttempt.background() { return serial_tcp(targets, end)? }
+    let first = DialLane {
+        family: if others == 0 { .None } else { .Some(preferred) },
+        token: 1, left: targets.len() - others,
+    }
+    defer close_lane(move first)
+    let second = DialLane { family: .Some(!preferred), token: 3, left: others }
+    defer close_lane(move second)
+    let poller = std.sys.Poll.open() catch { e => fail network_error(e) }
+    defer close_poll(mut poller)
+    ConnectionAttempt.watch(mut poller)?
+    let events: Vec<std.sys.PollEvent> = []
+    let start = deadline_ms(if delay <= 0 { 300u64 } else { delay.to_u64() })
+    let racing = false
+    loop {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let winner = next_route(mut first, targets, mut poller, mut mptcp, end, mut failure)?
+        if move winner is .Some(route) { return route }
+        if first.pending.is_none() || std.sys.Clock.now() >= start { racing = true }
+        if racing {
+            let other = next_route(mut second, targets, mut poller, mut mptcp, end, mut failure)?
+            if move other is .Some(route) { return route }
+        }
+        if first.pending.is_none() && second.pending.is_none() { fail failure }
+        let wake = std.num.min(first.expires, second.expires)
+        if !racing && others > 0 { wake = std.num.min(wake, start) }
+        let timeout = remaining(wake) ?? 0
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(timeout)) catch { e => fail network_error(e) }
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        if ConnectionAttempt.stopped() { fail driver_closed() }
+        let ready1 = false
+        let ready2 = false
+        for i in 0..count {
+            if events[i].token.raw == first.token { ready1 = true }
+            if events[i].token.raw == second.token { ready2 = true }
+        }
+        let a = finish_route(mut first, mut poller, ready1, mut failure)?
+        if move a is .Some(route) { return route }
+        let b = finish_route(mut second, mut poller, ready2, mut failure)?
+        if move b is .Some(route) { return route }
+        let _ = remaining(end)?
+    }
+}

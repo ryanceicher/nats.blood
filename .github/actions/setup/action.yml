@@ -1,0 +1,29 @@
+name: Prepare the NATS client toolchain
+description: Install the compiler, Go fixtures and Linux native dependencies
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: bench/go.mod
+        cache-dependency-path: |
+          bench/go.sum
+          tests/authfixture/go.sum
+          conformance/vectors/go.sum
+    - name: Install the native dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends clang lld libclang-rt-dev openssl pkg-config python3-venv
+        clang --version
+        openssl version
+    - name: Verify and install Blood
+      shell: bash
+      run: |
+        tools/install-blood.sh "$RUNNER_TEMP/blood"
+        echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+    - name: Fetch the pinned AWS-LC archive and check offline availability
+      shell: bash
+      run: |
+        blood pkg fetch
+        blood pkg fetch --offline

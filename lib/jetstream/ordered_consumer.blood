@@ -1,0 +1,188 @@
+namespace nats
+
+/// A reusable, single-owner ordered pull cursor. Sequential calls retain
+/// the server consumer while its delivery sequence is intact. Replacements
+/// start after the last message returned to the application.
+pub linear struct OrderedConsumer {
+    priv js: JetStream,
+    priv state: OrderedState,
+    priv cache: ConsumerInfo,
+    priv needs_reset: bool = false,
+    priv fetching: bool = false,
+    priv pending: u64,
+}
+
+pub fn OrderedConsumer.key(p: OrderedConsumer) -> Consumer { p.cache.consumer() }
+pub fn OrderedConsumer.cached_info(p: OrderedConsumer) -> view ConsumerInfo from { p } { p.cache }
+pub fn OrderedConsumer.stream_sequence(p: OrderedConsumer) -> u64 { p.state.stream_seq }
+pub fn OrderedConsumer.recoveries(p: OrderedConsumer) -> u64 { p.state.serial - 1 }
+
+priv fn ordered_handle(js: JetStream, move state: OrderedState, move info: ConsumerInfo) -> OrderedConsumer {
+    let pending = info.num_pending
+    pin_ordered_start(mut state, initial_ordered_sequence(info))
+    OrderedConsumer { js: js.clone(), state, cache: info, pending }
+}
+
+pub fn JetStream.ordered_consumer(js: JetStream, mut c: Client, stream: str, cfg: OrderedConfig)
+    -> OrderedConsumer needs { Network } fails { Error } {
+    let state = ordered_state(cfg)?
+    let info = js.create_consumer(mut c, stream, ordered_config(state)) catch {
+        Error { kind: .Conflict, .. } if !state.owner.is_empty() => {
+            alternate_prefix(mut state)
+            js.create_consumer(mut c, stream, ordered_config(state))?
+        },
+        e => fail e,
+    }
+    ordered_handle(js, move state, move info)
+}
+
+pub fn Stream.ordered_consumer(s: Stream, mut c: Client, cfg: OrderedConfig)
+    -> OrderedConsumer needs { Network } fails { Error } {
+    s.js.ordered_consumer(mut c, s.name(), cfg)?
+}
+
+pub fn OrderedConsumer.refresh(mut p: OrderedConsumer, mut c: Client) needs { Network } fails { Error } {
+    let info = p.js.consumer_info(mut c, p.key())?
+    refresh_ordered(mut p, move info)?
+}
+
+priv fn refresh_ordered(mut p: OrderedConsumer, move info: ConsumerInfo) fails { Error } {
+    if p.cache.created != info.created {
+        p.needs_reset = true
+        fail Error { kind: .Deleted, reason: "ordered consumer was replaced" }
+    }
+    p.pending = info.num_pending
+    p.cache = info
+}
+
+priv fn advance_generation(mut state: OrderedState) fails { Error } {
+    if state.stream_seq == std.u64.MAX || state.serial == std.u64.MAX {
+        fail Error { kind: .SequenceMismatch, reason: "ordered sequence exhausted" }
+    }
+    state.serial += 1
+    state.consumer_seq = 0
+}
+
+priv fn next_ordered_config(mut state: OrderedState) -> ConsumerConfig fails { Error } {
+    advance_generation(mut state)?
+    ordered_config(state)
+}
+
+priv fn installed_ordered(mut p: OrderedConsumer, move info: ConsumerInfo) {
+    p.cache = info
+    p.pending = p.cache.num_pending
+    p.needs_reset = false
+}
+
+priv fn renew_ordered(mut p: OrderedConsumer, mut c: Client) needs { Network } fails { Error } {
+    let old = p.key()
+    let cfg = next_ordered_config(mut p.state)?
+    let info = p.js.create_consumer(mut c, old.stream, cfg)?
+    installed_ordered(mut p, move info)
+    retire_ordered(p.js, mut c, old)
+}
+
+priv fn ordered_fetch_options(opts: FetchOptions) fails { Error } {
+    let _ = fetch_heartbeat(opts)?
+    if !opts.group.is_empty() { fail invalid("ordered consumers cannot use priority groups") }
+}
+
+priv fn recover_ordered(e: Error) -> bool {
+    e.kind == .Deleted || e.kind == .NoResponders || e.kind == .SequenceMismatch || e.kind == .MissedHeartbeat
+}
+
+// A partial batch is useful only through its first sequence gap. Return
+// that prefix and the error together. Do not advance past the gap, even
+// when additional messages have already arrived on this inbox.
+priv fn ordered_page(mut p: OrderedConsumer, key: Consumer, move page: MessageBatch) -> MessageBatch fails { Error } {
+    let bytes: u64 = 0
+    for i in 0..page.messages.len() {
+        let m = page.messages[i]
+        let result = try m.metadata_view()
+        if result is .Ok(md) && accept_ordered(mut p.state, key, md) {
+            p.pending = md.num_pending
+            bytes += m.size()
+            continue
+        }
+        let e = match result {
+            .Ok(_) => Error { kind: .SequenceMismatch, reason: "ordered consumer sequence mismatch" },
+            .Err(issue) => issue,
+        }
+        p.needs_reset = true
+        if i == 0 { fail e }
+        page.messages.truncate(i)
+        page.bytes = bytes
+        page.error = .Some(e)
+        return page
+    }
+    p.needs_reset = page.error.is_some()
+    page
+}
+
+/// No concurrent pulls can be started on the same linear cursor. One
+/// automatic reset is allowed when the first delivery fails. Check the
+/// returned batch for any error after a successfully received prefix.
+pub fn OrderedConsumer.fetch(mut p: OrderedConsumer, mut c: Client, opts: FetchOptions)
+    -> MessageBatch needs { Network } fails { Error } {
+    ordered_fetch_options(opts)?
+    p.fetching = true
+    let retried = false
+    loop {
+        if p.needs_reset { renew_ordered(mut p, mut c)? }
+        let key = p.key()
+        p.needs_reset = true
+        let result = try {
+            let batch = p.js.fetch(mut c, key, opts)?
+            ordered_page(mut p, key, move batch)?
+        }
+        match result {
+            .Ok(batch) => return batch,
+            .Err(e) => {
+                if retried || !recover_ordered(e) { fail e }
+                retried = true
+            },
+        }
+    }
+}
+
+pub fn OrderedConsumer.fetch_no_wait(mut p: OrderedConsumer, mut c: Client, batch: u64)
+    -> MessageBatch needs { Network } fails { Error } {
+    p.fetch(mut c, FetchOptions { batch, no_wait: true })?
+}
+
+pub fn OrderedConsumer.fetch_bytes(mut p: OrderedConsumer, mut c: Client, max_bytes: u64, wait_ms: u64)
+    -> MessageBatch needs { Network } fails { Error } {
+    if max_bytes == 0 { fail invalid("fetch_bytes needs a positive byte limit") }
+    p.fetch(mut c, FetchOptions { batch: 1000000, max_bytes, wait_ms })?
+}
+
+pub fn OrderedConsumer.next_msg(mut p: OrderedConsumer, mut c: Client, wait_ms: u64)
+    -> Message needs { Network } fails { Error } {
+    take_single(p.fetch(mut c, FetchOptions { wait_ms })?)?
+}
+
+/// Transfer cursor ownership to a continuous iterator. Releasing the
+/// iterator retires the ephemeral consumer, including after recovery.
+pub fn OrderedConsumer.into_messages(move p: OrderedConsumer, mut c: Client, opts: ConsumeOptions)
+    -> Messages needs { Network } fails { Error } {
+    if p.fetching {
+        release_ordered(mut c, move p)
+        fail invalid("ordered consumer is already in fetch mode")
+    }
+    if p.needs_reset && (try renew_ordered(mut p, mut c)) is .Err(e) {
+        release_ordered(mut c, move p)
+        fail e
+    }
+    let OrderedConsumer { js, state, cache, pending, .. } = p
+    let key = cache.consumer()
+    errdefer retire_ordered(js, mut c, key)
+    let feed = js.messages(mut c, key, ordered_feed_options(opts)?)?
+    feed.ordered = .Some(state)
+    feed.initial_pending = pending
+    feed
+}
+
+pub fn release_ordered(mut c: Client, move p: OrderedConsumer) needs { Network } {
+    let OrderedConsumer { js, cache, .. } = p
+    retire_ordered(js, mut c, cache.consumer())
+}

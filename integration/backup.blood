@@ -1,0 +1,64 @@
+namespace verify
+
+// The Wine fixture selects a memory store. Native hosts exercise file restore.
+priv fn backup_storage() -> nats.Storage needs { std.sys.Env } {
+    let kind = std.sys.Env.var("NATS_TEST_BACKUP_STORAGE") ?? "file"
+    if kind == "memory" { .Memory } else { .File }
+}
+
+// The CLI tests use separate brokers. Here the public API has only the
+// original connection available for both halves of the round trip.
+priv fn read_backup(data: std.bytes.Bytes, mut pos: u64, mut buf: std.bytes.Bytes, limit: u64) -> u64 {
+    let size = std.num.min(193u64, std.num.min(data.len() - pos, limit))
+    buf.push_bytes(data.view_range(pos, pos + size))
+    pos += size
+    size
+}
+
+priv fn backup_roundtrip(js: nats.JetStream, mut c: nats.Client) needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let storage = backup_storage()
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "SAVE", subjects: ["inbox"], storage })?
+    let _ = js.create_consumer(mut c, "SAVE", nats.ConsumerConfig { durable_name: "jobs" })?
+    let _ = js.publish(mut c, "inbox", "restore me")?
+    let data = std.bytes.Bytes.new()
+    let options = nats.SnapshotOptions { no_consumers: true, chunk_size: 1024 }
+    let snap = js.snapshot_stream(mut c, "SAVE", options) { part => data.push_bytes(part) }?
+    expect(snap.bytes == data.len() && snap.config()?.name == "SAVE" && snap.state()?.last_seq == 1, "snapshot data")?
+    js.delete_stream(mut c, "SAVE")?
+    let pos: u64 = 0
+    let result = js.restore_stream(mut c, snap) { buf, limit => read_backup(data, mut pos, mut buf, limit) }?
+    expect(result.config.storage == storage, "restored storage")?
+    expect(result.state.last_seq == 1 && js.get_msg(mut c, "SAVE", 1)?.text()? == "restore me", "restore result")?
+    expect(js.consumer_names(mut c, "SAVE")?.is_empty(), "unexpected restored consumer")?
+    let tiny = nats.SnapshotOptions { max_bytes: 1 }
+    let refused = try js.snapshot_stream(mut c, "SAVE", tiny) { _ => fail invalid("over limit chunk passed to sink") }
+    expect(refused is .Err(nats.Error { kind: .MaxPayload, .. }), "snapshot byte limit")?
+    nats.flush(mut c)?
+    expect(nats.num_subscriptions(c) == 0, "leaked backup subscription")?
+}
+
+priv fn shared_backup_run(s: nats.SharedJetStream, storage: nats.Storage)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    let _ = s.create_stream(nats.StreamConfig { name: "ROOM", subjects: ["room"], storage })?
+    let _ = s.create_consumer("ROOM", nats.ConsumerConfig { durable_name: "jobs" })?
+    let bytes = std.bytes.Bytes.zeroed(50191)
+    for i in 0..bytes.len() / 8 { bytes.put_u64_le(i * 8, i) }
+    let _ = s.publish("room", bytes.view_of())?
+    let data = std.bytes.Bytes.new()
+    let opts = nats.SnapshotOptions { chunk_size: 1024 }
+    let snap = s.snapshot_stream("ROOM", opts) { part => data.push_bytes(part) }?
+    expect(snap.bytes > 1024 && snap.state()?.messages == 1, "shared snapshot")?
+    s.delete_stream("ROOM")?
+    let pos: u64 = 0
+    let info = s.restore_stream(snap) { buf, limit => read_backup(data, mut pos, mut buf, limit) }?
+    expect(info.config.storage == storage, "shared restored storage")?
+    expect(info.state.messages == 1 && s.consumer_names("ROOM")?.contains("jobs"), "shared backup durable")?
+    let got = s.get_msg("ROOM", 1)?
+    expect(std.bytes.eq(got.data.view_of(), bytes.view_of()), "shared backup body")?
+}
+
+priv fn shared_backup(bus: nats.SharedClient) needs { std.sys.Clock, std.sys.Random, std.sys.Env } fails { nats.Error } {
+    let storage = backup_storage()
+    provide { nats.Messaging.Shared(bus) } { shared_backup_run(nats.SharedJetStream {}, storage)? }
+    expect(bus.snapshot()?.subscriptions == 0, "shared backup inbox leak")?
+}

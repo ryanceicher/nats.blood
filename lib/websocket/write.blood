@@ -1,0 +1,96 @@
+namespace nats
+
+priv fn ws_mask(mut buf: [u8], mask: [u8]) {
+    for i in 0..buf.len() { buf[i] ^= mask[i & 3] }
+}
+
+priv fn append_ws_frame(mut tx: std.bytes.Bytes, code: u8, data: [u8]) needs { std.sys.Random } fails { Error } {
+    let .Ok(mask) = try std.sys.Random.bytes(4) else { fail invalid("system randomness unavailable") }
+    tx.reserve(14 + data.len())
+    tx.push_byte(128 | code)
+    if data.len() < 126 {
+        tx.push_byte(128 | data.len().to_u8())
+    } else if data.len() <= 65535 {
+        tx.push_byte(254)
+        tx.push_u16_be(data.len().to_u16())
+    } else {
+        tx.push_byte(255)
+        tx.push_u64_be(data.len())
+    }
+    tx.push_bytes(mask)
+    let begin = tx.len()
+    tx.push_bytes(data)
+    ws_mask(mut tx.slice_mut(begin, begin + data.len()), mask)
+}
+
+// Store complete masked frames so that consuming the receive buffer cannot
+// change the reply payload. Coalesce adjacent PONGs within the current read
+// and flush before waiting on the peer, returning a result or writing data.
+priv fn queue_ws_control(mut tx: std.bytes.Bytes, mut pending: bool, code: u8, payload: [u8])
+    needs { std.sys.Random } fails { Error } {
+    if !pending { tx.clear() }
+    append_ws_frame(mut tx, code, payload)?
+    pending = true
+}
+
+priv fn flush_ws_controls(mut w: Wire, deadline: u64) needs { Network } fails { Error } {
+    if !w.ws.controls_pending { return }
+    let _ = remaining(deadline)?
+    w.stream.socket.may_have_written = false
+    write_stream(mut w.stream, w.ws.tx, deadline) catch {
+        e => {
+            // Keep intact frames for the next read or write. A TLS encoder
+            // or partial TCP send can have consumed a prefix of the batch.
+            let interrupted = e.kind == .Timeout || e.kind == .Cancelled
+            if interrupted && w.stream.tls == 0 && !w.stream.socket.may_have_written { fail e }
+            w.ws.controls_pending = false
+            w.ws.closing = true
+            if interrupted { fail Error { kind: .Disconnected, reason: "interrupted WebSocket control write" } }
+            fail e
+        },
+    }
+    w.ws.controls_pending = false
+}
+
+priv fn send_ws_frame(mut s: StreamSocket, mut tx: std.bytes.Bytes, code: u8,
+                      data: [u8], deadline: u64) needs { Network } fails { Error } {
+    tx.clear()
+    append_ws_frame(mut tx, code, data)?
+    write_stream(mut s, tx, deadline)?
+}
+
+priv fn ws_send_data(mut w: Wire, data: [u8], deadline: u64) needs { Network } fails { Error } {
+    // RFC 7692 section 7.2.3.4 permits a final DEFLATE block followed by
+    // the first byte of an empty stored block. Avoid compressing tiny data.
+    if w.ws.ready && w.ws.compress && data.len() >= 256 {
+        let compressed = std.compress.deflate.deflate_level(data, 1)
+        if compressed.len() + 1 < data.len() {
+            compressed.push(0)
+            return send_ws_frame(mut w.stream, mut w.ws.tx, 66, compressed, deadline)?
+        }
+    }
+    send_ws_frame(mut w.stream, mut w.ws.tx, 2, data, deadline)?
+}
+
+priv fn write_ws(mut w: Wire, data: [u8], deadline: u64) needs { Network } fails { Error } {
+    flush_ws_controls(mut w, deadline)?
+    if w.ws.closing { fail Error { kind: .Disconnected, reason: "WebSocket closed" } }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let _ = remaining(deadline)?
+        // Limit temporary memory and always respect the broker's frame cap.
+        let stop = std.num.min(data.len(), pos + std.num.min(w.ws.limit, 262144))
+        ws_send_data(mut w, data[pos..stop], deadline)?
+        pos = stop
+    }
+}
+
+priv fn close_ws(mut w: Wire) needs { Network } {
+    if !w.ws.active { return }
+    if (try flush_ws_controls(mut w, deadline_ms(10))) is .Err(_) { return }
+    if w.ws.closing { return }
+    w.ws.closing = true
+    let status = [3u8, 232u8]
+    if (try send_ws_frame(mut w.stream, mut w.ws.tx, 8, status, deadline_ms(10))) is .Err(_) { return }
+}
+

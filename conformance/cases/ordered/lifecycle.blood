@@ -1,0 +1,42 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn ordered_lifecycle_row(row: str, callbacks: bool) needs { TestHost } fails { Error } {
+    if row == "concurrent" {
+        type_rejected("ordered_twice", "use_after_move")?
+        verify_ordered_handle("fetch", row)?
+        return
+    }
+    if row.ends_with("restart") { ordered_across_restart(callbacks, row == "limit restart")?; return }
+    let c = connect_with(quick_options()?)?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    if row == "after fetch" { ordered_after_fetch(mut c, s)? }
+    else if row == "limit" || row == "limit reset" { ordered_limit(mut c, s, callbacks, row == "limit reset")? }
+    else if row == "gap" { ordered_gap(mut c, s, callbacks)? }
+    else if row.starts_with("stop") || row.starts_with("drain") {
+        with_shared(opts()?, SharedOptions {}) { bus => ordered_receivers(bus, s, row, callbacks)? }?
+        if row == "stop twice" { ordered_stop_twice(mut c, s)? }
+    }
+    else { ordered_recovery(mut c, s, row, callbacks)? }
+}
+
+// @go jetstream/test/ordered.TestOrderedConsumerMessages reject-js-control
+// @go jetstream/test/ordered.TestOrderedConsumerConsume reject-js-control
+priv fn js_ordered_lifecycle() needs { TestHost } fails { Error } {
+    let callbacks = port_id().ends_with("Consume")
+    let rows: Vec<str> = if callbacks {
+        ["delete", "early", "start", "restart", "missing", "after fetch", "concurrent", "limit",
+         "limit reset", "drain", "stop resetting", "drain after reset", "stop", "stop twice", "gap"]
+    } else {
+        ["delete", "restart", "missing", "limit", "limit reset", "after fetch", "concurrent",
+         "drain", "gap", "limit restart"]
+    }
+    let errors = ""
+    for i in 0..rows.len() {
+        let row = rows[i]
+        go_row(mut errors, i, try ordered_lifecycle_row(row, callbacks))
+    }
+    check(errors.is_empty(), errors)?
+}

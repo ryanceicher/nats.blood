@@ -1,0 +1,136 @@
+namespace verify
+
+priv layer Gateway.Forward: nats.EndpointHandler needs { nats.Messaging } {
+    fn handle(req: nats.ServiceRequest) -> nats.ServiceReply fails { nats.Error } {
+        let response = nats.Messaging.request("api.v1.echo", req.message.headers, req.message.data.view_of(), 1500)?
+        nats.ServiceReply { headers: response.headers, data: response.data }
+    }
+}
+
+priv fn shared_echo(bus: nats.SharedClient) -> nats.MicroService
+    needs { std.sys.Random, std.sys.Clock, nats.ServiceHooks } fails { nats.Error } {
+    let cfg = nats.ServiceConfig { name: "Echo", version: "1.0.0", description: "Blood service" }
+    cfg.metadata.insert("language", "Blood")
+    let srv = bus.add_service(cfg)?
+    errdefer nats.release_shared_service(bus, move srv)
+    let root = nats.ServiceGroup { prefix: "api" }
+    let v1 = root.group("v1")
+    let _ = srv.add_endpoint_shared(bus, v1.endpoint(nats.EndpointConfig { name: "echo" }))?
+    let _ = srv.add_endpoint_shared(bus, v1.endpoint(nats.EndpointConfig { name: "reject", queue_group: .Some("") }))?
+    srv.set_stats_data("echo", "custom")?
+    srv
+}
+
+priv fn echo_requests(mut srv: nats.MicroService, bus: nats.SharedClient)
+    needs { std.sys.Clock, nats.ServiceHooks } fails { nats.Error } {
+    provide { Echo.Live } {
+        for _ in 0..3 { srv.serve_one_shared(bus, 4000)? }
+    }
+    let stats = srv.stats()
+    expect(stats.endpoints[0].num_requests == 2 && stats.endpoints[1].num_errors == 1, "shared stats")?
+    srv.reset()
+    expect(srv.stats().endpoints[0].num_requests == 0, "shared reset")?
+    srv.stop_shared(bus)?
+    expect(srv.stopped(), "service still running")?
+}
+
+priv fn serve_shared_go(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, nats.ServiceHooks } fails { nats.Error } {
+    let srv = shared_echo(bus)?
+    defer nats.release_shared_service(bus, move srv)
+    std.sys.Stdio.write_out("ready\n") catch { _ => fail invalid("unable to signal readiness") }
+    echo_requests(mut srv, bus)?
+    expect(bus.snapshot()?.subscriptions == 0, "shared service leaked routes")?
+}
+
+priv fn echo_task(bus: nats.SharedClient, ready: std.sync.WaitFlag)
+    needs { std.sys.Random, std.sys.Clock, nats.ServiceHooks } fails { nats.Error } {
+    let srv = shared_echo(bus)?
+    defer nats.release_shared_service(bus, move srv)
+    ready.notify_all()
+    echo_requests(mut srv, bus)?
+}
+
+priv fn gateway_task(bus: nats.SharedClient, ready: std.sync.WaitFlag)
+    needs { std.sys.Random, std.sys.Clock, nats.ServiceHooks } fails { nats.Error } {
+    let srv = bus.add_service(nats.ServiceConfig { name: "Router", version: "2.0.1" })?
+    defer nats.release_shared_service(bus, move srv)
+    let _ = srv.add_endpoint_shared(bus, nats.EndpointConfig { name: "forward", subject: "api.forward" })?
+    provide { nats.Messaging.Shared(bus), Gateway.Forward } {
+        ready.notify_all()
+        srv.serve_one_shared(bus, 4000)?
+        srv.serve_one_shared(bus, 4000)?
+    }
+    expect(srv.stats().endpoints[0].num_requests == 2, "gateway stats")?
+}
+
+priv fn shared_service_client(bus: nats.SharedClient)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let opts = nats.ReplyOptions { limit: 2, timeout_ms: 1500, idle_ms: 0 }
+    expect(bus.service_pings("", "", opts)?.len() == 2, "multiple pings")?
+    expect(bus.service_infos("", "", opts)?.len() == 2, "multiple infos")?
+    let ping = bus.service_ping("Echo", "", 1000)?
+    let info = bus.service_info("Echo", ping.identity.id, 1000)?
+    expect(info.endpoints.len() == 2 && info.endpoints[1].queue_group == "", "service instance info")?
+    let m = bus.request("api.forward", "one", 2000)?
+    expect(m.text()? == "one" && m.headers.get("From") == "Blood", "nested call")?
+    let bad = bus.request("api.v1.reject", "rejected", 1500)?
+    expect(bad.headers.get("Nats-Service-Error-Code") == "422", "service rejection")?
+    expect(bus.service_stats_all("", "", opts)?.len() == 2, "multiple stats")?
+    let stats = bus.service_stats("Echo", "", 1500)?
+    expect(stats.endpoints[0].num_requests == 1 && stats.endpoints[1].num_errors == 1, "discovered stats")?
+    expect(bus.request("api.forward", "done", 2000)?.text()? == "done", "closing call")?
+}
+
+priv fn shared_services(bus: nats.SharedClient)
+    needs { std.sys.Random, std.sys.Clock, std.tasks.Tasks, nats.ServiceHooks } fails { nats.Error } {
+    let unrelated = bus.subscribe("elsewhere")?
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    let other = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move other)
+    scope {
+        let echo = fork { echo_task(bus, ready)? }
+        let proxy = fork { gateway_task(bus, other)? }
+        let result = try {
+            expect(ready.wait_timeout(1500000000) && other.wait_timeout(1500000000), "startup failed")?
+            bus.publish("elsewhere", "safe")?
+            shared_service_client(bus)?
+        }
+        let first = std.tasks.Task.join(move echo)
+        let second = std.tasks.Task.join(move proxy)
+        result_ok(result)?
+        result_ok(first)?
+        result_ok(second)?
+    }
+    expect(bus.next_for(unrelated, 1000)?.text()? == "safe", "service consumed an unrelated message")?
+    expect(bus.snapshot()?.subscriptions == 1, "service routes left behind")?
+    bus.unsubscribe(unrelated)?
+}
+
+priv fn shared_service_limits(bus: nats.SharedClient, denied: bool)
+    needs { std.sys.Random, std.sys.Clock, nats.ServiceHooks } fails { nats.Error } {
+    let srv = bus.add_service(nats.ServiceConfig { name: "Limit", version: "0.1.0" })?
+    defer nats.release_shared_service(bus, move srv)
+    let cfg = nats.EndpointConfig { name: "limited", limits: .Some(nats.PendingLimits { messages: 1 }) }
+    if denied {
+        expect((try srv.add_endpoint_shared(bus, cfg)) is .Err(nats.Error { kind: .Permission, .. }), "SUB denial")?
+        expect(srv.info().endpoints.len() == 0 && bus.snapshot()?.subscriptions == 9, "failed endpoint not rolled back")?
+        return
+    }
+    let sid = srv.add_endpoint_shared(bus, cfg)?
+    for _ in 0..4 { bus.post("limited", "test")? }
+    bus.flush()?
+    expect(bus.subscription_stats(sid)?.dropped == 3, "pending limit")?
+    provide { Echo.Live } {
+        expect((try srv.serve_one_shared(bus, 500)) is .Err(nats.Error { kind: .SlowConsumer, .. }), "missing drops")?
+        srv.serve_one_shared(bus, 500)?
+        let stats = srv.stats().endpoints[0]
+        expect(stats.num_requests == 1 && stats.num_errors == 2 && stats.last_error.contains("no reply subject"),
+               "one-way response error was not counted")?
+        bus.publish("limited", "no response")?
+        let msg = srv.next_shared(bus, 500)?
+        srv.respond_shared(bus, move msg, nats.ServiceReply { silent: true })?
+        expect(srv.stats().endpoints[0].num_errors == 2, "silent response counted as an error")?
+    }
+}

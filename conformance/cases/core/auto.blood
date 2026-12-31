@@ -1,0 +1,202 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn send_n(mut c: Client, subject: str, data: str, n: u64) needs { Network } fails { Error } {
+    for _ in 0..n { publish(mut c, subject, data)? }
+    flush(mut c)?
+}
+
+priv fn post_n(bus: SharedClient, subject: str, data: str, n: u64) needs { std.sys.Clock } fails { Error } {
+    for _ in 0..n { bus.publish(subject, data)? }
+    bus.flush()?
+}
+
+priv fn auto_expired(mut c: Client, sid: u64) needs { Network } fails { Error } {
+    check(!is_subscribed(c, sid), "still subscribed after ten")?
+    want_error(try auto_unsubscribe(mut c, sid, 10), .NoSubscription)?
+}
+
+// @go test/sub.TestServerAutoUnsub core
+priv fn auto_server() needs { TestHost } fails { Error } {
+    let before = resource_baseline()?
+    with_client(opts()?) { mut c =>
+        flush(mut c)?
+        let sid = subscribe(mut c, "foo")?
+        auto_unsubscribe(mut c, sid, 10)?
+        send_n(mut c, "foo", "Hello", 100)?
+        check(stats(c).in_msgs == 10, "server sent too many")?
+        let calls = listen(mut c, sid, 500) { mut _client, mut _m => .Continue }?
+        check(calls == 10, "callbacks after server limit")?
+        auto_expired(mut c, sid)?
+    }?
+    check_released(before, "leak after auto unsubscribe")?
+}
+
+// @go test/sub.TestClientSyncAutoUnsub core
+priv fn auto_sync() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    auto_unsubscribe(mut c, sid, 10)?
+    send_n(mut c, "foo", "Hello", 100)?
+    for _ in 0..10 { let _ = next_for(mut c, sid, 10)? }
+    want_error(try next_for(mut c, sid, 10), .NoSubscription)?
+    auto_expired(mut c, sid)?
+}
+
+// @go test/sub.TestClientChanAutoUnsub core
+priv fn auto_channel() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let ch = std.sync.Channel.new<Message>(10)
+    defer std.sync.Channel.release(move ch)
+    let sid = channel_subscribe(mut c, "foo", ch)?
+    auto_unsubscribe(mut c, sid, 10)?
+    send_n(mut c, "foo", "Hello", 100)?
+    for _ in 0..10 { check(ch.try_recv().is_ok(), "channel short")? }
+    check(ch.try_recv().is_err(), "channel exceeded ten")?
+    auto_expired(mut c, sid)?
+}
+
+priv fn auto_callback(bus: SharedClient, restart: bool) needs { TestHost } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    bus.auto_unsubscribe(sid, 10)?
+    let events = bus.watch_events(EventFilter {})?
+    defer release_listener(move events)
+    scope {
+        let worker = fork { bus.listen(sid, 3000) { mut _m => .Continue }? }
+        let action = try {
+            if restart {
+                post_n(bus, "foo", "Hello", 5)?
+                control("restart 0")?
+                let _ = await_kind(events, .Reconnected, 2000)?
+            }
+            post_n(bus, "foo", "Hello", if restart { 30 } else { 100 })?
+        }
+        let result = std.tasks.Task.join(move worker)
+        joined(move action)?
+        check(joined(move result)? == 10, "callback delivery limit")?
+    }
+    want_error(try bus.auto_unsubscribe(sid, 10), .NoSubscription)?
+}
+
+// @go test/sub.TestClientASyncAutoUnsub core
+priv fn auto_async() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => auto_callback(bus, false)? }?
+}
+
+// @go test/sub.TestAutoUnsubAndReconnect restart
+priv fn auto_reconnect() needs { TestHost } fails { Error } {
+    with_shared(quick_options()?, SharedOptions {}) { bus => auto_callback(bus, true)? }?
+}
+
+priv fn auto_reader(bus: SharedClient, sid: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let count: u64 = 0
+    loop {
+        let result = try bus.next_for(sid, 3000)
+        if result.is_ok() { count += 1 }
+        else { want_error(result, .NoSubscription)?; return count }
+    }
+}
+
+priv fn auto_parallel(bus: SharedClient) needs { TestHost } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    bus.auto_unsubscribe(sid, 100)?
+    bus.flush()?
+    let events = bus.watch_events(EventFilter {})?
+    defer release_listener(move events)
+    scope {
+        let a = fork { auto_reader(bus, sid)? }
+        let b = fork { auto_reader(bus, sid)? }
+        let c = fork { auto_reader(bus, sid)? }
+        let action = try {
+            post_n(bus, "foo", "Hello", 50)?
+            control("restart 0")?
+            let _ = await_kind(events, .Reconnected, 2000)?
+            post_n(bus, "foo", "Hello", 200)?
+        }
+        let ra = std.tasks.Task.join(move a)
+        let rb = std.tasks.Task.join(move b)
+        let rc = std.tasks.Task.join(move c)
+        joined(move action)?
+        check(joined(move ra)? + joined(move rb)? + joined(move rc)? == 100, "parallel delivery limit")?
+    }
+}
+
+// @go test/sub.TestAutoUnsubWithParallelNextMsgCalls restart
+priv fn auto_parallel_next() needs { TestHost } fails { Error } {
+    with_shared(quick_options()?, SharedOptions {}) { bus => auto_parallel(bus)? }?
+}
+
+// @go test/sub.TestAutoUnsubscribeFromCallback core
+priv fn adjust_auto_limit() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    for new_max in [4u64, 20u64] {
+        let sid = subscribe(mut c, "foo")?
+        auto_unsubscribe(mut c, sid, 10)?
+        send_n(mut c, "foo", "Hello", 1)?
+        let received: u64 = 0
+        let calls = listen(mut c, sid, 500) { mut client, mut msg =>
+            received += 1
+            check(received < 100, "unbounded callback")?
+            if received == 5 {
+                auto_unsubscribe(mut client, msg.sid, new_max)?
+                flush(mut client)?
+            }
+            publish(mut client, "foo", "Hello")?
+            .Continue
+        }?
+        check(calls == std.num.max(new_max, 5), "updated auto limit $new_max")?
+    }
+}
+
+// @go test/sub.TestAutoUnsubOnSyncSubCanStillRespond core
+priv fn auto_keep_response() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let subject = inbox(mut c)
+    let sid = subscribe(mut c, subject)?
+    auto_unsubscribe(mut c, sid, 1)?
+    let reply = inbox(mut c)
+    let output = subscribe(mut c, reply)?
+    publish_request(mut c, subject, reply, "")?
+    let m = next_for(mut c, sid, 1000)?
+    check(!is_subscribed(c, sid), "one-shot removed before respond")?
+    respond(mut c, m, "")?
+    let _ = next_for(mut c, output, 1000)?
+}
+
+priv fn close_subscriber(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    let start = std.sys.Clock.now()
+    scope {
+        let task = fork { wait_ms(5)?; bus.stop() }
+        let result = try bus.next_for(sid, 1000)
+        joined(std.tasks.Task.join(move task))?
+        want_error(result, .Closed)?
+    }
+    check(std.sys.Clock.now() - start <= 50000000, "next did not wake in 50ms")?
+}
+
+// @go test/sub.TestCloseSubRelease core
+priv fn close_sub_release() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => close_subscriber(bus)? }?
+}
+
+// @go test/sub.TestIsValidSubscriber core
+priv fn valid_subscriber() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    check(is_subscribed(c, sid), "valid immediately")?
+    send_n(mut c, "foo", "Hello", 10)?
+    let _ = next_for(mut c, sid, 200)?
+    unsubscribe(mut c, sid)?
+    want_error(try next_for(mut c, sid, 200), .NoSubscription)?
+}
+
+// @go test/sub.TestNextMsgCallOnClosedSub core
+priv fn next_on_closed() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => unsub_during_next(bus)? }?
+}

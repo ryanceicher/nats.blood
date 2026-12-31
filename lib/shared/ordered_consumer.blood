@@ -1,0 +1,101 @@
+namespace nats
+
+pub fn SharedJetStream.ordered_consumer(s: SharedJetStream, stream: str, cfg: OrderedConfig)
+    -> OrderedConsumer needs { Messaging, std.sys.Random } fails { Error } {
+    let state = ordered_state(cfg)?
+    let info = s.create_consumer(stream, ordered_config(state)) catch {
+        Error { kind: .Conflict, .. } if !state.owner.is_empty() => {
+            alternate_prefix(mut state)
+            s.create_consumer(stream, ordered_config(state))?
+        },
+        e => fail e,
+    }
+    ordered_handle(s.context, move state, move info)
+}
+
+pub fn Stream.ordered_consumer_shared(s: Stream, cfg: OrderedConfig)
+    -> OrderedConsumer needs { Messaging, std.sys.Random } fails { Error } {
+    s.js.shared().ordered_consumer(s.name(), cfg)?
+}
+
+pub fn OrderedConsumer.refresh_shared(mut p: OrderedConsumer) needs { Messaging } fails { Error } {
+    let info = p.js.shared().consumer_info(p.key())?
+    refresh_ordered(mut p, move info)?
+}
+
+priv fn renew_ordered_shared(mut p: OrderedConsumer) needs { Messaging, std.sys.Random } fails { Error } {
+    let old = p.key()
+    let cfg = next_ordered_config(mut p.state)?
+    let s = p.js.shared()
+    let info = s.create_consumer(old.stream, cfg)?
+    installed_ordered(mut p, move info)
+    if (try s.delete_consumer(old)) is .Err(e) && !e.is_not_found() { fail e }
+}
+
+pub fn OrderedConsumer.fetch_shared(mut p: OrderedConsumer, opts: FetchOptions)
+    -> MessageBatch needs { Messaging, Pulls, std.sys.Random } fails { Error } {
+    ordered_fetch_options(opts)?
+    p.fetching = true
+    let retried = false
+    loop {
+        if p.needs_reset { renew_ordered_shared(mut p)? }
+        let key = p.key()
+        p.needs_reset = true
+        let result = try {
+            let batch = Pulls.fetch(p.js, key, opts)?
+            ordered_page(mut p, key, move batch)?
+        }
+        match result {
+            .Ok(batch) => return batch,
+            .Err(e) => {
+                if retried || !recover_ordered(e) { fail e }
+                retried = true
+            },
+        }
+    }
+}
+
+pub fn OrderedConsumer.fetch_no_wait_shared(mut p: OrderedConsumer, batch: u64)
+    -> MessageBatch needs { Messaging, Pulls, std.sys.Random } fails { Error } {
+    p.fetch_shared(FetchOptions { batch, no_wait: true })?
+}
+
+pub fn OrderedConsumer.fetch_bytes_shared(mut p: OrderedConsumer, max_bytes: u64, wait_ms: u64)
+    -> MessageBatch needs { Messaging, Pulls, std.sys.Random } fails { Error } {
+    if max_bytes == 0 { fail invalid("fetch_bytes needs a positive byte limit") }
+    p.fetch_shared(FetchOptions { batch: 1000000, max_bytes, wait_ms })?
+}
+
+pub fn OrderedConsumer.next_msg_shared(mut p: OrderedConsumer, wait_ms: u64)
+    -> Message needs { Messaging, Pulls, std.sys.Random } fails { Error } {
+    take_single(p.fetch_shared(FetchOptions { wait_ms })?)?
+}
+
+pub fn OrderedConsumer.into_messages_shared(move p: OrderedConsumer, opts: ConsumeOptions)
+    -> SharedMessages needs { Messaging, std.sys.Random } fails { Error } {
+    if p.fetching {
+        let _ = release_shared_ordered(move p)
+        fail invalid("ordered consumer is already in fetch mode")
+    }
+    if p.needs_reset && (try renew_ordered_shared(mut p)) is .Err(e) {
+        let _ = release_shared_ordered(move p)
+        fail e
+    }
+    let OrderedConsumer { js, state, cache, pending, .. } = p
+    let key = cache.consumer()
+    let s = js.shared()
+    errdefer { let _ = try s.delete_consumer(key) }
+    let feed = s.messages(key, ordered_feed_options(opts)?)?
+    feed.initial_pending = pending
+    feed.backlog = pending
+    feed.ordered = .Some(state)
+    feed
+}
+
+pub fn release_shared_ordered(move p: OrderedConsumer) -> Option<Error> needs { Messaging } {
+    let OrderedConsumer { js, cache, .. } = p
+    if (try js.shared().delete_consumer(cache.consumer())) is .Err(e) && !e.is_not_found() {
+        return .Some(e)
+    }
+    .None
+}

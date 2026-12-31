@@ -1,0 +1,261 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/reconnect.TestReconnectTotalTime
+priv fn total_reconnect_delay() needs { TestHost } fails { Error } {
+    let o = Options {}
+    check(o.max_reconnect * o.reconnect_wait_ms >= 120000, "less than two minutes of retries")?
+}
+
+// @go test/reconnect.TestDefaultReconnectJitter
+priv fn default_jitter() needs { TestHost } fails { Error } {
+    let o = Options {}
+    check(o.reconnect_jitter_ms == 100 && o.reconnect_tls_jitter_ms == 1000, "default reconnect jitter")?
+}
+
+// @go test/reconnect.TestReconnectAllowedFlags restart
+priv fn still_reconnecting() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = 2
+    o.reconnect_wait_ms = 1000
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter { kinds: [.Disconnected, .Closed] })?
+        defer release_listener(move events)
+        control("stop 0")?
+        single_event(events, .Disconnected, 0)?
+        want_error(try events.next(500), .Timeout)?
+        check(!bus.is_closed() && bus.status() == .Reconnecting, "wrong state during backoff")?
+    }?
+}
+
+priv fn interrupt_backoff(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let events = bus.watch_events(EventFilter { kinds: [.Closed] })?
+    defer release_listener(move events)
+    scope {
+        let closer = fork { bus.stop() }
+        let seen = try await_kind(events, .Closed, 3000)
+        std.tasks.Task.join(move closer)
+        let _ = joined(move seen)?
+    }
+}
+
+// @go test/reconnect.TestConnCloseBreaksReconnectLoop restart
+priv fn close_during_retry() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = 100
+    o.reconnect_wait_ms = 100
+    with_test_driver(o) { bus =>
+        control("stop 0")?
+        wait_ms(1000)?
+        check(!bus.is_closed(), "retries already exhausted")?
+        interrupt_backoff(bus)?
+    }?
+}
+
+// @go test/reconnect.TestIsClosed restart
+// @go test/reconnect.TestIsReconnectingAndStatus restart
+priv fn retry_state() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    let full_status = port_id().ends_with("AndStatus")
+    o.max_reconnect = if full_status { 10000 } else { std.u64.MAX }
+    o.reconnect_wait_ms = 100
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        check(!bus.is_closed() && bus.status() == .Connected, "not initially connected")?
+        control("stop 0")?
+        let _ = await_kind(events, .Disconnected, 2000)?
+        let _ = await_kind(events, .Reconnecting, 2000)?
+        check(!bus.is_closed() && (!full_status || bus.status() == .Reconnecting), "during reconnect")?
+        control("start 0")?
+        let _ = await_kind(events, .Reconnected, 2000)?
+        check(!bus.is_closed() && bus.status() == .Connected, "after reconnect")?
+        stop_observed(bus)?
+        check(bus.is_closed() && bus.status() == .Closed, "after close")?
+    }?
+}
+
+// @go test/reconnect.TestBasicReconnectFunctionality restart
+priv fn publish_during_reconnect() needs { TestHost } fails { Error } {
+    with_test_driver(quick_options()?) { bus =>
+        let sid = bus.subscribe("foo")?
+        bus.flush()?
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("stop 0")?
+        let _ = await_kind(events, .Disconnected, 2000)?
+        bus.publish("foo", "bar")?
+        control("start 0")?
+        let _ = await_kind(events, .Reconnected, 5000)?
+        bus.flush_timeout(5000)?
+        check(bus.next_for(sid, 1000)?.text()? == "bar", "lost buffered publication")?
+        check(bus.stats()?.reconnects == 1, "expected one reconnect")?
+    }?
+}
+
+// @go test/reconnect.TestExtendedReconnectFunctionality restart
+priv fn subscribe_while_disconnected() needs { TestHost } fails { Error } {
+    with_test_driver(quick_options()?) { bus =>
+        let foo = bus.subscribe("foo")?
+        let remove = bus.subscribe("foobar")?
+        bus.publish("foo", "bar")?
+        bus.flush()?
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("stop 0")?
+        let _ = await_kind(events, .Disconnected, 2000)?
+        let bar = bus.subscribe("bar")?
+        bus.unsubscribe(remove)?
+        bus.publish("foo", "bar")?
+        bus.publish("bar", "bar")?
+        control("start 0")?
+        let _ = await_kind(events, .Reconnected, 2000)?
+        bus.publish("foobar", "bar")?
+        bus.publish("foo", "bar")?
+        let done = bus.subscribe("done")?
+        bus.publish("done", "")?
+        let _ = bus.next_for(done, 1000)?
+        for sid in [foo, foo, bar, foo] {
+            check(bus.next_for(sid, 1000)?.text()? == "bar", "restored subscriptions")?
+        }
+        check(bus.stats()?.in_msgs == 5 && bus.stats()?.pending_msgs == 0, "unexpected extra message")?
+    }?
+}
+
+priv fn unique_queue_messages(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    let delivered: Set<u64> = Set.new()
+    for i in 0..10 { bus.publish("foo.bar", "$i")? }
+    bus.flush()?
+    for _ in 0..10 {
+        let index = number(bus.next_timeout(1000)?.text()?)?
+        check(index < 10 && delivered.insert(index), "invalid or duplicate queue message $index")?
+    }
+    check(bus.stats()?.pending_msgs == 0, "extra queue deliveries")?
+}
+
+// @go test/reconnect.TestQueueSubsOnReconnect restart
+priv fn queue_reconnect() needs { TestHost } fails { Error } {
+    with_test_driver(quick_options()?) { bus =>
+        for _ in 0..2 { let _ = bus.queue_subscribe("foo.bar", "workers")? }
+        bus.flush()?
+        unique_queue_messages(bus)?
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("restart 0")?
+        let _ = await_kind(events, .Reconnected, 2000)?
+        unique_queue_messages(bus)?
+    }?
+}
+
+priv fn publish_through_outage(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } fails { Error } {
+    let events = bus.watch_events(EventFilter {})?
+    defer release_listener(move events)
+    let stop = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move stop) }
+    scope {
+        let worker = fork {
+            let sent = 0u64
+            while stop.load(.Acquire) == 0 {
+                for _ in 0..2000 {
+                    if (try bus.publish("foo", "hello")).is_ok() { sent += 1 }
+                }
+                wait_ms(100)?
+            }
+            sent
+        }
+        let outage = try {
+            wait_ms(500)?
+            control("stop 0")?
+            let _ = await_kind(events, .Reconnecting, 2000)?
+            wait_ms(1000)?
+            control("start 0")?
+            let _ = await_kind(events, .Reconnected, 5000)?
+        }
+        stop.store(1, .Release)
+        let result = std.tasks.Task.join(move worker)
+        joined(move outage)?
+        check(joined(move result)? >= 2000, "insufficient publish load")?
+    }
+}
+
+// @go test/reconnect.TestFullFlushChanDuringReconnect restart
+priv fn full_flush_queue() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = 10000
+    o.reconnect_wait_ms = 100
+    with_test_driver(o) { bus => publish_through_outage(bus)? }?
+}
+
+// @go test/reconnect.TestReconnectVerbose restart
+priv fn verbose_reconnect() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.verbose = true
+    o.reconnect_wait_ms = 50
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("restart 0")?
+        let _ = await_kind(events, .Reconnected, 2000)?
+        bus.flush()?
+    }?
+}
+
+// @go test/reconnect.TestReconnectBufSizeOption core
+priv fn reconnect_capacity() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.reconnect_buffer = 32
+    let c = connect_with(o)?
+    defer close(move c)
+    check(c.options.reconnect_buffer == 32, "expected 32-byte buffer")?
+}
+
+// @go test/reconnect.TestReconnectBufSize restart
+// @go test/reconnect.TestReconnectBufSizeDisable restart
+priv fn offline_capacity_limit() needs { TestHost } fails { Error } {
+    let disabled = port_id().ends_with("Disable")
+    let o = opts()?
+    o.reconnect_buffer = if disabled { 0 } else { 32 }
+    o.allow_final_reconnect_frame = true
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("stop 0")?
+        let _ = await_kind(events, .Disconnected, 2000)?
+        if !disabled {
+            bus.publish("foo", "food")?
+            // Each full frame is 17 bytes. Go tests the buffer before
+            // appending, so the second publish succeeds even at 32 bytes.
+            check((try bus.publish("foo", "food")).is_ok(), "second 17-byte PUB rejected at a 32-byte reconnect limit")?
+        }
+        want_error(try bus.publish("foo", "food"), .ReconnectBuffer)?
+        let size = bus.snapshot()?.buffered
+        if disabled { check(size == 0, "buffered bytes while disabled")? }
+    }?
+}
+
+// @go test/reconnect.TestConnCloseNoCallback core
+priv fn no_callbacks_on_close() needs { TestHost } fails { Error } {
+    for manual in [true, false] {
+        let o = opts()?
+        if manual { o.no_callbacks_after_client_close = true }
+        else { o.apply([.Some(.NoCallbacksAfterClientClose)])? }
+        with_test_driver(o) { bus =>
+            let events = bus.watch_events(EventFilter { kinds: [.Disconnected, .Closed] })?
+            defer release_listener(move events)
+            let stopped = bus.watch_events(EventFilter {})?
+            defer release_listener(move stopped)
+            stopped.stop()
+            bus.flush()?
+            bus.stop()
+            check(events.next(1000)?.is_none(), "callback after close")?
+            check(events.is_closed() && events.pending() == 0 && bus.status() == .Closed, "listener not retired")?
+            check(stopped.is_closed() && stopped.pending() == 0, "manually detached listener")?
+        }?
+        let c = connect_with(o)?
+        let listener = try watch_events(c, EventFilter {})
+        close(move c)
+        let .Ok(events) = move listener else { fail invalid("listener not installed") }
+        defer release_listener(move events)
+        check(events.is_closed() && events.pending() == 0, "direct close callback")?
+    }
+}

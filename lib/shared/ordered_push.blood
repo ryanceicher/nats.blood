@@ -1,0 +1,99 @@
+namespace nats
+
+/// Ordered push delivery over a shared connection. One task owns the
+/// cursor. Other tasks can continue using the driver during a reset.
+pub linear struct SharedOrderedPush {
+    priv sub: SharedPushSubscription,
+    priv order: PushOrder,
+}
+
+pub fn SharedJetStream.ordered_push(s: SharedJetStream, stream: str, cfg: OrderedConfig, opts: OrderedPushOptions)
+    -> SharedOrderedPush needs { Messaging, Inboxes, std.sys.Random } fails { Error } {
+    let order = push_order(s.context, cfg, opts)?
+    let sub = s.subscribe_push(stream, push_config(order)?)?
+    pin_ordered_start(mut order.state, sub.start_sequence)
+    SharedOrderedPush { sub, order }
+}
+
+pub fn SharedOrderedPush.key(p: SharedOrderedPush) -> Consumer { p.sub.consumer.clone() }
+pub fn SharedOrderedPush.sid(p: SharedOrderedPush) -> u64 { p.sub.sid() }
+pub fn SharedOrderedPush.stream_sequence(p: SharedOrderedPush) -> u64 { p.order.state.stream_seq }
+pub fn SharedOrderedPush.recoveries(p: SharedOrderedPush) -> u64 { p.order.recoveries }
+pub fn SharedOrderedPush.is_closed(p: SharedOrderedPush) -> bool { p.sub.is_closed() }
+
+priv fn resume_shared_push(mut p: SharedOrderedPush, deadline: u64)
+    needs { Messaging, Inboxes, std.sys.Clock, std.sys.Random } fails { Error } {
+    let js = recovery_context(p.order, deadline)?.shared()
+    let limit = push_remaining(Inboxes.push_stats(p.sub.inbox)?, p.order.state.consumer_seq)?
+    let order = p.order.clone()
+    let cfg = replacement_config(mut order)?
+    let key = p.key()
+    let next = create_shared_push(js, key.stream, cfg, limit)?
+    p.order = order
+    let old = std.mem.replace(mut p.sub, move next)
+    p.order.reset = false
+    p.order.recoveries += 1
+    release_shared_push(move old)
+    if (try js.delete_consumer(key)) is .Err(e) && !e.is_not_found() { fail e }
+}
+
+pub fn SharedOrderedPush.next(mut p: SharedOrderedPush, timeout_ms: u64)
+    -> Option<Message> needs { Messaging, Inboxes, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until = deadline_ms(timeout_ms)
+    let failures: u64 = 0
+    loop {
+        if p.is_closed() { return .None }
+        if p.order.reset {
+            if p.sub.draining || p.order.opts.max_recoveries == 0 { fail push_gap() }
+            resume_shared_push(mut p, until)?
+            failures += 1
+        }
+        let outcome = try {
+            let msg = shared_push_until(mut p.sub, until, .Some(p.order.state.consumer_seq))?
+            accept_push(mut p.order, p.sub.consumer, msg)?
+            msg
+        }
+        match move outcome {
+            .Ok(msg) => return .Some(msg),
+            .Err(e) => {
+                if e.kind == .NoSubscription {
+                    p.sub.stopped = true
+                    return .None
+                }
+                push_failure(mut p.order, p.sub.draining, failures, e)?
+            },
+        }
+    }
+}
+
+pub fn SharedOrderedPush.drain(mut p: SharedOrderedPush) needs { Inboxes } fails { Error } { p.sub.drain()? }
+pub fn SharedOrderedPush.stop(mut p: SharedOrderedPush) needs { Inboxes } { p.sub.stop() }
+
+pub fn SharedOrderedPush.consume(mut p: SharedOrderedPush, idle_ms: u64, handle: (mut Message) -> Flow fails E)
+    -> u64 needs { Messaging, Inboxes, std.sys.Clock, std.sys.Random } fails { Error, E } {
+    let n: u64 = 0
+    while p.next(idle_ms)? is .Some(msg) {
+        n += 1
+        match handle(mut msg)? {
+            .Continue => {},
+            .Drain => p.drain()?,
+            .Stop => { p.stop(); break },
+        }
+    }
+    n
+}
+
+pub fn release_shared_ordered_push(move p: SharedOrderedPush) -> Option<Error> needs { Messaging, Inboxes } {
+    let SharedOrderedPush { sub, order } = p
+    let key = sub.consumer.clone()
+    let owned = Inboxes.owns(sub.inbox)
+    release_shared_push(move sub)
+    if !owned { return .Some(invalid("ordered push belongs to another connection")) }
+    if (try order.js.shared().delete_consumer(key)) is .Err(e) && !e.is_not_found() { return .Some(e) }
+    .None
+}
+
+pub fn Stream.ordered_push_shared(s: Stream, cfg: OrderedConfig, opts: OrderedPushOptions)
+    -> SharedOrderedPush needs { Messaging, Inboxes, std.sys.Random } fails { Error } {
+    s.js.shared().ordered_push(s.name(), cfg, opts)?
+}

@@ -1,0 +1,93 @@
+namespace verify
+
+priv fn cursor_cfg() -> nats.OrderedConfig {
+    nats.OrderedConfig { name_prefix: "tail", filter_subjects: ["tail.keep"] }
+}
+
+priv fn cursor_stream() -> nats.StreamConfig {
+    nats.StreamConfig { name: "TAIL", subjects: ["tail.*"], storage: .Memory }
+}
+
+priv fn check_page(batch: nats.MessageBatch, first: u64, count: u64) fails { nats.Error } {
+    batch.check()?
+    expect(batch.messages.len() == count, "expected $count ordered deliveries, got ${batch.messages.len()}")?
+    let bytes: u64 = 0
+    for i in 0..count {
+        let m = batch.messages[i]
+        let seq = first + i
+        expect(m.text()? == "$seq" && m.metadata()?.stream_seq == 2 * seq, "ordered fetch sequence gap")?
+        bytes += m.size()
+    }
+    expect(bytes == batch.bytes, "ordered byte accounting")?
+}
+
+priv fn independent_ordered(js: nats.JetStream, mut c: nats.Client, other: nats.Consumer)
+    needs { nats.Network } fails { nats.Error } {
+    let p = js.ordered_consumer(mut c, "TAIL", cursor_cfg())?
+    defer nats.release_ordered(mut c, move p)
+    expect(p.key() != other && p.key().name.starts_with("tail_"), "ordered prefix conflict")?
+    expect(p.next_msg(mut c, 500)?.text()? == "1", "independent cursor already advanced")?
+}
+
+priv fn cursor_direct(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let stream = js.stream(mut c, "TAIL")?
+    let p = stream.ordered_consumer(mut c, cursor_cfg())?
+    defer nats.release_ordered(mut c, move p)
+    expect(p.cached_info().num_pending == 6, "ordered cached state")?
+    independent_ordered(js, mut c, p.key())?
+    check_page(p.fetch_no_wait(mut c, 2)?, 1, 2)?
+    let old = p.key()
+    js.delete_consumer(mut c, old)?
+    expect(p.next_msg(mut c, 500)?.text()? == "3", "ordered reset position")?
+    expect(old != p.key() && p.stream_sequence() == 6 && p.recoveries() == 1, "ordered reset statistics")?
+    p.refresh(mut c)?
+    expect(p.cached_info().num_pending == 3, "wrong refreshed pending")?
+    check_page(p.fetch_bytes(mut c, 4096, 50)?, 4, 3)?
+    check_page(p.fetch_no_wait(mut c, 10)?, 7, 0)?
+    expect((try p.next_msg(mut c, 20)) is .Err(nats.Error { kind: .Timeout, .. }), "expected timeout")?
+    let _ = js.publish(mut c, "tail.ignore", "unused")?
+    let _ = js.publish(mut c, "tail.keep", "7")?
+    check_page(p.fetch(mut c, nats.FetchOptions { batch: 1 })?, 7, 1)?
+}
+
+priv fn scenario_cursor(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let _ = js.create_stream(mut c, cursor_stream())?
+    for seq in 1..7 {
+        let _ = js.publish(mut c, "tail.ignore", "unused")?
+        let _ = js.publish(mut c, "tail.keep", "$seq")?
+    }
+    cursor_direct(js, mut c)?
+    expect(js.consumer_names(mut c, "TAIL")?.is_empty() && nats.num_subscriptions(c) == 0, "ordered cursor leak")?
+}
+
+priv fn cursor_shared(js: nats.SharedJetStream)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random } fails { nats.Error } {
+    let stream = js.stream("TAIL")?
+    let p = stream.ordered_consumer_shared(cursor_cfg())?
+    defer { let _ = nats.release_shared_ordered(move p) }
+    expect(p.cached_info().num_pending == 6, "initial shared cursor")?
+    check_page(p.fetch_no_wait_shared(2)?, 1, 2)?
+    let old = p.key()
+    js.delete_consumer(old)?
+    expect(p.next_msg_shared(500)?.text()? == "3", "ordered shared cursor advanced")?
+    expect(old != p.key() && p.stream_sequence() == 6 && p.recoveries() == 1, "shared reset stats")?
+    p.refresh_shared()?
+    expect(p.cached_info().num_pending == 3, "shared refreshed pending")?
+    check_page(p.fetch_bytes_shared(4096, 50)?, 4, 3)?
+    check_page(p.fetch_no_wait_shared(10)?, 7, 0)?
+    expect((try p.next_msg_shared(20)) is .Err(nats.Error { kind: .Timeout, .. }), "expected shared timeout")?
+}
+
+priv fn shared_cursor(bus: nats.SharedClient)
+    needs { std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let _ = js.create_stream(cursor_stream())?
+        for seq in 1..7 {
+            let _ = js.publish("tail.ignore", "unused")?
+            let _ = js.publish("tail.keep", "$seq")?
+        }
+        cursor_shared(js)?
+        expect(js.consumer_names("TAIL")?.is_empty() && bus.snapshot()?.subscriptions == 0, "shared cursor leak")?
+    }
+}

@@ -1,0 +1,86 @@
+namespace nats
+
+priv fn shared_record(o: SharedObjectStore, name: str) -> ObjectRecord needs { Messaging } fails { Error } {
+    read_object_record(o.store, name) { opts =>
+        let js = o.store.js.shared()
+        js.get_message(o.store.stream, opts, use_direct_object_reads(o.store)) catch {
+            Error { kind: .NoResponders, .. } if use_direct_object_reads(o.store) => js.get_message(o.store.stream, opts, false)?,
+            e => fail e,
+        }
+    }?
+}
+
+priv fn shared_existing(o: SharedObjectStore, name: str) -> Option<ObjectRecord> needs { Messaging } fails { Error } {
+    let result = shared_record(o, name) catch {
+        Error { kind: .NotFound, .. } => return .None,
+        e => fail e,
+    }
+    .Some(result)
+}
+
+pub fn SharedObjectStore.info_including_deleted(o: SharedObjectStore, name: str)
+    -> ObjectInfo needs { Messaging } fails { Error } {
+    shared_record(o, name)?.info
+}
+
+pub fn SharedObjectStore.info(o: SharedObjectStore, name: str) -> ObjectInfo needs { Messaging } fails { Error } {
+    visible_object(o.info_including_deleted(name)?)?
+}
+
+priv fn shared_metadata(store: ObjectStore, mut info: ObjectInfo, revision: u64)
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    emit_metadata(store, mut info, revision) { subject, data, opts =>
+        store.js.shared().publish_with(subject, data, opts)?
+    }?
+}
+
+priv fn shared_purge_chunks(store: ObjectStore, id: str) needs { Messaging } fails { Error } {
+    let filter = chunks_subject(store.bucket, id)?
+    let _ = store.js.shared().purge_stream(store.stream, PurgeOptions { filter })?
+}
+
+pub fn SharedObjectStore.delete(o: SharedObjectStore, name: str) needs { Messaging, std.sys.Clock } fails { Error } {
+    let current = shared_record(o, name)?
+    mark_deleted(mut current.info)
+    let _ = shared_metadata(o.store, mut current.info, current.revision)?
+    shared_purge_chunks(o.store, current.info.nuid)?
+}
+
+/// A rename can temporarily expose both names. A concurrent source
+/// replacement yields Conflict. Inspect both names on a transport error.
+pub fn SharedObjectStore.update_meta(o: SharedObjectStore, name: str, meta: ObjectMeta)
+    -> ObjectInfo needs { Messaging, std.sys.Clock } fails { Error } {
+    let current = shared_record(o, name)?
+    let target = change_metadata(mut current, meta) { new_name => shared_existing(o, new_name)? }?
+    let revision = shared_metadata(o.store, mut current.info, target)?
+    finish_rename(o.store, name, current.revision, meta.name, revision) { opts =>
+        o.store.js.shared().purge_stream(o.store.stream, opts)?
+    }?
+    current.info
+}
+
+priv fn shared_link(o: SharedObjectStore, name: str, move link: ObjectLink)
+    -> ObjectInfo needs { Messaging, std.sys.Clock, std.sys.Random } fails { Error } {
+    let entry = new_link(o.store, name, move link, shared_existing(o, name)?)?
+    let _ = shared_metadata(o.store, mut entry.info, entry.revision)?
+    entry.info
+}
+
+pub fn SharedObjectStore.add_link(o: SharedObjectStore, name: str, target: ObjectInfo)
+    -> ObjectInfo needs { Messaging, std.sys.Clock, std.sys.Random } fails { Error } {
+    shared_link(o, name, object_link(target)?)?
+}
+
+pub fn SharedObjectStore.add_bucket_link(o: SharedObjectStore, name: str, target: SharedObjectStore)
+    -> ObjectInfo needs { Messaging, std.sys.Clock, std.sys.Random } fails { Error } {
+    shared_link(o, name, ObjectLink { bucket: target.bucket() })?
+}
+
+priv fn shared_resolve(o: SharedObjectStore, name: str, include_deleted: bool = false) -> ObjectInfo
+    needs { Messaging } fails { Error } {
+    follow_links(o.info_including_deleted(name)?, include_deleted) { link =>
+        let other = o.store.js.shared().object_store(link.bucket)?
+        other.store.leader_only = o.store.leader_only
+        other.info_including_deleted(link.name)?
+    }?
+}

@@ -1,0 +1,381 @@
+namespace nats
+
+/// Owns both headers and payload, so a message may outlive the connection.
+pub struct Message {
+    subject: str,
+    sid: u64 = 0,
+    reply: str = "",
+    headers: Headers = Headers {},
+    // Bounded by MAX_HEADER. Pack the length alongside delivery flags.
+    priv header_bytes: u32 = 0,
+    priv acked: bool = false,
+    priv ack_disabled: bool = false,
+    data: std.bytes.Bytes,
+}
+
+/// A reusable destination for next_into and next_for_into.
+pub fn Message.empty() -> Message {
+    Message { subject: "", data: std.bytes.Bytes.new() }
+}
+
+priv fn is_delivery_data(m: Message) -> bool { m.headers.status == 0 || m.data.len() != 0 }
+
+pub fn Message.new(subject: str, data: [u8]) -> Message {
+    let body = std.bytes.Bytes.with_capacity(data.len())
+    body.push_bytes(data)
+    Message { subject: subject.clone(), data: body }
+}
+
+pub fn Message.text(m: Message) -> str fails { Error } {
+    let .Ok(s) = try m.data.to_str() else { fail invalid("message is not UTF-8") }
+    s
+}
+
+/// Size used for JetStream byte limits. Received messages preserve the
+/// original header size, including any whitespace normalized by decoding.
+pub fn Message.size(m: Message) -> u64 {
+    let headers = if m.header_bytes != 0 { m.header_bytes.to_u64() } else { m.headers.wire_size() }
+    m.subject.len() + m.reply.len() + m.data.len() + headers
+}
+
+/// Compare subject, reply, body and per-name header values. Subscription
+/// IDs and acknowledgment state are local to the delivery.
+pub fn Message.equal(m: Message, other: Message) -> bool {
+    m.subject == other.subject && m.reply == other.reply &&
+    std.bytes.eq(m.data.view_of(), other.data.view_of()) && equivalent_headers(m.headers, other.headers)
+}
+
+priv enum Frame {
+    Info { json: str },
+    Ping,
+    Pong,
+    Ok,
+    Delivery,
+}
+
+priv const MAX_LINE: u64 = 65536
+pub const MAX_DATA: u64 = 67108864
+priv const MAX_HEADER: u64 = 1048576
+
+priv fn number(s: str) -> u64 fails { Error } { decimal(s)? }
+
+@inline
+priv fn decimal_digit(value: u64, b: u8) -> u64 fails { Error } {
+    if b < '0' || b > '9' { fail Error { reason: "expected decimal digits" } }
+    let digit = b.to_u64() - 48
+    if value > std.u64.MAX / 10 || (value == std.u64.MAX / 10 && digit > std.u64.MAX % 10) {
+        fail Error { reason: "number overflow" }
+    }
+    value * 10 + digit
+}
+
+priv fn decimal(s: [u8]) -> u64 fails { Error } {
+    if s.len() == 0 { fail Error { reason: "empty number" } }
+    let n = 0u64
+    for b in s { n = decimal_digit(n, b)? }
+    n
+}
+
+priv fn name_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+    (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+// A byte is forbidden when its high and low nibble masks intersect.
+// Bit 1 covers 00..1f, 2 covers space and '*', 4 covers '>', 8 covers DEL.
+// UTF-8 continuation bytes remain valid. Empty tokens are checked separately.
+priv const LITERAL_LO: [u8; 16] = [3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1, 5, 9]
+priv const LITERAL_HI: [u8; 16] = [1, 1, 2, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0]
+
+priv fn literal_tokens(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    n != 0 && bytes[0] != '.' && bytes[n - 1] != '.' &&
+    std.bytes.find_stop_nibble(bytes, 0, n, LITERAL_LO, LITERAL_HI) == n &&
+    std.bytes.find(bytes, 0, n, "..") == n
+}
+
+priv fn validate_subject(s: str, wildcard: bool) fails { Error } {
+    if s.is_empty() || s.len() > MAX_LINE / 2 - 64 { fail invalid("subject length outside control line limits") }
+    let bytes: [u8] = s
+    // Long literal subjects include JetStream ACKs and inboxes. Preserve
+    // the scalar path for precise errors, wildcards, and short subjects.
+    if !wildcard && bytes.len() >= 16 && literal_tokens(bytes) { return }
+    let start = true
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b <= 32 || b == 127 || (b == '.' && start) {
+            fail invalid("invalid subject")
+        }
+        if b == '*' || b == '>' {
+            if !wildcard || !start || (i + 1 < bytes.len() && (b == '>' || bytes[i + 1] != '.')) {
+                fail invalid("invalid wildcard")
+            }
+        }
+        start = b == '.'
+    }
+    if start { fail invalid("empty subject token") }
+}
+
+pub fn valid_subject(subject: str, wildcard: bool) -> bool {
+    let checked = try validate_subject(subject, wildcard)
+    checked.is_ok()
+}
+
+/// Match one literal subject against a subscription pattern. '>' needs at
+/// least one token. Empty tokens and wildcards in the literal are invalid.
+pub fn subject_matches(pattern: str, literal: str) -> bool {
+    if !valid_subject(pattern, true) || !valid_subject(literal, false) { return false }
+    let tokens = literal.split_views(".")
+    let parts = pattern.split_views(".")
+    for i in 0..parts.len() {
+        if i >= tokens.len() { return false }
+        if parts[i] == ">" { return true }
+        if parts[i] != "*" && parts[i] != tokens[i] { return false }
+    }
+    tokens.len() == parts.len()
+}
+
+@inline
+priv fn space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Scan control tokens by offset. Keep the slice local until the entire
+/// payload arrives, avoiding a vector of strings on every delivery.
+@inline
+priv fn token(line: [u8], mut at: u64) -> [u8] from { line } fails { Error } {
+    while at < line.len() && space(line[at]) { at += 1 }
+    if at == line.len() { fail Error { reason: "missing MSG field" } }
+    let start = at
+    at = std.bytes.find_byte2(line, at, line.len(), ' ', '\t')
+    line[start..at]
+}
+
+// Consume the subscription ID in one pass without scanning for its
+// end first. Spaces and tabs are both valid separators.
+@inline
+priv fn read_sid(line: [u8], mut at: u64) -> u64 fails { Error } {
+    while at < line.len() && space(line[at]) { at += 1 }
+    if at == line.len() { fail Error { reason: "missing MSG field" } }
+    let sid = 0u64
+    while at < line.len() && !space(line[at]) {
+        sid = decimal_digit(sid, line[at])?
+        at += 1
+    }
+    sid
+}
+
+priv fn wire_text(s: [u8]) -> str fails { Error } {
+    let .Ok(value) = try std.text.from_utf8_slice(s) else {
+        fail Error { reason: "invalid UTF-8 in control line" }
+    }
+    value
+}
+
+// Cache only a short, complete MSG or HMSG control line, including CRLF.
+// Never retain header or body bytes. The whole line must match, and the
+// current payload limit, headers and trailer are checked on every hit.
+priv struct DeliveryLine {
+    bytes: [u8; 96] = [0u8; 96],
+    len: u64 = 0,
+    skip: u64 = 0,
+    size: u64 = 0,
+    header_len: u64 = 0,
+    sid: u64 = 0,
+    subject: str = "",
+}
+
+// The wire owns all progress through a frame, including across a poll
+// interruption or timeout. Offsets are relative to the start of the frame
+// so compact_input can move the unread bytes. Reconnect drops this state.
+priv struct Fragment {
+    enabled: bool = false,
+    scanned: u64 = 0,
+    needed: u64 = 0,
+    total: u64 = 0,
+    message: Message = Message.empty(),
+    last: DeliveryLine = DeliveryLine {},
+}
+
+priv fn decode_message(line: [u8], has_headers: bool, buf: [u8], body: u64, mut pos: u64, limit: u64, mut m: Message, mut partial: Fragment) -> Option<Frame> fails { Error } {
+    let at: u64 = if has_headers { 4 } else { 3 }
+    let subject_raw = token(line, mut at)?
+    let sid = read_sid(line, mut at)?
+    let first = token(line, mut at)?
+    let second = if has_headers { token(line, mut at)? } else { first }
+    let has_reply = at < line.len()
+    let last = if has_reply { token(line, mut at)? } else { second }
+    if at != line.len() { fail Error { reason: "extra MSG fields" } }
+    let size = decimal(last)?
+    if size > limit { fail Error { kind: .MaxPayload, reason: "incoming message too large" } }
+    let header_len = if has_headers { decimal(if has_reply { second } else { first })? } else { 0 }
+    if has_headers && (header_len < 12 || header_len > size || header_len > MAX_HEADER) {
+        fail Error { reason: "invalid HMSG header length" }
+    }
+    let n = size - header_len
+    let end = body + size
+    let more = buf.len() < end + 2
+    if more {
+        if !partial.enabled { return .None }
+        // Reparse the envelope only when we can deliver a small message
+        // or move a large body to its own buffer after the headers arrive.
+        if n < 65536 || buf.len() < body + header_len {
+            partial.needed = (if n < 65536 { end + 2 } else { body + header_len }) - pos
+            return .None
+        }
+    } else if buf[end] != '\r' || buf[end + 1] != '\n' {
+        fail Error { reason: "bad MSG trailer" }
+    }
+
+    // An exact match with an owned subject also proves valid UTF-8.
+    if !std.bytes.eq(subject_raw, m.subject) {
+        // For up to 46 bytes, push_utf8 validates before appending in
+        // at most two inline chunks without a temporary heap string.
+        if !m.subject.is_empty() && subject_raw.len() <= 46 {
+            std.text.clear(mut m.subject)
+            std.text.push_utf8(mut m.subject, subject_raw) catch {
+                _ => fail Error { reason: "invalid UTF-8 in control line" },
+            }
+        } else {
+            m.subject = wire_text(subject_raw)?
+        }
+    }
+    m.reply = if has_reply { wire_text(first)? } else { "" }
+    m.headers = if has_headers { decode_headers(buf[body..body + header_len])? } else { Headers {} }
+    // A rotating set of subjects or subscriptions rarely hits. Sample
+    // another line after a short pause instead of copying on every miss.
+    if partial.last.skip != 0 { partial.last.skip -= 1 }
+    else if partial.last.len != 0 {
+        partial.last.len = 0
+        partial.last.skip = 31
+    } else if partial.enabled && !has_reply && !more && body - pos <= partial.last.bytes.len() {
+        partial.last.len = std.slice.copy_from(mut partial.last.bytes, buf[pos..body])
+        partial.last.size = size
+        partial.last.header_len = header_len
+        partial.last.sid = sid
+        // Resampling changing inboxes should not allocate a new copy
+        // every time. The cached line bounds the retained capacity.
+        std.text.clear(mut partial.last.subject)
+        partial.last.subject.push(m.subject)
+    }
+    prepare_body(mut m, sid, header_len, n, more)
+    if more {
+        m.data.push_bytes(buf[body + header_len..buf.len()])
+        partial.message = std.mem.replace(mut m, Message.empty())
+        partial.total = n + 2
+        pos = buf.len()
+        return .None
+    }
+    m.data.push_bytes(buf[body + header_len..end])
+    pos = end + 2
+    .Some(.Delivery)
+}
+
+@inline
+priv fn prepare_body(mut m: Message, sid: u64, header_len: u64, n: u64, more: bool) {
+    m.sid = sid
+    m.header_bytes = header_len.to_u32()
+    m.acked = false
+    m.ack_disabled = false
+    // Grow with arriving bytes. An incomplete control line claiming a
+    // 64 MiB payload must never cause a 64 MiB allocation on its own.
+    let cap = if more { std.num.min(262144, n) + 2 } else { n }
+    if cap > m.data.cap() || (m.data.cap() > 1048576 && m.data.cap() > 4 * n) {
+        m.data = std.bytes.Bytes.with_capacity(cap)
+    } else {
+        m.data.clear()
+    }
+}
+
+@inline
+priv fn repeated_delivery(last: DeliveryLine, buf: [u8], mut pos: u64, limit: u64, mut m: Message) -> bool fails { Error } {
+    let size = last.size
+    if size > limit || buf.len() - pos < last.len + size + 2 { return false }
+    let body = pos + last.len
+    if !std.bytes.eq(buf[pos..body], last.bytes[0..last.len]) { return false }
+    let end = body + size
+    if buf[end] != '\r' || buf[end + 1] != '\n' { return false }
+    if m.subject != last.subject { m.subject = last.subject.clone() }
+    m.reply = ""
+    let start = body + last.header_len
+    m.headers = if last.header_len != 0 { decode_headers(buf[body..start])? } else { Headers {} }
+    prepare_body(mut m, last.sid, last.header_len, size - last.header_len, false)
+    m.data.push_bytes(buf[start..end])
+    pos = end + 2
+    true
+}
+
+// Fail as soon as the command can no longer become a valid frame.
+// Only inspect the command prefix, even for a fragmented large INFO.
+priv fn possible_command(buf: [u8], word: str) -> bool {
+    let n = std.num.min(buf.len(), word.len())
+    if !std.bytes.eq_ignore_ascii_case(buf, 0, n, word[0..n]) { return false }
+    if buf.len() <= n || word.byte(0) == '+' { return true }
+    space(buf[n]) || buf[n] == '\r'
+}
+
+priv fn incomplete_control(buf: [u8]) -> bool {
+    if buf.is_empty() { return true }
+    match buf[0] {
+        'M' | 'm' => possible_command(buf, "MSG"),
+        'H' | 'h' => possible_command(buf, "HMSG"),
+        'P' | 'p' => possible_command(buf, "PING") || possible_command(buf, "PONG"),
+        'I' | 'i' => possible_command(buf, "INFO"),
+        '+' => possible_command(buf, "+OK"),
+        '-' => possible_command(buf, "-ERR"),
+        _ => false,
+    }
+}
+
+// Consume complete frames or hand off a large, incomplete body to the wire.
+priv fn decode_limited(buf: [u8], mut pos: u64, limit: u64, mut m: Message, mut partial: Fragment) -> Option<Frame> fails { Error } {
+    if buf.len() - pos < partial.needed { return .None }
+    if partial.last.len != 0 && repeated_delivery(partial.last, buf, mut pos, limit, mut m)? {
+        partial.scanned = 0
+        partial.needed = 0
+        return .Some(.Delivery)
+    }
+    let end = std.bytes.find_byte(buf, pos + partial.scanned, buf.len(), '\n')
+    if end - pos > MAX_LINE { fail Error { reason: "control line too long" } }
+    if end == buf.len() {
+        if !incomplete_control(buf[pos..end]) { fail Error { reason: "unexpected server frame" } }
+        partial.scanned = end - pos
+        return .None
+    }
+    partial.scanned = 0
+    partial.needed = 0
+    let cr = end
+    // Allow spaces between CR and LF on a server heartbeat only.
+    if end >= pos + 4 && buf[end - 1] != '\r' &&
+       (std.bytes.eq_ignore_ascii_case(buf, pos, pos + 4, "PING") ||
+        std.bytes.eq_ignore_ascii_case(buf, pos, pos + 4, "PONG")) {
+        while cr > pos && space(buf[cr - 1]) { cr -= 1 }
+    }
+    if cr == pos || buf[cr - 1] != '\r' { fail Error { reason: "expected CRLF" } }
+    let tail = cr - 1
+    while tail > pos && space(buf[tail - 1]) { tail -= 1 }
+    let line = buf[pos..tail]
+    let body = end + 1
+    if line.len() > 3 && space(line[3]) &&
+       (line[0] | 32) == 'm' && (line[1] | 32) == 's' && (line[2] | 32) == 'g' {
+        return decode_message(line, false, buf, body, mut pos, limit, mut m, mut partial)?
+    }
+    if line.len() > 4 && space(line[4]) && std.bytes.eq_ignore_ascii_case(line, 0, 4, "HMSG") {
+        return decode_message(line, true, buf, body, mut pos, limit, mut m, mut partial)?
+    }
+    pos = body
+    if std.bytes.eq_ignore_ascii_case(line, 0, line.len(), "PING") { return .Some(.Ping) }
+    if std.bytes.eq_ignore_ascii_case(line, 0, line.len(), "PONG") { return .Some(.Pong) }
+    if line.len() >= 3 && std.bytes.eq_ignore_ascii_case(line, 0, 3, "+OK") { return .Some(.Ok) }
+    if line.len() > 5 && space(line[4]) && std.bytes.eq_ignore_ascii_case(line, 0, 4, "INFO") {
+        return .Some(.Info { json: wire_text(line[5..line.len()])? })
+    }
+    if line.len() >= 4 && (line.len() == 4 || space(line[4])) &&
+       std.bytes.eq_ignore_ascii_case(line, 0, 4, "-ERR") {
+        fail server_error(wire_text(line)?)
+    }
+    fail Error { reason: "unexpected server frame" }
+}
+
+priv fn decode(buf: [u8], mut pos: u64, mut m: Message) -> Option<Frame> fails { Error } {
+    let partial = Fragment {}
+    decode_limited(buf, mut pos, MAX_DATA, mut m, mut partial)?
+}

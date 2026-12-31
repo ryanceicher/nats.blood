@@ -1,0 +1,255 @@
+namespace nats
+
+@derive(Copy)
+pub struct WatchOptions {
+    include_history: bool = false,
+    updates_only: bool = false,
+    ignore_deletes: bool = false,
+    meta_only: bool = false,
+    resume_from_revision: u64 = 0,
+}
+
+/// Chain options when the order of caller-supplied settings matters.
+pub fn WatchOptions.with_history(o: WatchOptions) -> WatchOptions fails { Error } {
+    if o.updates_only { fail invalid("include history can not be used with updates only") }
+    let opts = o
+    opts.include_history = true
+    opts
+}
+
+pub fn WatchOptions.with_updates_only(o: WatchOptions) -> WatchOptions fails { Error } {
+    if o.include_history { fail invalid("updates only can not be used with include history") }
+    let opts = o
+    opts.updates_only = true
+    opts
+}
+
+pub enum KeyUpdate {
+    Entry { entry: KeyValueEntry },
+    Ready,
+}
+
+pub linear struct KeyWatcher {
+    priv feed: Messages,
+    priv state: KeyWatchState,
+}
+
+priv struct KeyWatchState {
+    prefix: str,
+    bucket: str,
+    progress: WatchProgress,
+}
+
+@derive(Copy)
+priv struct WatchProgress {
+    ignore_deletes: bool,
+    ready: bool,
+    left: u64,
+}
+
+priv fn watch_progress(opts: WatchOptions, left: u64) -> WatchProgress {
+    WatchProgress { ignore_deletes: opts.ignore_deletes, ready: opts.updates_only, left }
+}
+
+priv fn snapshot_ready(mut p: WatchProgress) -> bool {
+    if p.ready || p.left != 0 { return false }
+    p.ready = true
+    true
+}
+
+priv fn advance_snapshot(mut p: WatchProgress, pending: u64) {
+    if p.ready || p.left == 0 { return }
+    p.left -= 1
+    if pending == 0 { p.left = 0 }
+}
+
+priv fn key_watch_state(kv: KeyValue, opts: WatchOptions, left: u64) -> KeyWatchState {
+    KeyWatchState {
+        prefix: kv.read_prefix.clone(), bucket: kv.bucket.clone(),
+        progress: watch_progress(opts, left),
+    }
+}
+
+priv fn watch_config(filters: Vec<str>, opts: WatchOptions) -> OrderedConfig fails { Error } {
+    if opts.include_history && opts.updates_only { fail invalid("history and updates_only are mutually exclusive") }
+    let cfg = OrderedConfig {
+        filter_subjects: filters.clone(), deliver_policy: .LastPerSubject,
+        headers_only: opts.meta_only, inactive_threshold: 30000000000,
+    }
+    if opts.include_history { cfg.deliver_policy = .All }
+    if opts.updates_only { cfg.deliver_policy = .New }
+    if opts.resume_from_revision > 0 {
+        cfg.deliver_policy = .ByStartSequence
+        cfg.opt_start_seq = opts.resume_from_revision
+    }
+    cfg
+}
+
+priv fn watch_options(js: JetStream) -> ConsumeOptions {
+    let fetch = FetchOptions { batch: 256, wait_ms: 10000 }
+    // An imported API may allow only one response per service request.
+    // A heartbeat would consume that response in place of an update.
+    if !js.prefix.starts_with(r"$JS.") {
+        fetch.batch = 1
+        fetch.heartbeat_ms = .Some(0)
+    }
+    ConsumeOptions { fetch }
+}
+
+priv fn watch_feed(js: JetStream, mut c: Client, stream: str, filters: Vec<str>, opts: WatchOptions)
+    -> Messages needs { Network } fails { Error } {
+    let config = watch_config(filters, opts)?
+    let consume = watch_options(js)
+    js.ordered_messages(mut c, stream, config, consume)?
+}
+
+/// A watch emits one Ready event once the initial snapshot is complete,
+/// even when every matching key is deleted. Updates-only watches skip Ready.
+pub fn KeyValue.watch_filtered(kv: KeyValue, mut c: Client, patterns: Vec<str>, opts: WatchOptions)
+    -> KeyWatcher needs { Network } fails { Error } {
+    let filters = key_filters(kv, patterns)?
+    let feed = watch_feed(kv.js, mut c, kv.stream, filters, opts)?
+    let state = key_watch_state(kv, opts, feed.initial_pending)
+    KeyWatcher { feed, state }
+}
+
+priv fn key_filters(kv: KeyValue, patterns: Vec<str>) -> Vec<str> fails { Error } {
+    let filters: Vec<str> = []
+    if patterns.is_empty() { filters.push("${kv.read_prefix}>") }
+    for pattern in patterns {
+        if !valid_key(pattern, true) { fail invalid("invalid watch pattern") }
+        filters.push("${kv.read_prefix}$pattern")
+    }
+    filters
+}
+
+pub fn KeyValue.watch(kv: KeyValue, mut c: Client, pattern: str, opts: WatchOptions)
+    -> KeyWatcher needs { Network } fails { Error } {
+    kv.watch_filtered(mut c, [pattern.clone()], opts)?
+}
+
+pub fn KeyValue.watch_all(kv: KeyValue, mut c: Client, opts: WatchOptions)
+    -> KeyWatcher needs { Network } fails { Error } {
+    kv.watch_filtered(mut c, [], opts)?
+}
+
+priv fn from_epoch_ns(ns: u64) -> std.time.Timestamp fails { Error } {
+    if ns > 9223372036854775807 { fail Error { reason: "timestamp out of range" } }
+    std.time.Timestamp { ns: ns.to_i64() }
+}
+
+pub fn KeyWatcher.next(mut w: KeyWatcher, mut c: Client, timeout_ms: u64) -> KeyUpdate
+    needs { Network } fails { Error } {
+    if std.tasks.scope_cancelled() { w.stop(mut c); fail caller_cancelled() }
+    if w.feed.is_closed(c) { fail Error { kind: .Closed, reason: "watch closed" } }
+    key_update(mut w.state, mut w.feed, timeout_ms) { feed, ms => feed.next(mut c, ms)? }?
+}
+
+// End the borrow of the ACK reply before moving the message body.
+priv fn key_position(m: Message) -> (u64, u64, u64) fails { Error } {
+    let meta = m.metadata_view()?
+    (meta.stream_seq, meta.timestamp_ns, meta.num_pending)
+}
+
+priv fn key_update<F: ?Discard>(mut w: KeyWatchState, mut feed: F, timeout_ms: u64, read: (mut F, u64) -> Option<Message> fails E)
+    -> KeyUpdate needs { std.sys.Clock } fails { Error, E } {
+    let deadline = deadline_ms(timeout_ms)
+    loop {
+        if snapshot_ready(mut w.progress) { return .Ready }
+        let .Some(m) = read(mut feed, remaining_ms(deadline)?)? else {
+            // A finite snapshot can end before the estimated count when
+            // keys are purged. A transport error from read still propagates.
+            if !w.progress.ready { w.progress.ready = true; return .Ready }
+            fail Error { kind: .Closed, reason: "watch closed" }
+        }
+        let (revision, timestamp, delta) = key_position(m)?
+        advance_snapshot(mut w.progress, delta)
+        if !m.subject.starts_with(w.prefix) || m.subject.len() <= w.prefix.len() {
+            fail Error { reason: "unexpected key value subject" }
+        }
+        let op = kv_operation(m.headers)
+        if w.progress.ignore_deletes && op != .Put { continue }
+        return .Entry(KeyValueEntry {
+            bucket: w.bucket.clone(), key: m.subject[w.prefix.len()..m.subject.len()].clone(),
+            operation: op, revision, created: from_epoch_ns(timestamp)?,
+            delta, value: m.data,
+        })
+    }
+}
+
+pub fn KeyWatcher.stop(mut w: KeyWatcher, mut c: Client) { w.feed.stop(mut c) }
+
+pub fn KeyWatcher.stop_checked(mut w: KeyWatcher, mut c: Client) fails { Error } {
+    let closed = w.is_closed(c)
+    w.stop(mut c)
+    if closed { fail no_subscription() }
+}
+
+pub fn KeyWatcher.is_closed(w: KeyWatcher, c: Client) -> bool { std.tasks.scope_cancelled() || w.feed.is_closed(c) }
+
+pub fn release_watcher(mut c: Client, move w: KeyWatcher) needs { Network } {
+    let KeyWatcher { feed, .. } = w
+    release_messages(mut c, move feed)
+}
+
+pub fn KeyValue.keys_filtered(kv: KeyValue, mut c: Client, filters: Vec<str>)
+    -> Vec<str> needs { Network } fails { Error } {
+    let lister = kv.list_keys_filtered(mut c, filters)?
+    defer release_key_lister(mut c, move lister)
+    let out: Vec<str> = []
+    while lister.next(mut c, kv.js.timeout_ms)? is .Some(key) { out.push(move key) }
+    out
+}
+
+pub fn KeyValue.keys(kv: KeyValue, mut c: Client) -> Vec<str> needs { Network } fails { Error } {
+    keys_or_error(kv.keys_filtered(mut c, [])?)?
+}
+
+priv fn keys_or_error(move keys: Vec<str>) -> Vec<str> fails { Error } {
+    if keys.is_empty() { fail Error { kind: .NotFound, reason: "no keys found" } }
+    keys
+}
+
+pub fn KeyValue.history(kv: KeyValue, mut c: Client, key: str)
+    -> Vec<KeyValueEntry> needs { Network } fails { Error } {
+    check_key(key)?
+    let w = kv.watch(mut c, key, WatchOptions { include_history: true })?
+    defer release_watcher(mut c, move w)
+    let out: Vec<KeyValueEntry> = []
+    while w.next(mut c, kv.js.timeout_ms)? is .Entry(entry) { out.push(move entry) }
+    if out.is_empty() { fail missing_key() }
+    out
+}
+
+/// Purge data covered by delete markers. A positive age in milliseconds
+/// retains younger markers, zero uses 30 minutes, negative removes all.
+/// Bound each purge by revision to protect concurrent recreations.
+pub fn KeyValue.purge_deletes(kv: KeyValue, mut c: Client, older_than_ms: i64) -> u64
+    needs { Network } fails { Error } {
+    let cutoff = purge_cutoff(older_than_ms)?
+    let w = kv.watch_all(mut c, WatchOptions { meta_only: true })?
+    defer release_watcher(mut c, move w)
+    let count: u64 = 0
+    while w.next(mut c, kv.js.timeout_ms)? is .Entry(entry) {
+        if entry.operation == .Put { continue }
+        count += kv.js.purge_stream(mut c, kv.stream, marker_purge(kv, entry, cutoff)?)?
+    }
+    count
+}
+
+priv fn purge_cutoff(older_than_ms: i64) -> i64 needs { std.sys.Clock } fails { Error } {
+    if older_than_ms < 0 { return std.i64.MAX }
+    let age = if older_than_ms == 0 { 1800000i64 } else { older_than_ms }
+    if age > 9223372036854 { fail invalid("marker age too large") }
+    let now = std.sys.Clock.wall().ns
+    let delta = age * 1000000
+    if now < std.i64.MIN + delta { return std.i64.MIN }
+    now - delta
+}
+
+priv fn marker_purge(kv: KeyValue, entry: KeyValueEntry, cutoff: i64) -> PurgeOptions fails { Error } {
+    let retain = entry.created.ns > cutoff
+    if !retain && entry.revision == std.u64.MAX { fail invalid("revision limit exceeded") }
+    let limit = if retain { entry.revision } else { entry.revision + 1 }
+    PurgeOptions { seq: limit, filter: "${kv.read_prefix}${entry.key}" }
+}

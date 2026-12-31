@@ -1,0 +1,32 @@
+namespace sample
+
+@derive(std.Json)
+priv struct Query { sku: str }
+
+@derive(std.Json)
+priv struct Stock { sku: str, available: u64 }
+
+priv fn serve_one(bus: nats.SharedClient, sid: u64) needs { std.sys.Clock } fails { nats.Error } {
+    let msg = bus.next_for(sid, 2000)?
+    let query: Query = msg.decode_json()?
+    bus.respond_json(msg, Stock { sku: query.sku, available: 7 })?
+}
+
+priv fn exchange(bus: nats.SharedClient) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let subject = bus.inbox()?
+    let sid = bus.subscribe(subject)?
+    bus.flush()?
+
+    // The driver keeps reading while the requester awaits its reply.
+    // Both tasks finish before we drain the shared connection.
+    let (_, stock) = all {
+        serve_one(bus, sid)?,
+        bus.request_json<Query, Stock>(subject, Query { sku: "blue" }, 2000)?,
+    }
+    bus.drain_and_close(2000)?
+    "${stock.sku} has ${stock.available} in stock"
+}
+
+priv fn request(opts: nats.Options) -> str needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    nats.with_shared(opts, nats.SharedOptions {}) { bus => exchange(bus)? }?
+}

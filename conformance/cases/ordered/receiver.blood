@@ -1,0 +1,109 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn receiver_key(r: MessageReceiver) -> Consumer fails { Error } {
+    let .Some(key) = r.key() else { fail invalid("missing ordered consumer name") }
+    key
+}
+
+priv fn ordered_slow_callback(r: MessageReceiver, started: std.sync.WaitFlag, seen: std.sync.Atomic<u64>)
+    needs { Messaging, std.sys.Clock } fails { Error } {
+    let n = r.consume(5000, { _r, _e => }) { m =>
+        started.notify_all()
+        wait_ms(50)?
+        let seq = seen.fetch_add(1, .AcqRel) + 1
+        let expected = 1 + (seq - 1) % 5
+        check(m.metadata()?.stream_seq == seq && m.text()? == "m$expected", "wrong ordered delivery $seq")?
+        m.ack_shared()?
+        .Continue
+    }?
+    check(n == seen.load(.Acquire), "ordered callback count")?
+}
+
+priv fn wait_replacement(r: MessageReceiver, js: SharedJetStream, old: Consumer)
+    needs { Messaging } fails { Error } {
+    for _ in 0..5 {
+        let key = receiver_key(r)?
+        if key != old {
+            let info = js.consumer_info(key)?
+            check(info.name == key.name, "ordered consumer info after reset")?
+            return
+        }
+        wait_ms(100)?
+    }
+    fail invalid("ordered consumer did not reset")
+}
+
+priv fn ordered_receiver_control(r: MessageReceiver, js: SharedJetStream, row: str)
+    needs { Messaging, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let key = receiver_key(r)?
+    let started = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move started)
+    let seen = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move seen) }
+    if row == "stop twice" {
+        // Exercise an already completed producer with callbacks still to run.
+        check(r.wait_closed(5000) && r.pending() == 3, "missing auto-stop batch")?
+    }
+    scope {
+        let task = fork { ordered_slow_callback(r, started, seen)? }
+        let observed = try {
+            check(started.wait_timeout(5000000000), "ordered delivery never started")?
+            if row == "stop twice" {
+                check(!r.wait_closed(1), "signalled closed before last callback returned")?
+            } else {
+                wait_ms(100)?
+                js.delete_consumer(key)?
+                if row == "stop" {
+                    r.stop()
+                    wait_ms(100)?
+                } else {
+                    for i in 1..=5 { let _ = js.publish("FOO.123", "m$i")? }
+                    wait_replacement(r, js, key)?
+                    r.drain()
+                }
+            }
+            check(r.wait_closed(5000) && r.is_closed(), "ordered reader did not close within five seconds")?
+            if row == "stop twice" { r.stop(); r.drain() }
+            let n = seen.load(.Acquire)
+            if row == "stop twice" { check(n == 3, "auto stopped after $n of 3")? }
+            if row == "drain after reset" { check(n == 10, "drained $n of 10 across reset")? }
+        }
+        if observed.is_err() { r.stop() }
+        let read = std.tasks.Task.join(move task)
+        joined(move observed)?
+        joined(move read)?
+    }
+}
+
+priv fn stop_during_reset(bus: SharedClient, s: Stream)
+    needs { Messaging, Pulls, Inboxes, TestHost } fails { Error } {
+    let js = s.js.shared()
+    for _ in 0..10 {
+        let baseline = bus.snapshot()?.subscriptions
+        let feed = js.ordered_messages(s.name(), OrderedConfig {}, ConsumeOptions {})?
+        with_receiver(feed.receiver(16)) { r =>
+            receiver_running(bus, baseline)?
+            js.delete_consumer(receiver_key(r)?)?
+            r.stop()
+            wait_ms(50)?
+            check(r.wait_closed(5000) && r.is_closed(), "stop during ordered recovery")?
+            check(s.consumer_names_shared()?.is_empty(), "orphaned replacement after stop")?
+        }?
+    }
+}
+
+priv fn ordered_receivers(bus: SharedClient, s: Stream, row: str, callbacks: bool)
+    needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        if row == "stop resetting" { stop_during_reset(bus, s)?; return }
+        let js = s.js.shared()
+        let cfg = ConsumeOptions { stop_after: if row == "stop twice" { 3 } else { 0 } }
+        let feed = js.ordered_messages(s.name(), OrderedConfig {}, cfg)?
+        with_receiver(feed.receiver(16)) { r =>
+            for i in 1..=5 { let _ = js.publish("FOO.123", "m$i")? }
+            if row == "drain" { parallel_control(r, row, callbacks)? }
+            else { ordered_receiver_control(r, js, row)? }
+        }?
+    }
+}

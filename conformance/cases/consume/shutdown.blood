@@ -1,0 +1,192 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn drain_ten(callbacks: bool) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "FOO.>")?
+    defer { let _ = try s.js.delete_stream(mut c, "TEST") }
+    let p = ephemeral_pull(mut c, s, "")?
+    for _ in 0..10 { let _ = s.js.publish(mut c, "FOO.A", "msg")? }
+    let opts = ConsumeOptions { fetch: FetchOptions { batch: 10 }, prefetch: 9 }
+    let feed = p.messages(mut c, opts)?
+    defer release_messages(mut c, move feed)
+    let delivered = 0u64
+    let end = deadline_ms(5100)
+    if callbacks {
+        let n = feed.consume(mut c, 5000) { _conn, _msg =>
+            delivered += 1
+            if delivered == 1 { wait_ms(100)?; .Drain } else { .Continue }
+        }?
+        check(n == delivered, "callback count")?
+    } else {
+        check(feed.next(mut c, 5000)?.is_some(), "no first message")?
+        delivered += 1
+        wait_ms(100)?
+        feed.drain(mut c)?
+        while feed.next(mut c, 5000)?.is_some() { delivered += 1 }
+    }
+    check(delivered == 10 && feed.is_closed(c) && std.sys.Clock.now() < end,
+          "drain delivered $delivered of 10 or hung")?
+}
+
+// @go jetstream/test/pull.TestPullConsumerDrainWithBufferedMessages js
+priv fn js_drain_buffered() needs { TestHost } fails { Error } {
+    let errors = ""
+    go_row(mut errors, 0, try drain_ten(true))
+    go_row(mut errors, 1, try drain_ten(false))
+    check(errors.is_empty(), errors)?
+}
+
+priv fn closing_consumer(name: str) -> PullConsumer needs { Messaging, std.sys.Random } fails { Error } {
+    let js = SharedJetStream {}
+    let _ = js.create_stream(stream_spec(name, "$name.>"))?
+    let info = js.create_consumer(name, ConsumerConfig { name: "test-consumer" })?
+    js.context.bind_pull(move info)?
+}
+
+priv fn interrupt_pull(bus: SharedClient, lost: bool) needs { std.sys.Stdio } fails { Error } {
+    wait_ms(100)?
+    if lost { control("stop 0")? } else { bus.stop() }
+}
+
+priv fn require_closed(mut feed: SharedMessages, callbacks: bool, lost: bool)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until = deadline_ms(if lost { 15000 } else { 10000 })
+    if callbacks {
+        let result = try feed.consume(3000) { _m => .Continue }
+        if lost {
+            let .Err(e) = result else { fail invalid("no shutdown notification") }
+            check(e.kind == .Disconnected && std.text.ascii_lower_str(e.reason).contains("server shutdown"),
+                  "expected server shutdown, got ${e.kind} - ${e.reason}")?
+            wait_ms(100)?
+            check(!feed.is_closed(), "closed during reconnect")?
+            want_error(try feed.consume(3000) { _m => .Continue }, .Closed)?
+        } else { want_error(result, .Closed)? }
+    } else {
+        want_error(try feed.next(if lost { 15000 } else { 10000 }), .Closed)?
+    }
+    check(feed.is_closed(), "connection closed but iterator still reports open")?
+    check(std.sys.Clock.now() < until, "iterator close took too long")?
+}
+
+priv fn pull_termination(bus: SharedClient, callbacks: bool, lost: bool) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let p = closing_consumer(if callbacks { "consume" } else { "messages" })?
+        // The Go callback installs a ConsumeErrHandler to observe the
+        // intermediate shutdown advisory before reconnects are exhausted.
+        let feed = p.messages_shared(ConsumeOptions { report_disconnects: callbacks })?
+        defer { let _ = release_shared_messages(move feed) }
+        scope {
+            let task = fork { interrupt_pull(bus, lost)? }
+            let check_result = try require_closed(mut feed, callbacks, lost)
+            let stopped = std.tasks.Task.join(move task)
+            joined(move stopped)?
+            joined(move check_result)?
+        }
+    }
+}
+
+priv fn shutdown_port(callbacks: bool, lost: bool) needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    if lost { o.max_reconnect = 3; o.reconnect_wait_ms = 100 }
+    with_test_driver(o) { bus => pull_termination(bus, callbacks, lost)? }?
+}
+
+// @go jetstream/test/pull.TestPullConsumerConnectionClosed js
+// @go jetstream/test/pull.TestPullConsumerMaxReconnectsExceeded js-control
+priv fn js_pull_termination() needs { TestHost } fails { Error } {
+    let lost = port_id().ends_with("MaxReconnectsExceeded")
+    let issues = ""
+    go_row(mut issues, 0, try shutdown_port(false, lost))
+    if lost { control("start 0")? }
+    go_row(mut issues, 1, try shutdown_port(true, lost))
+    check(issues.is_empty(), issues)?
+}
+
+priv fn receiver_running(bus: SharedClient, baseline: u64) needs { std.sys.Clock } fails { Error } {
+    let until = deadline_ms(2000)
+    while bus.snapshot()?.subscriptions <= baseline { let _ = remaining_ms(until)?; wait_ms(1)? }
+}
+
+priv fn iterator_after_close(bus: SharedClient) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let p = closing_consumer("foo")?
+        let baseline = bus.snapshot()?.subscriptions
+        let feed = p.messages_shared(ConsumeOptions {})?
+        with_receiver(feed.receiver(128)) { r =>
+            receiver_running(bus, baseline)?
+            check(!r.is_closed() && !r.wait_closed(0), "iterator worker never started")?
+            stop_observed(bus)?
+            let end = deadline_ms(2000)
+            want_error(try r.next(remaining_ms(end)?), .Closed)?
+            check(r.is_closed() && r.wait_closed(remaining_ms(end)?) && r.pending() == 0,
+                  "worker or retained deliveries survived connection close")?
+        }?
+    }
+}
+
+// @go jetstream/test/pull.TestPullConsumerMessagesReleasedOnConnectionClosed js
+priv fn js_iter_release() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus => iterator_after_close(bus)? }?
+}
+
+priv fn report_receiver_error(r: MessageReceiver, acked: std.sync.WaitFlag, notified: std.sync.WaitFlag)
+    needs { Messaging, std.sys.Clock } fails { Error } {
+    let _ = r.consume(5000, { receiver, _error =>
+        let _ = receiver.is_closed()
+        notified.notify_all()
+    }) { m =>
+        m.ack_shared()?
+        acked.notify_all()
+        .Continue
+    }?
+}
+
+priv fn reenter_on_error(bus: SharedClient, r: MessageReceiver, key: Consumer, deleted: bool)
+    needs { Messaging, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let acked = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move acked)
+    let notified = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move notified)
+    let stopped = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stopped)
+    scope {
+        let consumer = fork { report_receiver_error(r, acked, notified)? }
+        let triggered = try {
+            if deleted {
+                check(acked.wait_timeout(5000000000), "initial message missing")?
+                SharedJetStream {}.delete_consumer(key)?
+            } else { bus.stop() }
+        }
+        let seen = notified.wait_timeout(5000000000)
+        let stop = fork { r.stop(); stopped.notify_all() }
+        let stopped_in_time = stopped.wait_timeout(5000000000)
+        let _ = std.tasks.Task.join_ok(move stop)
+        let err = std.tasks.Task.join(move consumer)
+        joined(move triggered)?
+        check(seen && stopped_in_time && r.is_closed(), "error callback or stop deadlocked")?
+        if deleted { want_error(err, .Deleted)? } else { want_error(err, .Closed)? }
+    }
+}
+
+priv fn reenter_error_path(bus: SharedClient, deleted: bool) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let p = closing_consumer(if deleted { "deleted" } else { "closed" })?
+        if deleted { let _ = p.js.shared().publish("deleted.test", "msg")? }
+        let before = bus.snapshot()?.subscriptions
+        let feed = p.messages_shared(ConsumeOptions { fetch: FetchOptions { batch: 10 }, prefetch: 5 })?
+        with_receiver(feed.receiver(10)) { r =>
+            receiver_running(bus, before)?
+            reenter_on_error(bus, r, p.key, deleted)?
+        }?
+    }
+}
+
+// @go jetstream/test/pull.TestConsumeErrHandlerNoDeadlock js
+priv fn js_error_no_deadlock() needs { TestHost } fails { Error } {
+    let errors = ""
+    go_row(mut errors, 0, try with_test_driver(opts()?) { bus => reenter_error_path(bus, false)? })
+    go_row(mut errors, 1, try with_test_driver(opts()?) { bus => reenter_error_path(bus, true)? })
+    check(errors.is_empty(), errors)?
+}

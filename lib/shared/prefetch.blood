@@ -1,0 +1,82 @@
+namespace nats
+
+/// Number of active pull inboxes. Automatic prioritized consumption can
+/// share an inbox across multiple requests within one message window.
+/// Use the broker's consumer info for the total number of waiting requests.
+pub fn SharedMessages.outstanding_pulls(feed: SharedMessages) -> u64 { feed.remote.len() }
+
+/// Count local and driver-queued data deliveries. Excludes heartbeats,
+/// status messages and data the server has not yet sent.
+pub fn SharedMessages.pending(feed: SharedMessages) -> u64 needs { Pulls } fails { Error } {
+    let count = feed.queued.len()
+    for pull in feed.remote { count += remote_pending(pull)? }
+    count
+}
+
+priv fn retire_remote(mut pulls: Vec<RemotePull>) needs { Pulls } {
+    for pull in pulls { Pulls.release_pull(pull.inbox) }
+    pulls.clear()
+}
+
+priv fn open_remote(mut feed: SharedMessages, opts: FetchOptions, deadline: u64) needs { Pulls } fails { Error } {
+    let limit: Option<u64> = .None
+    if feed.rolling_priority {
+        limit = .Some(feed.opts.stop_after - std.num.min(feed.delivered, feed.opts.stop_after))
+    }
+    let SharedFetch { pull } = Pulls.start_pull_before(feed.js.context, feed.consumer, opts, limit, deadline)?
+    feed.remote.push(move pull)
+}
+
+priv fn read_feed_inboxes(mut feed: SharedMessages, deadline: u64)
+    -> Option<Message> needs { Messaging, Pulls, std.sys.Clock } fails { Error } {
+    if feed.remote.len() < 2 || feed.opts.fetch.group.is_empty() {
+        return read_remote(mut feed.remote[0], deadline)?
+    }
+    let (until, heartbeat) = if feed.draining { (deadline, false) }
+        else { pair_deadline(feed.remote[0].progress, feed.remote[1].progress, deadline) }
+    let first = feed.remote[0].inbox
+    let second = feed.remote[1].inbox
+    let msg = Pulls.read_pair(first, second, until) catch {
+        // Empty inboxes retire at the drain barrier. Read any surviving
+        // queue in the usual way. No further messages can be enqueued.
+        Error { kind: .NoSubscription, .. } if feed.draining => return read_remote(mut feed.remote[0], deadline)?,
+        Error { kind: .Timeout, .. } if heartbeat => fail missed_heartbeat(),
+        e => fail e,
+    }
+    if msg.sid == second.sid { feed.remote.swap(0, 1) }
+    match track_delivery(mut feed.remote[0].progress, msg)? {
+        .Data => .Some(msg),
+        .Control => { shared_flow_control(msg)?; .None },
+        .End => .None,
+    }
+}
+
+priv fn shared_stream_read(mut feed: SharedMessages, deadline: u64)
+    -> Option<Message> needs { Messaging, Pulls, std.sys.Clock } fails { Error } {
+    loop {
+        if feed.is_closed() { return .None }
+        let _ = remaining(deadline)?
+        if feed.remote.is_empty() {
+            let opts = bounded_fetch(feed.opts, feed.delivered)
+            open_remote(mut feed, opts, deadline)?
+        }
+        if !feed.draining && feed.remote.len() == 1 && feed.remote[0].rolling_ms == 0 &&
+           next_prefetch(feed.opts, feed.remote[0].progress, feed.delivered) is .Some(opts) {
+            open_remote(mut feed, opts, deadline)?
+        }
+        let msg = read_feed_inboxes(mut feed, deadline)?
+        if !feed.opts.fetch.group.is_empty() {
+            feed.opts.fetch.pin_id = feed.remote[0].progress.pin_id.clone()
+        }
+        if feed.remote[0].progress.done && feed.remote.try_remove(0) is .Some(done) {
+            Pulls.release_pull(done.inbox)
+        }
+        let .Some(m) = msg else { continue }
+        if !advance_ordered(mut feed.ordered, feed.consumer, m)? {
+            fail Error { kind: .SequenceMismatch, reason: "ordered consumer sequence mismatch" }
+        }
+        feed.delivered += 1
+        if feed.opts.stop_after != 0 && feed.delivered >= feed.opts.stop_after { retire_remote(mut feed.remote) }
+        return .Some(m)
+    }
+}

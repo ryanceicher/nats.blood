@@ -1,0 +1,71 @@
+namespace natscli
+
+// Exercise the same single-key and named-object operations as the Go, C
+// and Rust harnesses. Keep bucket setup and the final readback off the clock.
+priv fn store_samples(total: u64, warm: u64, exchange: (u64) -> () fails E)
+    needs { std.sys.Stdio } fails { std.sys.IoError, E } {
+    for i in 1..=warm { exchange(i)? }
+    let samples: Vec<u64> = Vec.with_capacity(total)
+    let start = std.perf.now_ns()
+    for i in 1..=total {
+        let before = std.perf.now_ns()
+        exchange(warm + i)?
+        samples.push(std.perf.now_ns() - before)
+    }
+    let elapsed = std.perf.now_ns() - start
+    samples.sort()
+    let p50 = samples[(total - 1) / 2]
+    let p99 = samples[(total * 99 - 1) / 100]
+    std.sys.Stdio.write_out("$total $elapsed $p50 $p99\n")?
+}
+
+priv fn verify_kv(kv: nats.KeyValue, mut c: nats.Client, data: [u8], rev: u64)
+    needs { nats.Network } fails { nats.Error } {
+    let entry = kv.get(mut c, "key")?
+    if rev != entry.revision || !std.bytes.eq(entry.value.view_of(), data) {
+        fail invalid("key-value revision or payload mismatch")
+    }
+}
+
+priv fn verify_object(obj: nats.ObjectStore, mut c: nats.Client, data: [u8])
+    needs { nats.Network } fails { nats.Error } {
+    let downloaded = obj.get_bytes(mut c, "blob")?
+    if !std.bytes.eq(downloaded.view_of(), data) { fail invalid("object payload mismatch") }
+}
+
+priv fn bench_stores(js: nats.JetStream, mut c: nats.Client, bucket: str, mode: str, total: u64, size: u64)
+    needs { nats.Network, std.sys.Stdio, std.sys.Env } fails { nats.Error, std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    data.resize(size, 120)
+    data.put_u64_le(0, 0)
+    if mode == "kv-put" || mode == "kv-get" || mode == "kv-cas" {
+        let kv = js.create_key_value(mut c, nats.KeyValueConfig { bucket: bucket.clone(), storage: bench_storage() })?
+        defer cleanup_bench(js, mut c, "KV_$bucket")
+        let rev = kv.put(mut c, "key", data.view_of())?
+        if rev != 1 { fail invalid("expected an empty bucket") }
+        store_samples(total, 64) { seq =>
+            if mode == "kv-get" { verify_kv(kv, mut c, data.view_of(), rev)? }
+            else {
+                data.put_u64_le(0, seq)
+                let next = if mode == "kv-cas" { kv.update(mut c, "key", data.view_of(), rev)? }
+                           else { kv.put(mut c, "key", data.view_of())? }
+                if next != rev + 1 { fail invalid("KV revision mismatch") }
+                rev = next
+            }
+        }?
+        verify_kv(kv, mut c, data.view_of(), rev)?
+    } else if mode == "obj-put" || mode == "obj-get" {
+        let obj = js.create_object_store(mut c, nats.ObjectStoreConfig { bucket: bucket.clone(), storage: bench_storage() })?
+        defer cleanup_bench(js, mut c, "OBJ_$bucket")
+        let _ = obj.put_bytes(mut c, "blob", data.view_of())?
+        store_samples(total, 3) { seq =>
+            if mode == "obj-get" { verify_object(obj, mut c, data.view_of())? }
+            else {
+                data.put_u64_le(0, seq)
+                let info = obj.put_bytes(mut c, "blob", data.view_of())?
+                if info.size != size || info.chunks != (size + 131071) / 131072 { fail invalid("object size mismatch") }
+            }
+        }?
+        verify_object(obj, mut c, data.view_of())?
+    } else { fail invalid("unknown JetStream workload") }
+}

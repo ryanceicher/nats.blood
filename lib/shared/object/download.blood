@@ -1,0 +1,133 @@
+namespace nats
+
+/// The final chunk is returned only after the full digest has matched.
+pub linear struct SharedObjectReader {
+    info: ObjectInfo,
+    bytes_read: u64 = 0,
+    chunks_read: u64 = 0,
+    verified: bool = false,
+    priv check: ChunkCheck,
+    priv buffer: ReadBuffer = ReadBuffer {},
+    priv feed: Option<SharedMessages>,
+    priv timeout_ms: u64,
+}
+
+pub fn SharedObjectStore.open_reader(o: SharedObjectStore, name: str)
+    -> SharedObjectReader needs { Messaging, Pulls, std.sys.Random } fails { Error } {
+    let info = shared_resolve(o, name)?
+    shared_reader_for_info(o, move info)?
+}
+
+priv fn shared_reader_for_info(o: SharedObjectStore, move info: ObjectInfo)
+    -> SharedObjectReader needs { Messaging, Pulls, std.sys.Random } fails { Error } {
+    let check = check_manifest(info)?
+    let timeout_ms = o.store.js.timeout_ms
+    if info.chunks == 0 { return SharedObjectReader { info, check, feed: .None, timeout_ms, verified: true } }
+    let cfg = chunk_consumer(check)
+    let opts = chunk_options(info, timeout_ms, 0)
+    let feed = o.store.js.shared().ordered_messages("OBJ_${info.bucket}", cfg, opts)?
+    if feed.initial_pending != info.chunks {
+        let _ = release_shared_messages(move feed)
+        // Report a corrupt body through read, with no chunks exposed.
+        let buffer = ReadBuffer { failure: .Some(digest_mismatch()) }
+        return SharedObjectReader { info, check, feed: .None, timeout_ms, buffer }
+    }
+    SharedObjectReader { info, check, feed: .Some(feed), timeout_ms }
+}
+
+priv fn shared_delivery(mut r: SharedObjectReader)
+    -> Message needs { Messaging, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    let saved = r.feed.take()
+    match move saved {
+        .Some(feed) => {
+            let result = try feed.next(r.timeout_ms)
+            let previous = std.mem.replace(mut r.feed, .Some(feed))
+            match move previous {
+                .Some(old) => { let _ = release_shared_messages(move old) },
+                .None => {},
+            }
+            match result {
+                .Ok(.Some(m)) => return m,
+                .Ok(.None) => fail digest_mismatch(),
+                .Err(e) => fail e,
+            }
+        },
+        .None => fail digest_mismatch(),
+    }
+}
+
+priv fn SharedObjectReader.fill(mut r: SharedObjectReader) -> bool
+    needs { Messaging, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    check_read(r.buffer)?
+    if r.verified { return false }
+    if r.buffer.chunk.is_empty() {
+        let delivery = try shared_delivery(mut r)
+        load_chunk(mut r.buffer, mut r.check, r.info, mut r.chunks_read, move delivery)?
+    }
+    true
+}
+
+/// Return the unconsumed part of the current chunk or the next complete one.
+pub fn SharedObjectReader.next_chunk(mut r: SharedObjectReader) -> Option<std.bytes.Bytes>
+    needs { Messaging, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    if !r.fill()? { return .None }
+    .Some(take_chunk(mut r.buffer, mut r.bytes_read, mut r.verified))
+}
+
+/// Read at most one chunk into dst. A short read is legal. For a nonempty
+/// destination zero means verified EOF. The remaining bytes of dst are intact.
+pub fn SharedObjectReader.read(mut r: SharedObjectReader, mut dst: [u8]) -> u64
+    needs { Messaging, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    if dst.is_empty() { check_read(r.buffer)?; return 0 }
+    if !r.fill()? { return 0 }
+    copy_chunk(mut r.buffer, mut r.bytes_read, mut r.verified, mut dst)
+}
+
+/// The first terminal download error, also returned by subsequent reads.
+pub fn SharedObjectReader.failure(r: SharedObjectReader) -> Option<Error> { r.buffer.failure.clone() }
+
+pub fn release_shared_reader(move r: SharedObjectReader) -> Option<Error> needs { Messaging, Pulls } {
+    let SharedObjectReader { feed, .. } = r
+    match move feed {
+        .Some(messages) => release_shared_messages(move messages),
+        .None => .None,
+    }
+}
+
+pub fn SharedObjectStore.get_bytes_limited(o: SharedObjectStore, name: str, max_size: u64)
+    -> std.bytes.Bytes needs { Messaging, Inboxes, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    let info = shared_resolve(o, name)?
+    if info.size > max_size { fail download_limit() }
+    if can_batch_object(o.store, info) {
+        let download = new_download(info)?
+        let opts = direct_chunks(download, info)
+        let result = try o.store.js.shared().scan_direct(o.store.stream, opts) { move entry =>
+            accept_chunk(mut download, info, move entry)?
+        }
+        if finish_download(download, info, move result)? { return download.bytes }
+    }
+    let reader = shared_reader_for_info(o, move info)?
+    defer { let _ = release_shared_reader(move reader) }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(reader.info.size, 1048576))
+    while reader.next_chunk()? is .Some(chunk) { out.push_bytes(chunk.view_of()) }
+    out
+}
+
+pub fn SharedObjectStore.get_bytes(o: SharedObjectStore, name: str)
+    -> std.bytes.Bytes needs { Messaging, Inboxes, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    o.get_bytes_limited(name, std.u64.MAX)?
+}
+
+pub fn SharedObjectStore.get_string(o: SharedObjectStore, name: str)
+    -> str needs { Messaging, Inboxes, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    let bytes = o.get_bytes(name)?
+    bytes.into_str() catch { _ => fail invalid("object is not UTF-8") }
+}
+
+/// Read live objects or get a deleted target's metadata and immediate EOF.
+pub fn SharedObjectStore.open_reader_including_deleted(o: SharedObjectStore, name: str)
+    -> SharedObjectReader needs { Messaging, Pulls, std.sys.Random } fails { Error } {
+    let info = shared_resolve(o, name, true)?
+    check_tombstone(info)?
+    shared_reader_for_info(o, move info)?
+}

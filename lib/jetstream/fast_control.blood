@@ -1,0 +1,190 @@
+namespace nats
+
+/// Fast ingest is not atomic. A successful prefix can be visible even on
+/// timeout or failure. The server can reduce the flow below max_flow at any
+/// time. Each window is one flow interval, not one data message.
+@derive(Copy)
+pub struct FastOptions {
+    max_flow: u64 = 256,
+    outstanding: u64 = 2,
+    /// Allow reports of gaps and rejected writes without ending the batch.
+    /// The final count then covers sequence positions, not stored messages.
+    allow_gaps: bool = false,
+    /// Retry a missing flow acknowledgment by pinging, never by republishing.
+    /// Zero disables automatic pings. Waiting is bounded by JetStream.timeout_ms.
+    ping_ms: u64 = 250,
+}
+
+/// Counters refer to the batch sequence, not to the stream sequence.
+/// Gap/error reports are advisory and may themselves be lost in transit.
+pub struct FastStatus {
+    sent: u64 = 0,
+    acknowledged: u64 = 0,
+    flow: u64 = 0,
+    gaps: u64 = 0,
+    rejected: u64 = 0,
+    last_error: Option<Error> = .None,
+    last_error_seq: u64 = 0,
+    pings: u64 = 0,
+    closed: bool = false,
+}
+
+pub struct FastResult {
+    ack: PubAck,
+    status: FastStatus,
+}
+
+priv struct FastState {
+    id: str,
+    stream: str,
+    subjects: Vec<str>,
+    prefix: str,
+    inbox: DeliveryInbox,
+    timeout_ms: u64,
+    options: FastOptions,
+    last_subject: str = "",
+    status: FastStatus = FastStatus {},
+}
+
+priv fn check_fast_config(cfg: StreamConfig, options: FastOptions) fails { Error } {
+    if cfg.allow_batched != .Some(true) || cfg.no_ack {
+        fail Error { kind: .Unsupported, reason: "fast ingest requires allow_batched and acknowledgments" }
+    }
+    if options.max_flow < 1 || options.max_flow > 65535 || options.outstanding < 1 || options.outstanding > 3 {
+        fail invalid("expected 1..65535 messages per interval and 1..3 outstanding acknowledgments")
+    }
+}
+
+// Control messages are usually sparse. If the server reduces the flow to 1
+// midway through a burst we still need room for all of its notifications.
+priv fn fast_capacity(opts: FastOptions) -> u64 {
+    8 + opts.max_flow * opts.outstanding * 3
+}
+
+priv fn fast_state(js: JetStream, move cfg: StreamConfig, options: FastOptions,
+                   move id: str, base: str, box: DeliveryInbox) -> FastState {
+    let gap = if options.allow_gaps { "ok" } else { "fail" }
+    FastState {
+        id, stream: cfg.name, subjects: cfg.subjects, prefix: "$base.${options.max_flow}.$gap.",
+        inbox: box, timeout_ms: js.timeout_ms, options,
+    }
+}
+
+priv fn fast_subject(b: FastState, subject: str, headers: Headers) fails { Error } {
+    if b.last_subject != subject || subject.is_empty() {
+        let found = for pattern in b.subjects {
+            if subject_matches(pattern, subject) { break true }
+        } else { false }
+        if !found { fail invalid("fast batch subject is outside the target stream") }
+    }
+    for field in headers.fields {
+        let key = std.text.ascii_lower_str(field.name)
+        if key.starts_with("nats-batch-") || (key == "nats-expected-stream" && field.value != b.stream) {
+            fail invalid("conflicting fast batch header")
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct BatchControl {
+    @std.Json(rename: "type") kind: str = "",
+    seq: u64 = std.u64.MAX,
+    msgs: u64 = 0,
+    last_seq: u64 = 0,
+    error: Option<ApiFailure> = .None,
+}
+
+priv fn fast_protocol(reason: str) -> Error {
+    Error { kind: .SequenceMismatch, reason: reason.clone() }
+}
+
+priv fn fast_response_subject(b: FastState, subject: str, committing: bool) -> bool {
+    let n = subject.len()
+    if n < b.prefix.len() + 7 || !subject.starts_with(b.prefix) || !subject.ends_with(r".$FI") { return false }
+    let raw: [u8] = subject
+    if raw[n - 6] != '.' { return false }
+    let op = raw[n - 5]
+    let .Ok(seq) = try decimal(raw[b.prefix.len()..n - 6]) else { return false }
+    if seq == 0 { return false }
+    if op == '3' { return committing && seq == b.status.sent + 1 }
+    if seq > b.status.sent { return false }
+    if op == '0' { return seq == 1 }
+    if op == '1' { return seq > 1 }
+    if op == '2' { return committing && seq == b.status.sent }
+    op == '4'
+}
+
+priv fn fast_control(mut b: FastState, reply: Message, committing: bool) -> Option<PubAck> fails { Error } {
+    if !fast_response_subject(b, reply.subject, committing) {
+        fail Error { reason: "unexpected fast batch reply subject" }
+    }
+    if reply.headers.status >= 300 {
+        let _ = parse_ack(reply)?
+        fail Error { reason: "unexpected fast batch reply status" }
+    }
+    let .Ok(msg) = try std.json.decode_bytes<BatchControl>(reply.data.view_of()) else {
+        fail Error { reason: "invalid fast batch control message" }
+    }
+    if msg.error is .Some(err) {
+        let e = convert_failure(move err)
+        if msg.kind != "err" || !b.options.allow_gaps || msg.seq == 0 || msg.seq > b.status.sent {
+            fail e
+        }
+        b.status.last_error = .Some(e)
+        b.status.last_error_seq = msg.seq
+        b.status.rejected += 1
+        return .None
+    }
+    if msg.kind == "ack" {
+        if msg.seq > b.status.sent || msg.msgs == 0 || msg.msgs > b.options.max_flow {
+            fail fast_protocol("invalid fast batch flow acknowledgment")
+        }
+        // A later ack subsumes all earlier intervals, even if one was lost.
+        if msg.seq >= b.status.acknowledged {
+            b.status.acknowledged = msg.seq
+            b.status.flow = msg.msgs
+        }
+        return .None
+    }
+    if msg.kind == "gap" {
+        if !b.options.allow_gaps || msg.last_seq == 0 || msg.seq <= msg.last_seq || msg.seq > b.status.sent + 1 {
+            fail fast_protocol("gap in fast batch")
+        }
+        b.status.gaps += 1
+        b.status.last_error_seq = msg.last_seq
+        b.status.last_error = .Some(fast_protocol("reported gap in fast batch"))
+        return .None
+    }
+    if !msg.kind.is_empty() { fail Error { reason: "unknown fast batch control message" } }
+    let ack = parse_ack(reply)?
+    if ack.duplicate { fail Error { kind: .Conflict, reason: "fast batch encountered duplicate message" } }
+    if !committing || ack.stream != b.stream || ack.batch != b.id || ack.count != b.status.sent ||
+       (!b.options.allow_gaps && ack.seq < b.status.sent) {
+        fail fast_protocol("inconsistent or premature final fast batch acknowledgment")
+    }
+    b.status.acknowledged = ack.count
+    b.status.closed = true
+    .Some(ack)
+}
+
+priv fn fast_blocked(b: FastState) -> bool {
+    b.status.sent != 0 && b.status.sent - b.status.acknowledged >= b.status.flow * b.options.outstanding
+}
+
+@derive(Copy, Eq)
+priv enum FastAction { Append, Commit, End, Ping }
+priv enum FastStep { Send(str), Ping(str), Read(u64) }
+
+priv fn fast_ping(b: FastState) -> str {
+    "${b.prefix}${b.status.sent}.4.$$FI"
+}
+
+priv fn fast_reply(b: FastState, action: FastAction) -> str {
+    let op = match action {
+        .Append => if b.status.sent == 0 { "0" } else { "1" },
+        .Commit => "2",
+        .End => "3",
+        .Ping => "4",
+    }
+    "${b.prefix}${b.status.sent + 1}.$op.$$FI"
+}

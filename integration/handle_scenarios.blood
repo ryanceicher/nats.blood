@@ -1,0 +1,84 @@
+namespace verify
+
+priv fn check_push_handle(stream: nats.Stream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let cfg = nats.ConsumerConfig { durable_name: "forward", deliver_subject: "delivery", deliver_policy: .Last }
+    let rejected = try stream.create_push_consumer(mut c, nats.ConsumerConfig {})
+    expect(rejected is .Err(nats.Error { kind: .Invalid, .. }), "push without a delivery subject")?
+    let created = stream.create_push_consumer(mut c, cfg)?
+    expect(created.cached_info().name == "forward", "push handle")?
+    cfg.description = "modified"
+    let updated = stream.update_push_consumer(mut c, cfg)?
+    expect(updated.cached_info().config.description == "modified", "push update")?
+    let _ = stream.create_or_update_push_consumer(mut c, cfg)?
+    let push = stream.push_consumer(mut c, "forward")?
+    expect(push.cached_info().config.deliver_subject == "delivery", "push info")?
+    expect((try stream.consumer(mut c, "forward")) is .Err(nats.Error { kind: .Invalid, .. }), "push as pull")?
+    let sub = push.subscribe(mut c)?
+    defer nats.release_push(mut c, move sub)
+    let last = sub.next(mut c, 1500)?
+    expect(last.text()? == "item-5", "last delivery")?
+    last.double_ack(mut c, 1000)?
+    let result = try push.subscribe(mut c)
+    match move result {
+        .Ok(other) => { nats.release_push(mut c, move other); fail invalid("duplicate push binding") },
+        .Err(e) => expect(e.is_conflict(), "unexpected push conflict")?,
+    }
+    expect(push.cached_info().push_bound, "stale push cache")?
+}
+
+priv fn check_pull_handle(stream: nats.Stream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let cfg = nats.ConsumerConfig { durable_name: "worker" }
+    let _ = stream.create_or_update_consumer(mut c, cfg)?
+    cfg.description = "changed"
+    let _ = stream.update_consumer(mut c, cfg)?
+    let pull = stream.consumer(mut c, "worker")?
+    expect((try stream.push_consumer(mut c, "worker")) is .Err(nats.Error { kind: .Invalid, .. }), "pull as push")?
+    expect(pull.cached_info().config.description == "changed", "pull cache")?
+    let msg = pull.next_msg(mut c, 1000)?
+    expect(msg.text()? == "item-1", "first pull")?
+    msg.double_ack(mut c, 1000)?
+    pull.refresh(mut c)?
+    expect(pull.cached_info().ack_floor.stream_seq == 1, "cached ack floor")?
+    let batch = pull.fetch_no_wait(mut c, 2)?
+    batch.check()?
+    expect(batch.messages.len() == 2, "pull batch")?
+    for m in move batch.messages { m.double_ack(mut c, 1000)? }
+    let rest = pull.fetch_bytes(mut c, 4096, 100)?
+    rest.check()?
+    expect(rest.messages.len() == 2, "byte batch")?
+    for m in move rest.messages { m.double_ack(mut c, 1000)? }
+    expect(stream.pause_consumer(mut c, "worker", "2099-01-01T00:00:00Z")?.paused, "pause")?
+    expect(!stream.resume_consumer(mut c, "worker")?.paused, "resume")?
+    expect(stream.reset_consumer(mut c, "worker", 4)?.reset_seq == 4, "reset")?
+}
+
+priv fn scenario_handles(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let cfg = nats.StreamConfig { name: "CACHE", subjects: ["cache.*"], storage: .Memory }
+    let created = js.create_stream(mut c, cfg)?
+    let stream = js.bind_stream(move created)?
+    expect(stream.name() == "CACHE", "stream name")?
+    for i in 1..=5 { let _ = js.publish(mut c, "cache.$i", "item-$i")? }
+    expect(stream.cached_info().state.messages == 0, "unexpected refresh")?
+    let json = stream.get_msg(mut c, 2)?
+    expect(json.text()? == "item-2" && json.headers.get("Nats-Stream").is_empty(), "JSON get")?
+    cfg.allow_direct = true
+    let _ = js.update_stream(mut c, cfg)?
+    stream.refresh(mut c)?
+    expect(stream.cached_info().state.messages == 5 && stream.cached_info().config.allow_direct, "stream refresh")?
+    let direct = stream.get_last_msg(mut c, "cache.3")?
+    expect(direct.seq == 3 && direct.headers.get("Nats-Stream") == "CACHE", "direct get")?
+    check_pull_handle(stream, mut c)?
+    check_push_handle(stream, mut c)?
+    expect(stream.list_consumers(mut c)?.len() == 2 && stream.consumer_names(mut c)?.contains("forward"), "list")?
+    stream.delete_consumer(mut c, "worker")?
+    stream.delete_consumer(mut c, "forward")?
+    stream.delete_msg(mut c, 2)?
+    stream.secure_delete_msg(mut c, 4)?
+    stream.refresh_details(mut c, "cache.*", true)?
+    expect(stream.cached_info().state.num_deleted == 2 && stream.cached_info().state.subjects.len() == 3, "details")?
+    expect(stream.purge(mut c, nats.PurgeOptions { keep: 1 })? == 2, "purge")?
+    expect(js.stream(mut c, "CACHE")?.cached_info().state.messages == 1, "rebinding")?
+    js.delete_stream(mut c, "CACHE")?
+    expect((try stream.refresh(mut c)) is .Err(nats.Error { kind: .NotFound, .. }), "refresh deleted stream")?
+    expect(stream.cached_info().state.messages == 3, "lost last good cache on failure")?
+}

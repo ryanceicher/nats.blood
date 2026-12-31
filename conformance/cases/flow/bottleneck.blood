@@ -1,0 +1,70 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn bottleneck_producer(js: SharedJetStream) needs { Inboxes, std.sys.Clock } fails { Error } {
+    let pub = js.publisher()?
+    defer release_shared_publisher(move pub)
+    let payload = repeated("O", 4096)
+    for _ in 0..10000 { let _ = pub.publish("foo", payload)? }
+    pub.complete_with { move r => let _ = r.ack()? }?
+}
+
+priv fn bottleneck_dispatch(input: std.sync.Channel<Message>, delivered: std.sync.Channel<Message>, end: u64)
+    needs { std.sys.Clock } fails { Error } {
+    defer input.close()
+    while delivered.len() < 10000 && std.sys.Clock.now() < end {
+        let .Ok(msg) = input.recv_timeout(remaining(end)?) else { break }
+        check(delivered.try_send(move msg).is_ok(), "overflow sending to large channel")?
+    }
+}
+
+priv fn bottleneck_consume(bus: SharedClient, js: SharedJetStream, input: std.sync.Channel<Message>, end: u64)
+    needs { Messaging, Inboxes, std.sys.Clock, std.sys.Random } fails { Error } {
+    let cfg = ConsumerConfig { filter_subject: "foo", flow_control: true, idle_heartbeat: 5000000000 }
+    let sub = js.subscribe_push("TEST", cfg)?
+    defer release_shared_push(move sub)
+    bus.set_pending_limits(sub.sid(), PendingLimits { messages: 10000, bytes: 4194304 })?
+    verify_fc(js.consumer_info(sub.consumer)?, 5000000000)?
+    sub.auto_acknowledge(true)
+    let sent = 0u64
+    while sent < 10000 && std.sys.Clock.now() < end {
+        let outcome = try sub.consume(1000) { m =>
+            check(input.send(m.clone()).is_ok(), "dispatch channel closed after $sent messages")?
+            sent += 1
+            .Continue
+        }
+        if outcome is .Err(e) && e.kind != .Timeout { fail e.clone() }
+    }
+    while bus.next_event() is .Some(event) {
+        if event.error() is .Some(e) { fail e.clone() }
+    }
+}
+
+priv fn callback_and_channel(bus: SharedClient) needs { std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let input = std.sync.Channel.new<Message>(64)
+    defer std.sync.Channel.release(move input)
+    let delivered = std.sync.Channel.new<Message>(10000)
+    defer std.sync.Channel.release(move delivered)
+    provide { Messaging.Shared(bus) } {
+        let js = JetStream { max_pending: 10000 }.shared()
+        let _ = js.create_stream(stream_spec("TEST", "foo"))?
+        let end = deadline_ms(20000)
+        scope {
+            let producer = fork { bottleneck_producer(js)? }
+            let dispatcher = fork { bottleneck_dispatch(input, delivered, end)? }
+            let outcome = try bottleneck_consume(bus, js, input, end)
+            input.close()
+            let published = std.tasks.Task.join(move producer)
+            let forwarded = std.tasks.Task.join(move dispatcher)
+            joined(move published)?
+            joined(move outcome)?
+            joined(move forwarded)?
+            check(delivered.len() == 10000, "delivered ${delivered.len()} of 10000 through the 64-slot channel")?
+        }
+    }
+}
+
+// @go test/norace.TestNoRaceJetStreamPushFlowControl_SubscribeAsyncAndChannel js
+priv fn norace_push_backpressure() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => callback_and_channel(bus)? }?
+}

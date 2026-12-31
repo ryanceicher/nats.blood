@@ -1,0 +1,75 @@
+namespace natscli
+
+@derive(Copy, Eq)
+priv enum BenchmarkKind { Core, Traffic, Parallel, JetStream, Shared }
+
+priv struct Workload {
+    kind: BenchmarkKind,
+    mode: str,
+    total: u64,
+    size: u64,
+    width: u64,
+}
+
+priv fn parse_workload(args: Vec<str>) -> Workload fails { nats.Error } {
+    let kind: BenchmarkKind = match args[0] {
+        "bench" | "bench-into" | "rpcbench" => .Core,
+        "traffic" => .Traffic,
+        "rpc-parallel" => .Parallel,
+        "jsbench" => .JetStream,
+        "sharedbench" => .Shared,
+        _ => fail invalid(BENCH_HELP),
+    }
+    let named = kind == .Shared || kind == .JetStream || kind == .Traffic
+    let n = args.len()
+    if n != (if named { 5 } else { 4 }) { fail invalid(BENCH_HELP) }
+    let mode = if named { args[1].clone() } else { args[0].clone() }
+    let total = number(args[n - 3])?
+    let size = number(args[n - 2])?
+    let width = number(args[n - 1])?
+    if width == 0 || width > 4096 || size < 8 || size > 1048576 || width * size > 1048576 {
+        fail invalid("expected 8..1048576 bytes, width 1..4096 and at most 1 MiB in flight")
+    }
+    if total == 0 || total > 100000000 { fail invalid("expected 1..100000000 messages") }
+    match kind {
+        .Core => {
+            if mode == "rpcbench" && width != 1 { fail invalid("rpcbench requires batch size one") }
+        },
+        .Traffic => {
+            match mode {
+                "topics" | "headers" | "immutable" | "varying" | "publisher" | "subscriber" => {},
+                "fanout" if width * size <= 262144 => {},
+                "pipeline" if width <= 1024 => {},
+                _ => fail invalid(BENCH_HELP),
+            }
+        },
+        .Parallel => {
+            if width > 128 || total < width || total > 10000000 {
+                fail invalid("expected 1..128 workers and one to 10000000 requests, at least one per worker")
+            }
+        },
+        .Shared | .JetStream => {
+            if total > 1000000 || total * size > 134217728 { fail invalid("workload exceeds one million messages or 128 MiB") }
+            if kind == .Shared {
+                if width > nats.MAX_SHARED_BATCH { fail invalid("invalid shared benchmark batch size") }
+                match mode {
+                    "core" | "core-batch" | "pub" | "pub-batch" | "pub-queue" |
+                    "rpc-shared" | "rpc-direct" | "atomic" | "fast" => {},
+                    _ => fail invalid(BENCH_HELP),
+                }
+            } else {
+                match mode {
+                    "pub" | "pull" | "round" | "pull-into" | "round-into" => {},
+                    "fast" | "rolling" => {
+                        if width != 1 && width % 2 != 0 { fail invalid("expected window of one or an even number") }
+                    },
+                    "kv-put" | "kv-get" | "kv-cas" | "obj-put" | "obj-get" => {
+                        if width != 1 { fail invalid("store benchmarks require batch size one") }
+                    },
+                    _ => fail invalid(BENCH_HELP),
+                }
+            }
+        },
+    }
+    Workload { kind, mode, total, size, width }
+}

@@ -1,0 +1,67 @@
+namespace nats
+
+pub enum ObjectUpdate {
+    Entry { info: ObjectInfo },
+    Ready,
+}
+
+pub linear struct ObjectWatcher {
+    priv feed: Messages,
+    priv bucket: str,
+    priv mirror_origin: str,
+    priv progress: WatchProgress,
+}
+
+pub fn ObjectStore.watch(store: ObjectStore, mut c: Client, opts: WatchOptions)
+    -> ObjectWatcher needs { Network } fails { Error } {
+    if opts.meta_only { fail invalid("object watches require the metadata body") }
+    let filters: Vec<str> = ["$$O.${store.bucket}.M.>"]
+    let feed = watch_feed(store.js, mut c, store.stream, filters, opts)?
+    let left = feed.initial_pending
+    ObjectWatcher {
+        feed, bucket: store.bucket.clone(), mirror_origin: store.mirror_origin.clone(), progress: watch_progress(opts, left),
+    }
+}
+
+pub fn ObjectWatcher.next(mut w: ObjectWatcher, mut c: Client, timeout_ms: u64) -> ObjectUpdate
+    needs { Network } fails { Error } {
+    if w.feed.is_closed(c) { fail Error { kind: .Closed, reason: "watch closed" } }
+    object_update(mut w.progress, mut w.feed, w.bucket, w.mirror_origin, timeout_ms) { feed, ms => feed.next(mut c, ms)? }?
+}
+
+priv fn object_update<F: ?Discard>(mut progress: WatchProgress, mut feed: F, bucket: str, origin: str, timeout_ms: u64, read: (mut F, u64) -> Option<Message> fails E)
+    -> ObjectUpdate needs { std.sys.Clock } fails { Error, E } {
+    let deadline = deadline_ms(timeout_ms)
+    loop {
+        if snapshot_ready(mut progress) { return .Ready }
+        let .Some(m) = read(mut feed, remaining_ms(deadline)?)? else {
+            fail Error { kind: .Closed, reason: "object watch closed" }
+        }
+        let meta = m.metadata_view()?
+        advance_snapshot(mut progress, meta.num_pending)
+        let info = decode_object(m.data.view_of(), bucket, origin, m.subject)?
+        if info.deleted && progress.ignore_deletes { continue }
+        info.mtime = std.time.format_rfc3339(from_epoch_ns(meta.timestamp_ns)?)
+        return .Entry(info)
+    }
+}
+
+pub fn ObjectWatcher.stop(mut w: ObjectWatcher, mut c: Client) { w.feed.stop(mut c) }
+
+pub fn ObjectWatcher.is_closed(w: ObjectWatcher, c: Client) -> bool { w.feed.is_closed(c) }
+
+pub fn release_object_watcher(mut c: Client, move w: ObjectWatcher) needs { Network } {
+    let ObjectWatcher { feed, .. } = w
+    release_messages(mut c, move feed)
+}
+
+pub fn ObjectStore.list(store: ObjectStore, mut c: Client, show_deleted: bool)
+    -> Vec<ObjectInfo> needs { Network } fails { Error } {
+    let w = store.watch(mut c, WatchOptions { ignore_deletes: !show_deleted })?
+    defer release_object_watcher(mut c, move w)
+    let out: Vec<ObjectInfo> = []
+    while w.next(mut c, store.js.timeout_ms)? is .Entry(info) { out.push(move info) }
+    if out.is_empty() { fail Error { kind: .NotFound, reason: "no objects found" } }
+    out
+}
+

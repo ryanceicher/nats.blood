@@ -1,0 +1,70 @@
+namespace nats
+
+/// Publication parameters accepted from dynamically configured producers.
+/// Signed retry settings override their counterparts in options. A stall
+/// wait is meaningful only for an asynchronous publisher, and context
+/// controls a synchronous publication from submission through all retries.
+pub struct PublishParameters {
+    options: PublishOptions = PublishOptions {},
+    context: Option<RequestContext> = .None,
+    ack_wait_ns: Option<i64> = .None,
+    retry_attempts: Option<i64> = .None,
+    retry_wait_ms: Option<i64> = .None,
+    stall_ms: Option<i64> = .None,
+}
+
+priv fn publish_interval(ms: i64) -> u64 fails { Error } {
+    if ms <= 0 || ms > 86400000 { fail invalid("publish wait must be between 1 ms and one day") }
+    ms.to_u64()
+}
+
+priv fn publish_settings(params: PublishParameters, asynchronous: bool) -> PublishOptions fails { Error } {
+    if params.stall_ms is .Some(ms) {
+        if !asynchronous { fail invalid("stall wait cannot be set to sync publish") }
+        if ms <= 0 { fail invalid("stall wait should be more than 0") }
+        let _ = publish_interval(ms)?
+    }
+    validate_ack_wait(params.context, params.ack_wait_ns)?
+    if asynchronous && (params.context.is_some() || params.ack_wait_ns.is_some()) { fail invalid("use a stall wait for asynchronous publishes") }
+    let opts = params.options.clone()
+    if params.retry_attempts is .Some(n) {
+        if n < 0 { fail invalid("negative publish retry count") }
+        opts.retry_attempts = .Some(n.to_u64())
+    }
+    if params.retry_wait_ms is .Some(ms) { opts.retry_wait_ms = .Some(publish_interval(ms)?) }
+    opts
+}
+
+// Explicit header fields are appended to the original fields. JetStream
+// options then set (replace) the corresponding protocol headers.
+priv fn configure_message(js: JetStream, mut msg: Message, params: PublishParameters, asynchronous: bool)
+    -> PublishRetry fails { Error } {
+    if !msg.reply.is_empty() { fail invalid("JetStream publish owns the reply subject") }
+    let opts = publish_settings(params, asynchronous)?
+    let retry = publication_retry(js, opts)?
+    if !msg.headers.is_empty() {
+        let merged = msg.headers.clone()
+        for field in opts.headers.fields { merged.add(field.name, field.value)? }
+        if opts.headers.explicit { merged.explicit = true }
+        if opts.headers.status != 0 || !opts.headers.description.is_empty() {
+            merged.status = opts.headers.status
+            merged.description = opts.headers.description.clone()
+        }
+        opts.headers = merged
+    }
+    msg.headers = publication_headers(opts)?
+    retry
+}
+
+/// Publish a message and leave its effective headers on the caller's copy.
+pub fn JetStream.publish_msg_with(js: JetStream, mut c: Client, mut msg: Message, params: PublishParameters)
+    -> PubAck needs { Network } fails { Error } {
+    let retry = configure_message(js, mut msg, params, false)?
+    let limit = ack_deadline(params.context, params.ack_wait_ns, js.timeout_ms)?
+    js_publish_until(retry, mut c, msg.subject, msg.headers, msg.data.view_of(), limit) catch {
+        e => {
+            if params.context.is_some() { fail context_error(move e, limit) }
+            fail e
+        },
+    }
+}

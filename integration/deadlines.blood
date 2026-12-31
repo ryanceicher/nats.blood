@@ -1,0 +1,150 @@
+namespace verify
+
+// One short-lived operation must not invalidate a publication already
+// accepted on the same connection. Check both the counters and the wire.
+priv fn expired_operation(mode: str) needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let url = std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL
+    let c = nats.connect_with(nats.Options { servers: [url], legacy_requests: mode == "zero-legacy" })?
+    defer nats.close(move c)
+    if mode == "zero-partial" { return partial_request_timeout(mut c)? }
+    if mode == "zero-service" { return expired_service(mut c)? }
+    let subject = nats.inbox(mut c)
+    let sid = nats.subscribe(mut c, subject)?
+    if mode == "zero-queued" { nats.publish(mut c, subject, "before")? }
+    nats.flush(mut c)?
+    let expired: Option<nats.Request> = if mode == "zero-finish" {
+        let silent = nats.inbox(mut c)
+        let responder = nats.subscribe(mut c, silent)?
+        let req = nats.request_async(mut c, silent, nats.Headers {}, "", 25)?
+        expect(nats.next_for(mut c, responder, 1000)?.reply == req.reply, "missing original request")?
+        std.sys.Clock.sleep(std.time.millis(35))
+        .Some(req)
+    } else { .None }
+    nats.publish(mut c, subject, "keep")?
+    let buffered = nats.buffered(c)
+    let count = nats.stats(c).out_msgs
+    expect(buffered > 0, "test requires buffered output")?
+    if mode == "zero-flush" {
+        let result = try nats.flush_timeout(mut c, 0)
+        expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expired flush")?
+    } else if mode == "zero-request" {
+        let result = try nats.request(mut c, subject, "must-not-send", 0)
+        expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expired request")?
+    } else if expired is .Some(req) {
+        let result = try nats.finish_request(mut c, req)
+        expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expired reply")?
+    } else if mode == "zero-read" {
+        let result = try nats.next_for(mut c, sid, 0)
+        expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expired read")?
+    } else if mode == "zero-poll" {
+        expect(!nats.poll(mut c, 0)?, "expired poll")?
+    } else if mode == "zero-queued" {
+        expect(nats.next_for(mut c, sid, 0)?.text()? == "before", "missed queued delivery")?
+    } else if mode == "zero-fetch" {
+        let js = nats.JetStream {}
+        let opts = nats.FetchOptions { deadline_ns: 0 }
+        let result = try js.start_fetch(mut c, retry_key(), opts)
+        match result {
+            .Err(e) => expect(e.is_timeout(), "expired pull")?,
+            .Ok(f) => {
+                nats.release_fetch(mut c, move f)
+                fail invalid("expired fetch started")
+            },
+        }
+    } else if mode == "zero-stage" || mode == "zero-tail" || mode == "zero-gather" || mode == "zero-legacy" {
+        provide { std.sys.Clock.Test } {
+            // Expire between staging and the first socket write, including
+            // the vectored path that never copies the body into c.tx.
+            std.sys.Clock.Test.set_step(std.time.millis(1))
+            if mode == "zero-gather" {
+                let result = try nats.request_many(mut c, subject, "stop", nats.ReplyOptions { timeout_ms: 2 })
+                expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expired fan-in")?
+            } else {
+                let data = std.bytes.Bytes.new()
+                if mode == "zero-tail" { data.resize(131072, 97) }
+                let ms = if mode == "zero-tail" { 3u64 } else { 2u64 }
+                let result = try nats.request_async(mut c, subject, nats.Headers {}, data.view_of(), ms)
+                expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expired staged request")?
+            }
+        }
+    } else { fail invalid("unknown deadline test") }
+    expect(nats.status(c) == .Connected, "expired operation disconnected the client")?
+    expect(nats.buffered(c) == buffered, "expired operation changed the buffer")?
+    expect(nats.stats(c).out_msgs == count, "expired operation counted a publication")?
+    nats.flush(mut c)?
+    expect(nats.next_for(mut c, sid, 1000)?.text()? == "keep", "lost buffered output")?
+    expect(nats.stats(c).pending_msgs == 0, "expired request reached the server")?
+    let other = nats.inbox(mut c)
+    let missing = try nats.request(mut c, other, "", 1000)
+    expect(missing is .Err(nats.Error { kind: .NoResponders, .. }), "lost the response subscription")?
+}
+
+// Cross the deadline on the second vectored send. A scripted peer observes
+// the beginning of the request and checks that the frame is never retried.
+priv fn partial_request_timeout(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let data = std.bytes.Bytes.new()
+    data.resize(131072, 97)
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        let result = try nats.request_async(mut c, "partial", nats.Headers {}, data.view_of(), 4)
+        expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expected a partial send timeout")?
+    }
+    expect(nats.status(c) == .Disconnected, "reused a partially written session")?
+    expect(nats.buffered(c) == 0, "retained an ambiguous frame")?
+}
+
+priv fn expired_service(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let srv = nats.add_service(mut c, nats.ServiceConfig { name: "Deadline", version: "1.0.0" })?
+    defer nats.release_service(mut c, move srv)
+    let _ = srv.add_endpoint(mut c, nats.EndpointConfig { name: "echo" })?
+    let sid = nats.subscribe(mut c, "unrelated")?
+    nats.flush(mut c)?
+    nats.publish(mut c, "unrelated", "keep")?
+    let size = nats.buffered(c)
+    provide { Echo.Live } {
+        let result = try srv.serve_one(mut c, 0)
+        expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expired service wait")?
+    }
+    expect(nats.buffered(c) == size && nats.status(c) == .Connected, "service wait lost publications")?
+    expect(nats.next_for(mut c, sid, 1000)?.text()? == "keep", "service lost buffered output")?
+}
+
+// A per-command deadline must bound any synchronous write it triggers.
+// A stalled peer advertises room for the payload, then reads only the PUB
+// prefix. The second peer is healthy and must receive only subsequent data.
+priv fn shared_write_deadline(mode: str) needs { nats.Network, std.tasks.Tasks, std.sys.Env } fails { nats.Error } {
+    let options = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? "", std.sys.Env.var("NATS_NEXT") ?? ""],
+        write_timeout_ms: 30000, write_buffer: 0, max_reconnect: 1, randomize: false,
+    }
+    nats.with_shared(options, nats.SharedOptions { timeout_ms: 500 }) { bus =>
+        let sid = bus.subscribe("deadline.*")?
+        bus.flush()?
+        let m = nats.Message.new("deadline.expired", "")
+        m.data.resize(8388608, 0)
+        let result = if mode == "write-async" {
+            try expired_async_publish(bus, m)
+        } else if mode == "write-batch" {
+            let messages: Vec<nats.Message> = [m]
+            try bus.publish_batch(move messages)
+        } else { try bus.publish_msg(move m) }
+        expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expected publication timeout")?
+        let stats = bus.stats()?
+        expect(stats.reconnects == 1 && bus.queued_bytes() == 0, "writer held the driver past its deadline")?
+        bus.publish("deadline.live", "after")?
+        let next = bus.next_for(sid, 2000)?
+        expect(next.subject == "deadline.live" && next.text()? == "after", "replayed ambiguous publish")?
+    }?
+}
+
+priv fn expired_async_publish(bus: nats.SharedClient, m: nats.Message)
+    needs { std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.JetStream { retain_published: true }.shared()
+        let p = js.publisher()?
+        defer nats.release_shared_publisher(move p)
+        let result = try p.publish_msg(m)
+        expect(p.pending() == 0 && p.retained_bytes() == 0, "stalled submission leaked a ticket")?
+        if result is .Err(e) { fail e }
+    }
+}

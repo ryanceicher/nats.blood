@@ -1,0 +1,237 @@
+namespace nats
+
+@derive(std.Json)
+pub struct PubAck {
+    stream: str,
+    seq: u64,
+    duplicate: bool = false,
+    domain: str = "",
+    @std.Json(rename: "val") value: str = "",
+    batch: str = "",
+    count: u64 = 0,
+}
+
+/// A schedule can be "@at <RFC3339>", "@every <duration>", or a cron
+/// expression. TTL fields accept JetStream duration strings or "never".
+pub struct Schedule {
+    pattern: str,
+    target: str,
+    source: str = "",
+    ttl: str = "",
+    time_zone: str = "",
+    rollup: bool = false,
+}
+
+pub struct PublishOptions {
+    headers: Headers = Headers {},
+    msg_id: str = "",
+    expected_stream: str = "",
+    expected_last_seq: Option<u64> = .None,
+    expected_last_subject_seq: Option<u64> = .None,
+    expected_subject: str = "",
+    expected_last_msg_id: str = "",
+    ttl: str = "",
+    rollup: str = "",
+    schedule: Option<Schedule> = .None,
+    increment: Option<i64> = .None,
+    /// Override the context only for definite 503 No Responders failures.
+    retry_attempts: Option<u64> = .None,
+    retry_wait_ms: Option<u64> = .None,
+}
+
+priv fn set_if(mut h: Headers, name: str, value: str) fails { Error } {
+    if !value.is_empty() { h.set(name, value)? }
+}
+
+priv fn publication_headers(opts: PublishOptions) -> Headers fails { Error } {
+    let h = opts.headers.clone()
+    set_if(mut h, "Nats-Msg-Id", opts.msg_id)?
+    set_if(mut h, "Nats-Expected-Stream", opts.expected_stream)?
+    set_if(mut h, "Nats-Expected-Last-Msg-Id", opts.expected_last_msg_id)?
+    if opts.expected_last_seq is .Some(seq) { h.set("Nats-Expected-Last-Sequence", "$seq")? }
+    if opts.expected_last_subject_seq is .Some(seq) {
+        h.set("Nats-Expected-Last-Subject-Sequence", "$seq")?
+        set_if(mut h, "Nats-Expected-Last-Subject-Sequence-Subject", opts.expected_subject)?
+    } else if !opts.expected_subject.is_empty() {
+        fail invalid("expected_subject requires expected_last_subject_seq")
+    }
+    set_if(mut h, "Nats-TTL", opts.ttl)?
+    if !opts.rollup.is_empty() && opts.rollup != "sub" && opts.rollup != "all" {
+        fail invalid("expected rollup sub or all")
+    }
+    set_if(mut h, "Nats-Rollup", opts.rollup)?
+    if opts.increment is .Some(delta) { h.set("Nats-Incr", "$delta")? }
+    if opts.schedule is .Some(s) {
+        validate_subject(s.target, false)?
+        if !s.source.is_empty() { validate_subject(s.source, false)? }
+        if s.pattern.is_empty() { fail invalid("missing schedule") }
+        h.set("Nats-Schedule", s.pattern)?
+        h.set("Nats-Schedule-Target", s.target)?
+        set_if(mut h, "Nats-Schedule-Source", s.source)?
+        set_if(mut h, "Nats-Schedule-TTL", s.ttl)?
+        set_if(mut h, "Nats-Schedule-Time-Zone", s.time_zone)?
+        if s.rollup { h.set("Nats-Schedule-Rollup", "sub")? }
+    }
+    h
+}
+
+/// Body space after applying JetStream options, including generated
+/// headers and replacements of fields such as Nats-Msg-Id.
+pub fn PublishOptions.max_body_size(opts: PublishOptions, payload_limit: u64) -> u64 fails { Error } {
+    publication_headers(opts)?.max_body_size(payload_limit)?
+}
+
+// JetStream may include stream and seq alongside an error, so decoding a
+// PubAck alone would make an unsuccessful conditional write look successful.
+@derive(std.Json)
+priv struct AckResponse {
+    @std.Json(flatten) ack: PubAck,
+    error: Option<ApiFailure> = .None,
+}
+
+// The server formats ordinary acknowledgments from the same template.
+// Learn one stream per window using the complete decoder. Match the
+// entire response, so any additional field (especially error or duplicate)
+// still goes through the decoder. An alternating set of streams costs at
+// most one cached name and one prefix per publisher.
+priv struct AckTemplate {
+    stream: str = "",
+    prefix: str = "",
+}
+
+priv fn window_ack(mut cached: AckTemplate, m: Message) -> PubAck fails { Error } {
+    let len = cached.prefix.len()
+    let size = m.data.len()
+    if len != 0 && m.headers.status == 0 && size >= len + 2 && size <= len + 21 {
+        let data = m.data.view_of()
+        if data[size - 1] == '}' && data[len] != '0' && std.bytes.eq(data[0..len], cached.prefix) {
+            if (try decimal(data[len..size - 1])) is .Ok(seq) {
+                return PubAck { stream: cached.stream.clone(), seq }
+            }
+        }
+    }
+    let ack = parse_ack(m)?
+    if len == 0 && ack.stream.len() <= 255 {
+        cached.stream = ack.stream.clone()
+        cached.prefix = "{\"stream\":${std.json.encode(ack.stream)},\"seq\":"
+    }
+    ack
+}
+
+priv fn parse_ack(msg: Message) -> PubAck fails { Error } {
+    if msg.headers.status == 503 && msg.data.len() == 0 {
+        fail Error { kind: .NoResponders, code: 503, reason: "no stream responded to publication" }
+    }
+    if msg.headers.status >= 300 { fail failure_status(msg.headers) }
+    let data = msg.data.view_of()
+    let parsed = try std.json.decode_bytes<AckResponse>(data)
+    if parsed is .Ok(response) {
+        if response.error is .Some(err) { fail convert_failure(move err) }
+        if !response.ack.stream.is_empty() { return response.ack }
+    }
+    inspect_api(data)?
+    fail Error { reason: "invalid JetStream publish acknowledgment" }
+}
+
+priv fn publish_before(mut c: Client, subject: str, headers: Headers, data: [u8], deadline: u64) -> PubAck
+    needs { Network } fails { Error } {
+    let request = start_request(mut c, subject, headers, data, deadline, .Client)?
+    let msg = finish_request(mut c, request)?
+    parse_ack(msg)?
+}
+
+priv fn publish_retry(retry: PublishRetry, e: Error, mut retries: u64, deadline: u64)
+    needs { std.sys.Clock } fails { Error } {
+    // Only a definitive no-responders response is safe to retry. The
+    // server may have accepted a message before a timeout or disconnect.
+    if e.kind != .NoResponders || retries >= retry.attempts { fail e.clone() }
+    retries += 1
+    reconnect_delay(retry.wait_ms, deadline)?
+}
+
+priv fn js_publish(js: JetStream, retry: PublishRetry, mut c: Client, subject: str, headers: Headers, data: [u8])
+    -> PubAck needs { Network } fails { Error } {
+    js_publish_until(retry, mut c, subject, headers, data, deadline_ms(js.timeout_ms))?
+}
+
+priv fn js_publish_until(retry: PublishRetry, mut c: Client, subject: str, headers: Headers, data: [u8], deadline: u64)
+    -> PubAck needs { Network } fails { Error } {
+    if retry.wait_ms > 86400000 { fail invalid("retry wait is too long") }
+    let retries: u64 = 0
+    loop {
+        let _ = remaining(deadline)?
+        let result = try publish_before(mut c, subject, headers, data, deadline)
+        match result {
+            .Ok(ack) => return ack,
+            .Err(e) => {
+                publish_retry(retry, e, mut retries, deadline)?
+            },
+        }
+    }
+}
+
+pub fn JetStream.publish(js: JetStream, mut c: Client, subject: str, data: [u8]) -> PubAck
+    needs { Network } fails { Error } {
+    js_publish(js, default_retry(js), mut c, subject, Headers {}, data)?
+}
+
+pub fn JetStream.publish_with(js: JetStream, mut c: Client, subject: str, data: [u8], opts: PublishOptions)
+    -> PubAck needs { Network } fails { Error } {
+    let headers = publication_headers(opts)?
+    js_publish(js, publication_retry(js, opts)?, mut c, subject, headers, data)?
+}
+
+pub fn JetStream.publish_msg(js: JetStream, mut c: Client, msg: Message) -> PubAck
+    needs { Network } fails { Error } {
+    if !msg.reply.is_empty() { fail invalid("JetStream publish owns the reply subject") }
+    js_publish(js, default_retry(js), mut c, msg.subject, msg.headers, msg.data.view_of())?
+}
+
+/// The broker returns the total as a decimal string in PubAck.value. It can
+/// exceed a machine integer even when every individual delta fits in i64.
+pub fn JetStream.increment(js: JetStream, mut c: Client, subject: str, delta: i64)
+    -> PubAck needs { Network } fails { Error } {
+    let ack = js.publish_with(mut c, subject, "", PublishOptions { increment: .Some(delta) })?
+    if ack.value.is_empty() { fail Error { reason: "missing stream counter value" } }
+    ack
+}
+
+pub fn Schedule.at(when: std.time.Timestamp, target: str) -> Schedule {
+    Schedule { pattern: "@at ${std.time.format_rfc3339(when)}", target: target.clone() }
+}
+
+pub fn Schedule.every(interval: std.time.Duration, target: str) -> Schedule fails { Error } {
+    if interval.ns < 1000000000 { fail invalid("schedule interval must be at least one second") }
+    let seconds = interval.ns / 1000000000
+    let pattern = "@every "
+    if seconds >= 3600 { pattern.push("${seconds / 3600}h") }
+    if seconds >= 60 { pattern.push("${(seconds / 60) % 60}m") }
+    pattern.push("${seconds % 60}")
+    let nanos = interval.ns % 1000000000
+    if nanos != 0 {
+        pattern.push(".")
+        let unit = 100000000i64
+        while nanos != 0 {
+            pattern.push("${nanos / unit}")
+            nanos = nanos % unit
+            unit = unit / 10
+        }
+    }
+    pattern.push("s")
+    Schedule { pattern, target: target.clone() }
+}
+
+pub fn Schedule.cron(expression: str, target: str, zone: str) -> Schedule fails { Error } {
+    if expression.trim().is_empty() { fail invalid("empty cron schedule") }
+    Schedule { pattern: expression.clone(), target: target.clone(), time_zone: zone.clone() }
+}
+
+@derive(std.Json)
+priv struct CounterValue { val: str }
+
+pub fn JetStream.counter_value(js: JetStream, mut c: Client, stream: str, subject: str)
+    -> str needs { Network } fails { Error } {
+    let msg = js.get_last_msg(mut c, stream, subject)?
+    let value: CounterValue = std.json.decode_bytes(msg.data.view_of()) catch { _ => fail bad_json() }
+    value.val
+}

@@ -1,0 +1,22 @@
+namespace nats
+
+/// Append up to the supplied limit per read. Zero signals EOF. Short
+/// reads are coalesced and only a successful transfer publishes metadata.
+pub fn SharedObjectStore.put_from(o: SharedObjectStore, meta: ObjectMeta,
+                                  read: (mut std.bytes.Bytes, u64) -> u64 fails E)
+    -> ObjectInfo needs { Messaging, Inboxes, ConnectionInfo, std.sys.Random, std.sys.Clock } fails { Error, E } {
+    let writer = o.begin_upload(meta)?
+    defer { let _ = release_shared_upload(move writer) }
+    let size = writer.chunk_size()
+    transfer_chunks(size, read) { bytes => writer.write(bytes)? }?
+    writer.finish()?
+}
+
+/// Stream to a sink. Discard interim output if the transfer fails.
+pub fn SharedObjectStore.get_to(o: SharedObjectStore, name: str, write: ([u8]) -> () fails E)
+    -> ObjectInfo needs { Messaging, Pulls, std.sys.Random, std.sys.Clock } fails { Error, E } {
+    let reader = o.open_reader(name)?
+    defer { let _ = release_shared_reader(move reader) }
+    while reader.next_chunk()? is .Some(chunk) { write(chunk.view_of())? }
+    reader.info.clone()
+}

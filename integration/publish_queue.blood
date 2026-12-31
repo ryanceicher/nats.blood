@@ -1,0 +1,251 @@
+namespace verify
+
+priv fn submit_many(q: nats.PublishQueue, id: u64) fails { nats.Error } {
+    let pending: Vec<nats.PubAckFuture> = Vec.with_capacity(97)
+    defer std.Vec.drain_with(move pending) { move f => nats.release_pub_ack(move f) }
+    let subject = "ready.$id"
+    for i in 0..97 {
+        let opts = nats.PublishOptions { msg_id: "id-$id-$i" }
+        pending.push(q.publish_with(subject, "$i", opts)?)
+    }
+    // Waiting in reverse order must not affect another producer's results.
+    let later = std.u64.MAX
+    for i in 0..97 {
+        let index = 96 - i
+        let receipt = pending[index].wait(3000)?
+        expect(receipt.ticket == pending[index].ticket && pending[index].finished(), "queue ticket mismatch")?
+        let .Some(message) = receipt.take_message() else { fail invalid("missing original message") }
+        expect(message.subject == subject && message.text()? == "$index", "mismatched queued message")?
+        let ack = receipt.ack()?
+        expect(ack.seq < later && !ack.duplicate && ack.stream == "QUEUE", "out of order publish")?
+        later = ack.seq
+    }
+}
+
+priv fn observe_queue(q: nats.PublishQueue, bus: nats.SharedClient)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let count: u64 = 0
+    let failures: u64 = 0
+    let tickets: Map<u64, bool> = Map.new()
+    q.run_with(bus) { value =>
+        if value.result.is_err() { failures += 1 }
+        if value.message().is_some() { tickets.insert(value.ticket, true) }
+        count += 1
+    }?
+    expect(count == 294 && failures == 1 && tickets.len() == count, "missed publish callbacks")?
+}
+
+priv fn queue_producers(q: nats.PublishQueue) needs { std.tasks.Tasks } fails { nats.Error } {
+    scope {
+        let a = fork { submit_many(q, 1)? }
+        let b = fork { submit_many(q, 2)? }
+        let c = fork { submit_many(q, 3)? }
+        let one = std.tasks.Task.join(move a)
+        let two = std.tasks.Task.join(move b)
+        let three = std.tasks.Task.join(move c)
+        result_ok(one)?
+        result_ok(two)?
+        result_ok(three)?
+    }
+    let duplicate = q.publish_with("ready.1", "0", nats.PublishOptions { msg_id: "id-1-0" })?
+    defer nats.release_pub_ack(move duplicate)
+    expect(duplicate.wait_ack(2000)?.duplicate, "missing deduplication")?
+    let opts = nats.PublishOptions { expected_last_seq: .Some(0) }
+    let bad = q.publish_with("ready.1", "no", opts)?
+    defer nats.release_pub_ack(move bad)
+    expect((try bad.wait_ack(2000)) is .Err(nats.Error { kind: .Conflict, .. }), "missing conflict")?
+    // Release only the future. The observer must still see this result.
+    nats.release_pub_ack(q.publish("ready.1", "last")?)
+}
+
+priv fn queue_roundtrip(js: nats.SharedJetStream, bus: nats.SharedClient)
+    needs { nats.Messaging, std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let q = js.publish_queue()?
+    defer nats.release_publish_queue(move q)
+    scope {
+        let worker = fork { observe_queue(q, bus)? }
+        let result = try queue_producers(q)
+        let ended = try q.drain(3000)
+        let joined = std.tasks.Task.join(move worker)
+        result_ok(result)?
+        result_ok(ended)?
+        result_ok(joined)?
+    }
+    expect(q.pending() == 0 && q.pending_bytes() == 0 && q.finished(), "publish queue leaked reservations")?
+    expect(js.stream_info("QUEUE")?.state.messages == 292, "queue lost a publication")?
+}
+
+priv fn queue_timeout(bus: nats.SharedClient, cancel: bool)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let js = nats.JetStream { timeout_ms: 1000, ack_timeout_ms: .Some(if cancel { 0u64 } else { 125u64 }) }
+    let q = js.publish_queue()?
+    defer nats.release_publish_queue(move q)
+    let sid = bus.subscribe("silent")?
+    let future = q.publish("silent", "no reply")?
+    defer nats.release_pub_ack(move future)
+    expect((try future.wait(0)) is .Err(nats.Error { kind: .Timeout, .. }), "unexpected response before run")?
+    scope {
+        let driver = fork { q.run(bus)? }
+        let first = try bus.next_for(sid, 1000)
+        if cancel { q.stop() } else { q.close() }
+        let result = try future.wait(1500)
+        let finished = std.tasks.Task.join(move driver)
+        result_ok(finished)?
+        expect(first.is_ok(), "queue did not send request")?
+        let value = match move result { .Ok(v) => v, .Err(e) => fail e }
+        let expected = if cancel { nats.ErrorKind.Cancelled } else { nats.ErrorKind.Timeout }
+        let .Err(e) = value.result else { fail invalid("unanswered publication succeeded") }
+        expect(e.kind == expected && value.ticket == future.ticket && q.pending() == 0, "wrong queue terminal error")?
+    }
+    bus.unsubscribe(sid)?
+}
+
+priv fn shared_pubqueue(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.JetStream { max_pending: 512, retain_published: true }.shared()
+        let _ = js.create_stream(nats.StreamConfig { name: "QUEUE", subjects: ["ready.*"], storage: .Memory })?
+        queue_roundtrip(js, bus)?
+    }
+    queue_retries(bus)?
+    queue_timeout(bus, false)?
+    queue_timeout(bus, true)?
+    queue_interrupted(bus, false)?
+    queue_interrupted(bus, true)?
+    queue_reconnected_idle(bus)?
+    queue_startup_failed(bus)?
+}
+
+priv fn queue_budget(bus: nats.SharedClient)
+    needs { nats.Messaging, std.sys.Clock } fails { nats.Error } {
+    let js = nats.JetStream { max_pending: 32, retain_published: true }.shared()
+    let _ = js.create_stream(nats.StreamConfig { name: "SMALL", subjects: ["small"], storage: .Memory })?
+    let q = js.publish_queue()?
+    defer nats.release_publish_queue(move q)
+    let values: Vec<nats.PubAckFuture> = []
+    defer std.Vec.drain_with(move values) { move f => nats.release_pub_ack(move f) }
+    for n in [5u64, 8, 800, 1300, 3, 7, 9, 1800, 4096, 12, 15] {
+        let data = std.bytes.Bytes.new()
+        data.resize(n, 97)
+        values.push_linear(q.publish("small", data.view_of())?)
+    }
+    q.close()
+    q.run(bus)?
+    let seq: u64 = 0
+    for i in 0..values.len() {
+        let value = values[i].wait(100)?
+        let .Some(m) = value.take_message() else { fail invalid("missing original after rejection") }
+        if i == 8 {
+            expect(m.data.len() == 4096 && value.result is .Err(nats.Error { kind: .Busy, .. }), "missing driver budget rejection")?
+        } else if i == 3 || i == 7 {
+            expect(m.data.len() > 1024 && value.result is .Err(nats.Error { kind: .MaxPayload, .. }), "missing broker limit rejection")?
+        } else {
+            seq += 1
+            expect(value.ack()?.seq == seq, "valid message rejected with oversized neighbor")?
+        }
+    }
+    expect(q.pending() == 0 && q.pending_bytes() == 0 && js.stream_info("SMALL")?.state.messages == seq,
+           "small publisher leaked reservations")?
+    expect((try q.run(bus)) is .Err(nats.Error { kind: .Invalid, .. }), "publisher restarted")?
+}
+
+priv fn queue_interrupted(bus: nats.SharedClient, cancelled: bool)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("unanswered")?
+    let q = nats.JetStream { ack_timeout_ms: .Some(0), retain_published: true }.publish_queue()?
+    defer nats.release_publish_queue(move q)
+    let f = q.publish("unanswered", "pending")?
+    defer nats.release_pub_ack(move f)
+    scope {
+        let worker = fork { q.run(bus)? }
+        let began = try bus.next_for(sid, 2000)
+        if cancelled {
+            std.tasks.Task.cancel(move worker)
+        } else {
+            let reconnected = try bus.force_reconnect(1000)
+            let drained = try q.drain(2000)
+            q.stop()
+            let joined = std.tasks.Task.join(move worker)
+            result_ok(reconnected)?
+            expect(drained is .Err(nats.Error { kind: .Disconnected, .. }) &&
+                   joined is .Err(nats.Error { kind: .Disconnected, .. }), "publisher missed interruption")?
+        }
+        expect(began.is_ok(), "publisher did not send")?
+    }
+    let value = f.wait(1500)?
+    let expected = if cancelled { nats.ErrorKind.Cancelled } else { nats.ErrorKind.Disconnected }
+    let .Err(e) = value.result else { fail invalid("missing failure after interruption") }
+    expect(e.kind == expected && q.finished() && q.failure().is_some(), "wrong terminal queue result")?
+    let .Some(m) = value.take_message() else { fail invalid("abandoned message lost") }
+    expect(q.pending() == 0 && q.pending_bytes() == 0 && m.text()? == "pending", "publisher cleanup")?
+    bus.unsubscribe(sid)?
+}
+
+priv fn queue_startup_failed(bus: nats.SharedClient)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let q = nats.JetStream {}.publish_queue()?
+    defer nats.release_publish_queue(move q)
+    let f = q.publish("unsent", "never")?
+    defer nats.release_pub_ack(move f)
+    bus.stop()
+    let callbacks: u64 = 0
+    let run = try q.run_with(bus) { _ => callbacks += 1 }
+    expect(run is .Err(nats.Error { kind: .Closed, .. }) && callbacks == 1, "startup callback lost")?
+    expect(f.wait(100)?.result is .Err(nats.Error { kind: .Closed, .. }), "startup result lost")?
+    expect(q.finished() && q.is_closed() && q.pending_bytes() == 0 && q.pending() == 0, "startup cleanup")?
+}
+
+priv fn shared_small_queue(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } { queue_budget(bus)? }
+}
+
+priv fn stale_queue(q: nats.PublishQueue, bus: nats.SharedClient)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let first = q.publish("ready.stale", "before")?
+    defer nats.release_pub_ack(move first)
+    let _ = first.wait_ack(2000)?
+    bus.force_reconnect(1000)?
+    let stale = q.publish("ready.stale", "after")?
+    defer nats.release_pub_ack(move stale)
+    let value = stale.wait(2000)?
+    expect(value.result is .Err(nats.Error { kind: .Disconnected, .. }), "idle queue survived its inbox")?
+}
+
+priv fn queue_reconnected_idle(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let q = nats.JetStream {}.publish_queue()?
+    defer nats.release_publish_queue(move q)
+    scope {
+        let worker = fork { q.run(bus)? }
+        let result = try stale_queue(q, bus)
+        q.close()
+        let joined = std.tasks.Task.join(move worker)
+        result_ok(result)?
+        expect(joined is .Err(nats.Error { kind: .Disconnected, .. }), "stale queue lost terminal error")?
+    }
+}
+
+priv fn queue_retries(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let js = nats.JetStream { timeout_ms: 3000, retry_wait_ms: 10000, max_pending: 3 }
+    let q = js.publish_queue()?
+    defer nats.release_publish_queue(move q)
+    let slow = q.publish("nothing", "slow")?
+    defer nats.release_pub_ack(move slow)
+    let first = q.publish_with("nothing", "immediate", nats.PublishOptions { retry_attempts: .Some(0) })?
+    defer nats.release_pub_ack(move first)
+    let fast = q.publish_with("nothing", "fast", nats.PublishOptions { retry_wait_ms: .Some(20) })?
+    defer nats.release_pub_ack(move fast)
+    scope {
+        let worker = fork { q.run(bus)? }
+        let result = try {
+            expect((try first.wait_ack(800)) is .Err(nats.Error { kind: .NoResponders, .. }), "queue retries disabled")?
+            expect((try fast.wait_ack(800)) is .Err(nats.Error { kind: .NoResponders, .. }), "queued short retry blocked")?
+            expect(!slow.ready() && q.pending() == 1, "slow retry policy lost")?
+        }
+        q.stop()
+        let joined = std.tasks.Task.join(move worker)
+        result_ok(result)?
+        result_ok(joined)?
+        expect((try slow.wait_ack(800)) is .Err(nats.Error { kind: .Cancelled, .. }), "slow retry lost on stop")?
+    }
+}

@@ -1,0 +1,108 @@
+namespace nats
+
+/// Go's JSON encoder delivers string targets as the original text, removing
+/// only surrounding quotes. Use decode_json<str> for strict JSON decoding.
+pub fn Message.json_text(m: Message) -> str fails { Error } {
+    json_string_projection(m.data.view_of())?
+}
+
+priv fn json_string_projection(data: [u8]) -> str fails { Error } {
+    let text = std.text.from_utf8_slice(data) catch { _ => fail Error { kind: .Decode, reason: "invalid UTF-8" } }
+    if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") {
+        return text[1..text.len() - 1].clone()
+    }
+    text
+}
+
+/// Return an owned copy of the original wire bytes, including JSON quotes.
+pub fn Message.json_bytes(m: Message) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(m.data.clone())
+}
+
+priv fn decode_error(sid: u64, move e: Error) -> Error {
+    e.sid = sid
+    e
+}
+
+/// Decode each delivery before calling the application. Bad payloads
+/// generate a subscription-scoped error event and the listener continues.
+/// The count excludes messages rejected by the decoder.
+pub fn listen_json<T: std.Json + std.Storable>(mut c: Client, sid: u64, idle_ms: u64,
+        handle: (mut Client, Message, move T) -> Flow fails E) -> u64 needs { Network } fails { Error, E } {
+    let delivered = 0u64
+    let _ = listen(mut c, sid, idle_ms) { mut conn, mut m =>
+        let value = try m.decode_json<T>()
+        match move value {
+            .Err(e) => {
+                event(mut conn, error_event(.ServerError, decode_error(sid, move e)))
+                Flow.Continue
+            },
+            .Ok(v) => {
+                delivered += 1
+                handle(mut conn, m, move v)?
+            },
+        }
+    }?
+    delivered
+}
+
+/// Equivalent of listen_json for a shared driver. Decoding runs on the
+/// calling task, leaving the connection available to other subscribers.
+pub fn SharedClient.listen_json<T: std.Json + std.Storable>(bus: SharedClient, sid: u64, idle_ms: u64,
+        handle: (Message, move T) -> Flow fails E) -> u64 needs { std.sys.Clock } fails { Error, E } {
+    let delivered = 0u64
+    let _ = bus.listen(sid, idle_ms) { mut m =>
+        let value = try m.decode_json<T>()
+        match move value {
+            .Err(e) => {
+                let _ = call_driver(bus, .ReportError(decode_error(sid, move e)), bus.timeout_ms)?
+                Flow.Continue
+            },
+            .Ok(v) => {
+                delivered += 1
+                handle(m, move v)?
+            },
+        }
+    }?
+    delivered
+}
+
+/// Route decoded values to a caller-owned channel. Closing the channel
+/// cancels further delivery. A full channel reports a slow consumer.
+pub fn receive_json_channel<T: std.Json + std.Portable + std.Storable>(mut c: Client, sid: u64, idle_ms: u64, output: std.sync.Channel<T>)
+    -> u64 needs { Network } fails { Error } {
+    let count = 0u64
+    let _ = listen_json<T>(mut c, sid, idle_ms) { mut conn, _m, move value =>
+        let sent = output.try_send(move value)
+        match move sent {
+            .Ok(_) => { count += 1; Flow.Continue },
+            .Err(.Closed { .. }) => Flow.Stop,
+            .Err(.Full { .. }) => {
+                let e = Error { kind: .SlowConsumer, sid, reason: "decoded channel is full" }
+                event(mut conn, error_event(.SlowConsumer, e))
+                Flow.Continue
+            },
+        }
+    }?
+    count
+}
+
+/// Publish all values until the sender closes the channel. Run this pump in
+/// a scoped task and join it before releasing the channel. The callback also
+/// receives failures that occur after the client's listeners have closed.
+pub fn SharedClient.send_json_channel<T: std.Json + std.Portable>(bus: SharedClient, subject: str,
+        input: std.sync.Channel<T>, on_error: Error -> ()) -> u64 needs { std.sys.Clock } fails { Error } {
+    let count = 0u64
+    loop {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let item = input.recv_timeout(50000000)
+        match move item {
+            .Err(.Closed) => return count,
+            .Err(.Timeout) => { if bus.is_closed() { return count } },
+            .Ok(v) => {
+                bus.publish_json(subject, v) catch { e => { on_error(e); fail e } }
+                count += 1
+            },
+        }
+    }
+}

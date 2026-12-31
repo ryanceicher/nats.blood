@@ -1,0 +1,114 @@
+namespace nats
+
+priv layer Messaging.Stub: Messaging {
+    fn publish(subject: str, reply: str, headers: Headers, data: [u8]) fails { Error } {
+        validate_subject(subject, false)?
+        if !reply.is_empty() { validate_subject(reply, false)? }
+        if !headers.is_empty() && data.len() > 100 { fail invalid("too large") }
+    }
+
+    fn request(subject: str, headers: Headers, data: [u8], timeout_ms: u64) -> Message fails { Error } {
+        if timeout_ms == 0 { fail timed_out() }
+        let msg = Message.new(subject, data)
+        msg.headers = headers.clone()
+        msg
+    }
+
+    fn flush(timeout_ms: u64) fails { Error } {
+        if timeout_ms == 0 { fail timed_out() }
+    }
+}
+
+test "application messaging service needs no network in tests" {
+    provide { Messaging.Stub } {
+        let h = Headers {}
+        h.add("Scope", "demo")?
+        let message = Messaging.request("calc", h, "sample", 10)?
+        assert message.text()? == "sample"
+        assert message.headers.get("Scope") == "demo"
+        assert (try Messaging.publish("a b", "", Headers {}, "")).is_err()
+        assert (try Messaging.flush(0)) is .Err(Error { kind: .Timeout, .. })
+    }
+}
+
+test "a buffered shared ack uses the configured messaging layer" {
+    provide { Messaging.Stub } {
+        let m = Message.new("work", "item")
+        assert (try m.ack_buffered_shared()).is_err()
+        m.reply = r"$JS.ACK.stream.consumer.1.1.1.1.0"
+        m.ack_disabled = true
+        assert (try m.ack_buffered_shared()).is_err() && !m.acknowledged()
+        m.ack_disabled = false
+        m.ack_buffered_shared()?
+        assert m.acknowledged()
+        assert (try m.ack_shared()) is .Err(Error { kind: .AlreadyAcked, .. })
+        assert (try m.ack_buffered_shared()) is .Err(Error { kind: .AlreadyAcked, .. })
+    }
+}
+
+test "rejected shared ack stays retryable and preserves queue accounting" {
+    let bus = SharedClient.new(1, 1000)?
+    defer release_shared(move bus)
+    provide { std.sys.Clock.Live } { with_blocked_ack_queue(bus)? }
+}
+
+priv fn with_blocked_ack_queue(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let a = Message { subject: "work", data: std.bytes.Bytes.new(), reply: r"$JS.ACK.stream.consumer.1.1.1.1.0" }
+        let b = Message { subject: "work", data: std.bytes.Bytes.new(), reply: r"$JS.ACK.stream.consumer.1.2.2.2.0" }
+        a.ack_buffered_shared()?
+        let size = bus.queued_bytes()
+        assert a.acknowledged() && bus.queued_commands() == 1 && size >= 4
+        assert (try b.ack_buffered_shared()) is .Err(Error { kind: .Busy, .. })
+        assert !b.acknowledged() && bus.queued_bytes() == size
+        bus.stop()
+        assert (try b.ack_buffered_shared()) is .Err(Error { kind: .Closed, .. })
+        assert !b.acknowledged()
+    }
+}
+
+priv fn ack_delivery(seq: u64) -> Message {
+    let m = Message.new("jobs", "body")
+    m.reply = r"$JS.ACK.stream.consumer.1."
+    m.reply.push("$seq.1.1.0")
+    m
+}
+
+test "grouped ACK validates every message before admission and marks only accepted deliveries" {
+    let bus = SharedClient.new(1, 1000)?
+    defer release_shared(move bus)
+    let group = [ack_delivery(1), ack_delivery(2), ack_delivery(3)]
+    group[2].ack_disabled = true
+    assert (try bus.post_acks(mut group)) is .Err(Error { kind: .Invalid, .. })
+    group[2].ack_disabled = false
+    group[2].reply = r"$JS.ACK.bad subject"
+    assert (try bus.post_acks(mut group)) is .Err(Error { kind: .Invalid, .. })
+    assert bus.queued_bytes() == 0 && bus.queued_commands() == 0
+    for m in group { assert !m.acknowledged() }
+    group[2] = ack_delivery(3)
+    group[0].data.reserve(65536)
+    bus.post_acks(mut group[0..2])?
+    assert group[0].acknowledged() && group[1].acknowledged() && !group[2].acknowledged()
+    assert group[0].text()? == "body" && group[1].reply == ack_delivery(2).reply
+    let charged = bus.queued_bytes()
+    let minimum = group[0].reply.len() + group[1].reply.len() + 2 * std.mem.size_of<str>()
+    assert charged >= minimum && charged < 1024 && bus.queued_commands() == 1
+    assert (try bus.post_acks(mut group)) is .Err(Error { kind: .AlreadyAcked, .. })
+    assert (try bus.post_acks(mut group[2..3])) is .Err(Error { kind: .Busy, .. })
+    assert !group[2].acknowledged() && bus.queued_bytes() == charged
+    bus.stop()
+    assert (try bus.post_acks(mut group[2..3])) is .Err(Error { kind: .Closed, .. })
+    assert !group[2].acknowledged()
+}
+
+test "grouped ACK rejects oversized commands and accounts for reply subjects" {
+    let bus = SharedClient.with_options(SharedOptions { max_queued_bytes: 16 })?
+    defer release_shared(move bus)
+    let messages: Vec<Message> = []
+    bus.post_acks(mut messages)?
+    for i in 0..MAX_SHARED_BATCH + 1 { messages.push(ack_delivery(i + 1)) }
+    assert (try bus.post_acks(mut messages)) is .Err(Error { kind: .Invalid, .. })
+    assert (try bus.post_acks(mut messages[0..1])) is .Err(Error { kind: .Busy, .. })
+    assert bus.queued_bytes() == 0 && bus.queued_commands() == 0
+    for m in messages { assert !m.acknowledged() }
+}

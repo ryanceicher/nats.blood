@@ -1,0 +1,81 @@
+namespace verify
+
+@derive(Copy)
+priv struct TraceCounts {
+    sent: u64 = 0,
+    received: u64 = 0,
+    failed: u64 = 0,
+    bytes: u64 = 0,
+    direct: u64 = 0,
+    direct_requests: u64 = 0,
+    leader_requests: u64 = 0,
+}
+
+// A service records sizes and status without retaining any message bodies.
+priv layer CountApi(log: std.sync.Mutex<TraceCounts>): nats.ClientTrace {
+    fn request_sent(subject: str, _payload: [u8]) {
+        log.with { mut state =>
+            state.sent += 1
+            if subject.contains(".DIRECT.GET.") { state.direct_requests += 1 }
+            if subject.contains(".STREAM.MSG.GET.") { state.leader_requests += 1 }
+        }
+    }
+
+    fn response_received(_subject: str, payload: [u8], headers: nats.Headers) {
+        log.with { mut state =>
+            state.received += 1
+            state.bytes += payload.len()
+            if !headers.get("Nats-Stream").is_empty() { state.direct += 1 }
+        }
+    }
+
+    fn request_failed(_subject: str, _error: nats.Error) {
+        log.with { mut state => state.failed += 1 }
+    }
+}
+
+priv fn direct_trace(mut c: nats.Client, log: std.sync.Mutex<TraceCounts>)
+    needs { nats.Network } fails { nats.Error } {
+    let js = nats.JetStream {}
+    provide { CountApi(log) } {
+        let a: nats.AccountInfo = js.call(mut c, "INFO", "")?
+        expect(a.usage.streams == 0, "unexpected account")?
+        let config = nats.StreamConfig { name: "T", subjects: ["trace"], storage: .Memory, allow_direct: true }
+        let _ = js.create_stream(mut c, config)?
+        let _ = js.publish(mut c, "trace", "private")?
+        let _ = js.direct_get(mut c, "T", 1)?
+        expect((try js.stream_info(mut c, "absent")) is .Err(nats.Error { kind: .NotFound, .. }), "trace missing stream")?
+        let missing = nats.JetStream.with_prefix("missing.api")?
+        expect((try missing.account_info(mut c)) is .Err(nats.Error { kind: .Unsupported, .. }), "trace transport error")?
+    }
+    let counts = log.with { mut state => state }
+    expect(counts.sent == 5 && counts.received == 4 && counts.failed == 1, "direct API trace counts")?
+    expect(counts.bytes > 7 && counts.direct == 1, "direct headers not traced")?
+}
+
+priv fn scenario_trace(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let log = std.sync.Mutex.new<TraceCounts>(TraceCounts {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    direct_trace(mut c, log)?
+}
+
+priv fn shared_trace_count(bus: nats.SharedClient, log: std.sync.Mutex<TraceCounts>) needs { std.sys.Clock } fails { nats.Error } {
+    let js = nats.SharedJetStream {}
+    provide { CountApi(log), nats.Messaging.Shared(bus) } {
+        provide { nats.Messaging.Traced(js.context.prefix) } {
+            let _ = js.account_info()?
+            expect((try js.stream_info("MISSING")) is .Err(nats.Error { kind: .NotFound, .. }), "missing shared stream")?
+            let missing = try nats.Messaging.request("other", nats.Headers {}, "", 500)
+            expect(missing is .Err(nats.Error { kind: .NoResponders, .. }), "missing responder")?
+        }
+    }
+    let counts = log.with { mut state => state }
+    expect(counts.sent == 2 && counts.received == 2 && counts.failed == 0, "shared trace prefix or counts")?
+}
+
+priv fn shared_trace(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    let log = std.sync.Mutex.new<TraceCounts>(TraceCounts {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    shared_trace_count(bus, log)?
+}
+

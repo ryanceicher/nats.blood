@@ -1,0 +1,95 @@
+namespace verify
+
+priv fn replicated_group(first: u64, end: u64) -> Vec<nats.Message> fails { nats.Error } {
+    let items: Vec<nats.Message> = []
+    for i in first..end {
+        let m = nats.Message.new("ha.event", "$i")
+        m.headers.set("Nats-Msg-Id", "record-$i")?
+        items.push(m)
+    }
+    items
+}
+
+priv fn ordered_range(mut feed: nats.SharedMessages, begin: u64, end: u64)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    for i in begin..end {
+        let .Some(m) = feed.next(5000)? else { fail invalid("ordered failover ended early") }
+        expect(m.text()? == "$i" && m.metadata()?.stream_seq == i, "ordered failover skipped sequence $i")?
+    }
+}
+
+// The first group has already received acks. The second group has not
+// been collected, even though the final synchronous marker confirms storage.
+priv fn reconcile(js: nats.SharedJetStream, mut p: nats.SharedAsyncPublisher)
+    needs { nats.Messaging, nats.Inboxes, std.sys.Clock } fails { nats.Error } {
+    let bytes = p.retained_bytes()
+    expect(p.pending() == 31 && bytes > 0, "missing pre-failover publishes")?
+    let lost = try p.complete()
+    expect(lost is .Err(nats.Error { kind: .Disconnected, .. }), "old publish inbox accepted a new session")?
+    expect(p.pending() == 31 && p.retained_bytes() == bytes, "partial complete lost a receipt")?
+    let settled = p.cancel_pending()
+    expect(settled.len() == 31 && p.pending() == 0 && p.retained_bytes() == 0, "pending window leaked")?
+    let confirmed: u64 = 0
+    let retried: u64 = 0
+    for r in move settled {
+        let .Some(m) = r.take_message() else { fail invalid("missing retained publication") }
+        expect(m.text()? == "${r.ticket}" && m.headers.get("Nats-Msg-Id") == "record-${r.ticket}", "wrong receipt")?
+        match r.result {
+            .Ok(ack) => {
+                expect(ack.seq == r.ticket && !ack.duplicate, "wrong confirmed sequence")?
+                confirmed += 1
+            },
+            .Err(e) => {
+                expect(e.kind == .Cancelled, "unknown ticket failure")?
+                // The application chooses to retry only inside the stream's
+                // deduplication window and with the original message ID.
+                let replay = js.publish_msg(m)?
+                expect(replay.duplicate && replay.seq == r.ticket, "replicated deduplication failed")?
+                retried += 1
+            },
+        }
+    }
+    expect(confirmed == 7 && retried == 24, "incorrect confirmed and ambiguous counts")?
+}
+
+priv fn replicated_work(bus: nats.SharedClient, js: nats.SharedJetStream)
+    needs { nats.Messaging, nats.Inboxes, nats.Pulls, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { nats.Error } {
+    let original = bus.server_info()?
+    let control = bus.subscribe("control.next")?
+    let changes = bus.watch_events(nats.EventFilter { kinds: [.Reconnected] })?
+    defer nats.release_listener(move changes)
+    let p = js.publisher()?
+    defer nats.release_shared_publisher(move p)
+    let _ = p.publish_batch(replicated_group(1, 9)?)?
+    expect(p.wait_ack(8)?.seq == 8, "replicated publish sequence")?
+    let _ = p.publish_batch(replicated_group(9, 33)?)?
+    let marker = js.publish("ha.event", "33")?
+    expect(marker.seq == 33, "missing replication marker")?
+    let opts = nats.ConsumeOptions {
+        fetch: nats.FetchOptions { batch: 8, wait_ms: 30000, heartbeat_ms: .Some(0) }, prefetch: 4, stop_after: 33,
+    }
+    let feed = js.ordered_messages("HA", nats.OrderedConfig {}, opts)?
+    defer { let _ = nats.release_shared_messages(move feed) }
+    ordered_range(mut feed, 1, 6)?
+    expect(feed.outstanding_pulls() == 2, "expected two active pulls")?
+    bus.flush()?
+    std.sys.Stdio.write_out("ready\n") catch { _ => fail invalid("fixture output") }
+    expect(changes.next(6000)?.is_some() && bus.server_info()?.id != original.id, "missing shared reconnect")?
+    std.sys.Stdio.write_out("reconnected\n") catch { _ => fail invalid("fixture output") }
+    let _ = bus.next_for(control, 15000)?
+    reconcile(js, mut p)?
+    ordered_range(mut feed, 6, 34)?
+    expect(feed.recoveries > 0 && feed.is_closed(), "ordered prefetch failed to recover")?
+    expect(js.stream_info("HA")?.state.messages == 33, "failover created duplicate messages")?
+    bus.unsubscribe(control)?
+}
+
+priv fn shared_cluster(bus: nats.SharedClient)
+    needs { std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.JetStream { timeout_ms: 30000, retain_published: true }.shared()
+        replicated_work(bus, js)?
+    }
+    expect(bus.snapshot()?.subscriptions == 0 && bus.stats()?.dropped == 0, "shared failover inbox leak")?
+}

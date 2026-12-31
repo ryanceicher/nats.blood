@@ -1,0 +1,58 @@
+namespace nats
+
+/// Retry schedule for idempotent operations. Supply a positive attempt
+/// count (std.u64.MAX for an open-ended loop) or an explicit list of
+/// delays. A custom list delays the first attempt as well.
+pub struct BackoffOptions {
+    attempts: u64 = 0,
+    initial_ms: u64 = 1000,
+    factor: u64 = 2,
+    max_ms: u64 = 60000,
+    skip_initial: bool = false,
+    intervals_ms: Vec<u64> = [],
+}
+
+/// Return Retry to retain the most recent failure for exhaustion. Return
+/// Complete on success or fail the callback to stop with a terminal error.
+pub enum RetryDecision { Complete, Retry(Error) }
+
+priv fn backoff_delay(ms: u64, stop: std.sync.WaitFlag) -> bool fails { Error } {
+    if ms > std.u64.MAX / 1000000 { fail invalid("backoff delay is too large") }
+    if stop.is_set() { return false }
+    retry_pause(ms, stop) catch {
+        Error { kind: .Closed, .. } => return false,
+        e => fail e,
+    }
+    true
+}
+
+/// A signalled stop flag is a clean exit. Cancellation of the calling
+/// task propagates as Cancelled. Attempt indices are zero based.
+pub fn retry_with_backoff(opts: BackoffOptions, stop: std.sync.WaitFlag, attempt: u64 -> RetryDecision fails E)
+    fails { Error, E } {
+    let custom = !opts.intervals_ms.is_empty()
+    if custom == (opts.attempts != 0) { fail invalid("provide either a retry count or custom intervals") }
+    let limit = if custom { opts.intervals_ms.len() } else { opts.attempts }
+    let factor = if opts.factor == 0 { 2u64 } else { opts.factor }
+    let max = if opts.max_ms == 0 { 60000u64 } else { opts.max_ms }
+    let delay = if opts.initial_ms == 0 { 1000u64 } else { opts.initial_ms }
+    for i in 0..limit {
+        if custom {
+            if !backoff_delay(opts.intervals_ms[i], stop)? { return }
+        } else if i == 0 && opts.skip_initial {
+            if !backoff_delay(delay, stop)? { return }
+            continue
+        }
+        if stop.is_set() { return }
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let result = attempt(i)?
+        match move result {
+            .Complete => return,
+            .Retry(e) => { if i == limit - 1 { fail e } },
+        }
+        if !custom {
+            if !backoff_delay(delay, stop)? { return }
+            delay = if delay > max / factor { max } else { delay * factor }
+        }
+    }
+}

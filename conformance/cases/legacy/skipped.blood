@@ -1,0 +1,16 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// The complete bodies of these four v1.56.0 tests are t.Skip calls.
+// @go test/js.TestPullSubscribeFetchWithHeartbeat unit
+// @go test/js.TestPullSubscribeFetchBatchWithHeartbeat unit
+// @go test/js.TestJetStreamClusterStreamLeaderChangeClientErr unit
+// @go test/js.TestJetStream_ClusterReconnect unit
+priv fn legacy_upstream_skip() needs { TestHost } fails { Error } {
+    let id = port_id()
+    if id.ends_with("Heartbeat") {
+        port_skip("Upstream skips this case since nats-server 2.10.26 sends no responders after deletion.")?
+    } else if id.ends_with("ClientErr") {
+        port_skip("Upstream skips this case after a server 2.9 behavior change.")?
+    } else { port_skip("Upstream skips cluster reconnect pending revision.")? }
+}

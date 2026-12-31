@@ -1,0 +1,171 @@
+namespace nats
+
+priv fn retryable(e: Error) -> bool {
+    e.kind == .Disconnected || e.kind == .StaleConnection || e.kind == .Timeout ||
+        e.kind == .Authentication || e.kind == .MaxConnections || e.kind == .Tls ||
+        (e.kind == .Server && std.text.ascii_lower_str(e.reason).contains("unknown protocol operation"))
+}
+
+priv fn reconnect_wait(options: Options) -> u64 needs { std.sys.Clock } {
+    let rng = std.rand.seeded(std.sys.Clock.now())
+    let jitter = if wants_tls(options.tls) { options.reconnect_tls_jitter_ms } else { options.reconnect_jitter_ms }
+    options.reconnect_wait_ms + rng.below(jitter + 1)
+}
+
+priv fn reconnect_delay(ms: u64, deadline: u64) needs { std.sys.Clock } fails { Error } {
+    if remaining(deadline)? <= ms * 1000000 { fail timed_out() }
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    retry_pause(ms, stop)?
+}
+
+// The task scope can be cancelled during a long retry delay. SharedClient
+// also signals its flag when stopped before the first successful handshake.
+priv fn retry_pause(ms: u64, stop: std.sync.WaitFlag) fails { Error } {
+    if ms != 0 && stop.wait_cancel(.Some(ms * 1000000)) {
+        fail Error { kind: .Closed, reason: "connection attempt stopped" }
+    }
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+}
+
+priv fn mark_offline(mut c: Client) {
+    c.status = .Disconnected
+    reset_output(mut c)
+}
+
+// Internal one-shot inboxes don't survive loss of a session. They may still
+// hold a complete reply that arrived before disconnect.
+priv fn restore_subscriptions(mut c: Client) {
+    c.mux_sid = 0
+    c.mux_denied = false
+    c.has_denials = false
+    for sid in c.subs.keys() {
+        let .Ok(i) = try c.subs.index_of(sid) else { continue }
+        let subs = c.subs.values_view_mut()
+        if subs[i].internal && !subs[i].persistent {
+            if subs[i].stats.queued == 0 { forget(mut c, sid) }
+            continue
+        }
+        let received = subs[i].stats.received
+        let limit = subs[i].stats.auto_limit
+        if subs[i].stats.draining || (limit != 0 && received >= limit) { continue }
+        subs[i].stats.denied = false
+        subs[i].previous = received
+        sub_command(mut c.tx, subs[i].subject, subs[i].queue, sid)
+        if limit != 0 { c.tx.push_str("UNSUB $sid ${limit - received}\r\n") }
+    }
+}
+
+priv fn accepts_offline(c: Client, info: ServerInfo) -> bool {
+    c.offline_max <= info.max_payload && (!c.offline_headers || info.headers)
+}
+
+priv fn send_offline(mut c: Client, deadline: u64) needs { Network } fails { Error } {
+    if c.offline.len() == 0 { return }
+    // INFO may change the server's limits during the subscription barrier.
+    if !accepts_offline(c, c.info) {
+        fail Error { kind: .Unsupported, reason: "new server cannot accept buffered publications" }
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail timed_out() }
+    let until = std.num.min(deadline, deadline_from_ms(now, c.options.write_timeout_ms))
+    c.wire.stream.socket.may_have_written = false
+    write_wire(mut c.wire, c.offline, until) catch {
+        e => {
+            // A failed attempt retires the session. Replay is only safe
+            // if the buffer never entered a codec or the TCP send queue.
+            if c.wire.ws.active || c.wire.stream.tls != 0 || c.wire.stream.socket.may_have_written {
+                discard_buffered_publications(mut c)
+            }
+            fail e
+        },
+    }
+    discard_buffered_publications(mut c)
+}
+
+priv fn resume_session(mut c: Client, i: u64, deadline: u64) needs { Network } fails { Error } {
+    c.servers[i].reconnects += 1
+    let ignored = ServerInfo {}
+    let Session { wire, info } = establish(c.servers[i], c.options, deadline, mut ignored)?
+    if !accepts_offline(c, info) {
+        close_wire(move wire)
+        fail Error { kind: .Unsupported, reason: "new server cannot accept buffered publications" }
+    }
+    let old = std.mem.replace(mut c.wire, move wire)
+    close_wire(move old)
+    c.info = info
+    c.current = connected_endpoint(c.servers[i])
+    c.restoring = true
+    c.wire.stream.socket.establishing = true
+    errdefer {
+        c.wire.stream.socket.establishing = false
+        c.restoring = false
+    }
+    c.status = .Connected
+    c.ping_sent = 0
+    c.pong_received = 0
+    c.unanswered_heartbeats = 0
+    reset_heartbeat(mut c)
+    restore_subscriptions(mut c)
+    // Only after the subscription barrier can we attempt offline publishes.
+    flush_before(mut c, deadline)?
+    send_offline(mut c, deadline)?
+    c.servers[i].did_connect = true
+    c.servers[i].error = .None
+    c.servers[i].reconnects = 0
+    c.wire.stream.socket.establishing = false
+    c.restoring = false
+    if c.initial_connect {
+        c.initial_connect = false
+        c.last_error = .None
+        event(mut c, Event { kind: .Connected })
+        apply_discovery(mut c, true)
+    } else {
+        c.stats.reconnects += 1
+        discover(mut c)
+        event(mut c, Event { kind: .Reconnected, detail: connected_url(c) })
+    }
+}
+
+priv fn reconnect_before(mut c: Client, deadline: u64) needs { Network } fails { Error } {
+    if c.status == .Closed || c.status == .Draining {
+        fail Error { kind: .Closed, reason: "connection closing" }
+    }
+    errdefer mark_offline(mut c)
+    let cursor = begin_recovery(mut c)
+    let failure = Error { kind: .Disconnected, reason: "no servers available" }
+    while choose_reconnect(mut c, mut cursor)? is .Some(choice) {
+        let _ = remaining(deadline)?
+        reconnect_delay(choice.delay_ms, deadline)?
+        let .Some(e) = try_reconnect(mut c, mut cursor, choice.index, deadline) else { return }
+        failure = e
+    }
+    fail failure
+}
+
+pub fn reconnect(mut c: Client, timeout_ms: u64) needs { Network } fails { Error } {
+    if c.status == .Connected { return }
+    reconnect_before(mut c, deadline_ms(timeout_ms))?
+}
+
+/// Request a handover, starting with the next URL in the server pool.
+pub fn force_reconnect(mut c: Client, timeout_ms: u64) needs { Network } fails { Error } {
+    let deadline = deadline_ms(timeout_ms)
+    if c.status == .Connected {
+        flush_before(mut c, deadline)?
+        record_failure(mut c, Error { kind: .Disconnected, reason: "forced reconnect" })
+    }
+    reconnect_before(mut c, deadline)?
+}
+
+pub fn discard_buffered_publications(mut c: Client) {
+    c.offline = std.bytes.Bytes.new()
+    c.offline_max = 0
+    c.offline_headers = false
+}
+
+priv fn recover_read(mut c: Client, sid: u64, e: Error, deadline: u64) needs { Network } fails { Error } {
+    if c.status != .Disconnected || !retryable(e) || c.options.max_reconnect == 0 { fail e.clone() }
+    if sid != 0 && c.subs.get_view(sid) is .Some(sub) && sub.internal && !sub.persistent { fail e.clone() }
+    reconnect_before(mut c, deadline)?
+}

@@ -1,0 +1,133 @@
+namespace nats
+
+/// Check stored message checksums by default. The server may cap chunk and
+/// window sizes. Leave window_size at zero to work with older servers.
+@derive(Copy)
+pub struct SnapshotOptions {
+    no_consumers: bool = false,
+    check_messages: bool = true,
+    chunk_size: u64 = 131072,
+    window_size: u64 = 0,
+    /// Zero permits a stream of any size without accumulating it locally.
+    max_bytes: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct SnapshotRequest {
+    deliver_subject: str,
+    no_consumers: bool,
+    jsck: bool,
+    chunk_size: u64,
+    @std.Json(omit_empty) window_size: Option<u64> = .None,
+}
+
+// Preserve the server's original JSON, including fields introduced after
+// this version of the library. Only the two expected fields go into RESTORE.
+@derive(std.Json)
+priv struct SnapshotMetadata {
+    @std.Json(raw) config: str,
+    @std.Json(raw) state: str,
+}
+
+/// Store this manifest together with the raw snapshot bytes. Its digest
+/// detects corruption. Treat both files as trusted inputs to restore.
+@derive(std.Json)
+pub struct StreamSnapshot {
+    name: str,
+    bytes: u64,
+    digest: str,
+    @std.Json(raw) manifest: str,
+}
+
+priv fn snapshot_metadata(json: str) -> SnapshotMetadata fails { Error } {
+    std.json.decode<SnapshotMetadata>(json) catch { _ => fail invalid("missing snapshot configuration or state") }
+}
+
+pub fn StreamSnapshot.config(s: StreamSnapshot) -> StreamConfig fails { Error } {
+    let meta = snapshot_metadata(s.manifest)?
+    std.json.decode<StreamConfig>(meta.config) catch { _ => fail invalid("invalid snapshot stream configuration") }
+}
+
+pub fn StreamSnapshot.state(s: StreamSnapshot) -> StreamState fails { Error } {
+    let meta = snapshot_metadata(s.manifest)?
+    std.json.decode<StreamState>(meta.state) catch { _ => fail invalid("invalid snapshot stream state") }
+}
+
+priv fn snapshot_request(stream: str, reply: str, opts: SnapshotOptions, max: u64) -> str fails { Error } {
+    valid_name(stream)?
+    if opts.chunk_size < 1024 || opts.chunk_size > 1048576 || max < 1024 ||
+       (opts.window_size != 0 && (opts.window_size < 1024 || opts.window_size > 33554432)) {
+        fail invalid("invalid snapshot chunk or window size")
+    }
+    std.json.encode(SnapshotRequest {
+        deliver_subject: reply.clone(), no_consumers: opts.no_consumers, jsck: opts.check_messages,
+        chunk_size: std.num.min(max, opts.chunk_size), window_size: if opts.window_size == 0 { .None } else { .Some(opts.window_size) },
+    })
+}
+
+priv fn check_snapshot_subject(mut token: str, stream: str, subject: str, size: u64, index: u64) fails { Error } {
+    let parts = subject.split_views(".")
+    if parts.len() != 7 || parts[0] != r"$JS" || parts[1] != "SNAPSHOT" || parts[2] != "ACK" ||
+       parts[3] != stream || parts[4].is_empty() || number(parts[5])? != size || number(parts[6])? != index ||
+       (!token.is_empty() && parts[4] != token) {
+        fail Error { kind: .SequenceMismatch, reason: "unexpected JetStream snapshot chunk" }
+    }
+    if token.is_empty() { token = parts[4].to_owned() }
+}
+
+// Return the previous ACK only after the caller accepted all bytes. The
+// last short chunk may have no reply. A separate empty frame signals EOF.
+priv fn receive_snapshot(stream: str, meta: SnapshotMetadata, opts: SnapshotOptions,
+                         write: ([u8]) -> () fails E, receive: str -> Result<Message, Error>)
+    -> StreamSnapshot fails { Error, E } {
+    let cfg: StreamConfig = std.json.decode(meta.config) catch { _ => fail bad_json() }
+    if cfg.name != stream { fail Error { reason: "snapshot returned a different stream" } }
+    let digest = std.crypto.Sha256.new()
+    let total: u64 = 0
+    let index: u64 = 0
+    let ack = ""
+    let token = ""
+    loop {
+        let m = match receive(ack) { .Ok(m) => m, .Err(e) => fail e }
+        if m.headers.status >= 300 { fail failure_status(m.headers) }
+        let size = m.data.len()
+        if size == 0 {
+            if total == 0 || !m.reply.is_empty() || (m.headers.status != 0 && m.headers.status != 204) {
+                fail Error { reason: "invalid JetStream snapshot terminator" }
+            }
+            break
+        }
+        if m.headers.status != 0 || (index > 0 && ack.is_empty()) || size > opts.chunk_size {
+            fail Error { reason: "unexpected JetStream snapshot data" }
+        }
+        if size > std.u64.MAX - total || (opts.max_bytes > 0 && total + size > opts.max_bytes) {
+            fail Error { kind: .MaxPayload, reason: "snapshot exceeds byte limit" }
+        }
+        index += 1
+        if !m.reply.is_empty() { check_snapshot_subject(mut token, stream, m.reply, size, index)? }
+        ack = m.reply
+        digest.update(m.data.view_of())
+        write(m.data.view_of())?
+        total += size
+    }
+    StreamSnapshot { name: stream.clone(), manifest: std.json.encode(meta), bytes: total, digest: object_digest(mut digest) }
+}
+
+/// Stream a server snapshot to a sink, acknowledging each accepted chunk.
+/// timeout_ms applies to each wait. Discard partial output on error.
+pub fn JetStream.snapshot_stream(js: JetStream, mut c: Client, stream: str, opts: SnapshotOptions,
+                                 write: ([u8]) -> () fails E) -> StreamSnapshot needs { Network } fails { Error, E } {
+    let reply = inbox(mut c)
+    let request = snapshot_request(stream, reply, opts, max_payload(c))?
+    let sid = internal_sub(mut c, reply, 0)?
+    defer retire(mut c, sid)
+    let box = delivery_inbox(c, sid, false)
+    let meta: SnapshotMetadata = js.call(mut c, "STREAM.SNAPSHOT.$stream", request)?
+    receive_snapshot(stream, meta, opts, write) { ack =>
+        try {
+            check_inbox(c, box)?
+            if !ack.is_empty() { publish(mut c, ack, "")? }
+            next_before(mut c, sid, deadline_ms(js.timeout_ms))?
+        }
+    }?
+}

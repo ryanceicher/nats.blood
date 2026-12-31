@@ -1,0 +1,56 @@
+namespace sample
+
+@derive(std.Json)
+priv struct Job { id: u64, result: str }
+
+// The entire business operation here is creating one immutable KV entry.
+// A retry may reuse an ID only when the stored result agrees.
+priv fn record_job(results: nats.SharedKeyValue, msg: nats.Message) -> u64
+    needs { nats.Messaging, std.sys.Clock } fails { nats.Error } {
+    let job: Job = msg.decode_json()?
+    let key = "job.${job.id}"
+    results.create(key, job.result) catch {
+        e => {
+            if !e.is_conflict() { fail e }
+            let prior = results.leader_reads().get(key)?
+            if prior.text()? != job.result { fail e }
+            prior.revision
+        },
+    }
+}
+
+priv fn run_worker(js: nats.SharedJetStream, name: str) -> str
+    needs { nats.Messaging, nats.Pulls, std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    let subject = "work.$name"
+    let stream = nats.StreamConfig { name: name.clone(), subjects: [subject.clone()], storage: .Memory }
+    let _ = js.create_stream(stream)?
+    errdefer { let _ = try js.delete_stream(name) }
+    let results = js.create_key_value(nats.KeyValueConfig { bucket: name.clone(), storage: .Memory })?
+    errdefer { let _ = try js.delete_key_value(name) }
+    let config = nats.ConsumerConfig { durable_name: "worker", ack_policy: .Explicit, max_deliver: 3 }
+    let consumer = js.create_consumer(name, config)?.consumer()
+    let receipt = js.publish_json(subject, Job { id: 42, result: "packed" })?
+
+    let first = js.next_msg(consumer, 2000)?
+    let revision = record_job(results, first)?
+    // Request another attempt to demonstrate a delivery after a write
+    // succeeded but before the worker sent a positive acknowledgment.
+    first.nak_shared(20)?
+    let second = js.next_msg(consumer, 2000)?
+    let meta = second.metadata()?
+    if meta.stream_seq != receipt.seq || meta.num_delivered != 2 || record_job(results, second)? != revision {
+        fail nats.Error { kind: .Invalid, reason: "inconsistent redelivery" }
+    }
+    second.double_ack_shared(1000)?
+    js.delete_key_value(name)?
+    js.delete_stream(name)?
+    "${meta.num_delivered} deliveries, one result at revision $revision"
+}
+
+priv fn worker_run(bus: nats.SharedClient) -> str needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } { run_worker(nats.SharedJetStream {}, unique_name()?)? }
+}
+
+priv fn worker(opts: nats.Options) -> str needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    nats.with_shared(opts, nats.SharedOptions {}) { bus => worker_run(bus)? }?
+}

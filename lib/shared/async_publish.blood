@@ -1,0 +1,162 @@
+namespace nats
+
+/// A bounded pipeline on a shared connection. Keep this linear handle in
+/// one task. Other tasks can open their own pipelines on the same driver.
+pub linear struct SharedAsyncPublisher {
+    priv window: PublishWindow,
+}
+
+pub fn SharedJetStream.publisher(s: SharedJetStream) -> SharedAsyncPublisher
+    needs { Inboxes } fails { Error } {
+    validate_window(s.context)?
+    let base = Inboxes.new_subject()?
+    let box = Inboxes.window(base, s.context.max_pending)?
+    SharedAsyncPublisher { window: PublishWindow { inbox: box, base, context: s.context.clone() } }
+}
+
+pub fn SharedAsyncPublisher.pending(p: SharedAsyncPublisher) -> u64 { window_pending(p.window) }
+pub fn SharedAsyncPublisher.retained_bytes(p: SharedAsyncPublisher) -> u64 { p.window.held }
+pub fn SharedAsyncPublisher.outstanding(p: SharedAsyncPublisher) -> u64 { p.window.deadlines.len() }
+
+priv fn SharedAsyncPublisher.enqueue(mut p: SharedAsyncPublisher, subject: str, data: [u8], headers: Headers, retry: PublishRetry)
+    -> u64 needs { Inboxes, std.sys.Clock } fails { Error } {
+    queue_publication(mut p.window, subject, data, headers, retry) { box, reply =>
+        Inboxes.send_on(box, subject, reply, headers, data)?
+    }?
+}
+
+pub fn SharedAsyncPublisher.publish(mut p: SharedAsyncPublisher, subject: str, data: [u8])
+    -> u64 needs { Inboxes, std.sys.Clock } fails { Error } {
+    let retry = default_retry(p.window.context)
+    p.enqueue(subject, data, Headers {}, retry)?
+}
+
+pub fn SharedAsyncPublisher.publish_with(mut p: SharedAsyncPublisher, subject: str, data: [u8], opts: PublishOptions)
+    -> u64 needs { Inboxes, std.sys.Clock } fails { Error } {
+    let retry = publication_retry(p.window.context, opts)?
+    p.enqueue(subject, data, publication_headers(opts)?, retry)?
+}
+
+priv fn enqueue_shared_publish(mut p: SharedAsyncPublisher, msg: Message, retry: PublishRetry)
+    -> u64 needs { Inboxes, std.sys.Clock } fails { Error } {
+    p.enqueue(msg.subject, msg.data.view_of(), msg.headers, retry)?
+}
+
+pub fn SharedAsyncPublisher.publish_msg(mut p: SharedAsyncPublisher, msg: Message)
+    -> u64 needs { Inboxes, std.sys.Clock } fails { Error } {
+    if !msg.reply.is_empty() { fail invalid("JetStream publish owns the reply subject") }
+    let retry = default_retry(p.window.context)
+    enqueue_shared_publish(mut p, msg, retry)?
+}
+
+priv fn SharedAsyncPublisher.collect(mut p: SharedAsyncPublisher, ticket: u64, deadline: u64)
+    -> PublishResult needs { Inboxes, std.sys.Clock } fails { Error } {
+    let buffered: Vec<Message> = []
+    let response = Message.empty()
+    let outcome = try collect_ticket(mut p.window, ticket, deadline, mut response) { window, step, mut reply =>
+        try {
+            match step {
+                .Read(until) => { reply = read_ticket_group(window, mut buffered, until)? },
+                .Retry(id) => {
+                    let .Some(item) = window.retries.get_view(id) else { fail invalid("missing retry") }
+                    let m = item.message
+                    Inboxes.send_on(window.inbox, m.subject, "${window.base}.$id", m.headers, m.data.view_of())?
+                },
+            }
+        }
+    }
+    // Account for every response already received, even if the caller
+    // cancels the remaining tickets before making another collect call.
+    while buffered.try_pop() is .Some(m) {
+        if accept_ticket(mut p.window, m) is .Some(ready) {
+            p.window.ready.insert(ready.ticket, move ready.result)
+        }
+    }
+    match move outcome { .Ok(value) => value, .Err(e) => fail e }
+}
+
+priv fn read_ticket_group(window: PublishWindow, mut buffered: Vec<Message>, until: u64)
+    -> Message needs { Inboxes } fails { Error } {
+    if buffered.try_pop() is .Some(m) { return m }
+    let limit = std.num.min(128u64, window.deadlines.len())
+    if limit <= 1 { return Inboxes.next_before(window.inbox, until)? }
+    buffered = Inboxes.next_batch_before(window.inbox, limit, until)?
+    buffered.reverse()
+    let .Some(first) = buffered.try_pop() else { fail Error { reason: "empty acknowledgment group" } }
+    first
+}
+
+/// Receive the next result. A rejected publication is returned with its
+/// ticket. A transport failure fails the operation itself.
+pub fn SharedAsyncPublisher.next_ack(mut p: SharedAsyncPublisher) -> PublishResult
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    p.collect(0, std.u64.MAX)?
+}
+
+pub fn SharedAsyncPublisher.wait_ack(mut p: SharedAsyncPublisher, ticket: u64) -> PubAck
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    p.wait_result(ticket)?.ack()?
+}
+
+pub fn SharedAsyncPublisher.wait_result(mut p: SharedAsyncPublisher, ticket: u64) -> PublishResult
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    if ticket == 0 { fail invalid("unknown publish ticket") }
+    p.collect(ticket, std.u64.MAX)?
+}
+
+/// On a transport error, cancel_pending still returns every uncollected
+/// ticket, including its actual result if the acknowledgment arrived.
+pub fn SharedAsyncPublisher.complete(mut p: SharedAsyncPublisher) -> Vec<PublishResult>
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    let results: Vec<PublishResult> = Vec.with_capacity(p.pending())
+    errdefer restore_results(mut p.window, move results)
+    while p.pending() > 0 { results.push(p.next_ack()?) }
+    results
+}
+
+/// Release the reply subscription, including from a cancelled task.
+pub fn release_shared_publisher(move p: SharedAsyncPublisher) needs { Inboxes } {
+    let SharedAsyncPublisher { window } = p
+    Inboxes.release(window.inbox)
+}
+
+/// Wait for the next completion up to a caller deadline. A short wait never
+/// cancels a ticket. Expiry of a publication is a result with that ticket.
+pub fn SharedAsyncPublisher.next_ack_timeout(mut p: SharedAsyncPublisher, timeout_ms: u64)
+    -> PublishResult needs { Inboxes, std.sys.Clock } fails { Error } {
+    p.collect(0, deadline_ms(timeout_ms))?
+}
+
+/// Process completions as needed to stay within the configured count and
+/// retained-byte budgets. The callback owns each completed result. Failures
+/// from the callback prevent submission of the new publication.
+pub fn SharedAsyncPublisher.publish_wait(mut p: SharedAsyncPublisher, subject: str, data: [u8],
+                                   opts: PublishOptions, stall_ms: u64, on_result: (move PublishResult) -> () fails E)
+    -> u64 needs { Inboxes, std.sys.Clock } fails { Error, E } {
+    let headers = publication_headers(opts)?
+    let retry = publication_retry(p.window.context, opts)?
+    let bytes = stall_budget(p.window, subject, data, headers, retry, stall_ms)?
+    let until = deadline_ms(stall_ms)
+    while would_stall(p.window, bytes) {
+        let _ = remaining(until)?
+        let result = p.collect(0, until)?
+        on_result(move result)?
+    }
+    p.enqueue(subject, data, headers, retry)?
+}
+
+/// Consume all acknowledgments without collecting a second result vector.
+pub fn SharedAsyncPublisher.complete_with(mut p: SharedAsyncPublisher, on_result: (move PublishResult) -> () fails E)
+    needs { Inboxes, std.sys.Clock } fails { Error, E } {
+    while p.pending() > 0 {
+        let result = p.next_ack()?
+        on_result(move result)?
+    }
+}
+
+/// Abandon unresolved waits without retracting publications that may have
+/// reached the server. Previously received results keep their actual status.
+/// Late responses cannot complete a future ticket.
+pub fn SharedAsyncPublisher.cancel_pending(mut p: SharedAsyncPublisher) -> Vec<PublishResult> {
+    cancel_tickets(mut p.window)
+}

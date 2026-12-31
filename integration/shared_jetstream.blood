@@ -1,0 +1,85 @@
+namespace verify
+
+priv fn writer(js: nats.SharedJetStream, id: u64)
+    needs { nats.Messaging, std.sys.Clock } fails { nats.Error } {
+    let subject = "parallel.$id"
+    for i in 0..60 {
+        let token = "worker-$id-$i"
+        let opts = nats.PublishOptions { msg_id: token.clone(), expected_stream: "MULTI" }
+        let a = js.publish_with(subject, token, opts)?
+        expect(!a.duplicate && a.stream == "MULTI", "wrong shared acknowledgment")?
+        if i % 10 == 0 {
+            let b = js.publish_with(subject, token, opts)?
+            expect(b.duplicate && b.seq == a.seq, "wrong duplicate ticket")?
+            let stored = js.direct_get("MULTI", a.seq)?
+            expect(stored.text()? == token && stored.headers.get("Nats-Msg-Id") == token, "shared data mismatch")?
+        }
+    }
+}
+
+priv fn managed_stream(js: nats.SharedJetStream)
+    needs { nats.Messaging, nats.Pulls, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    let cfg = nats.StreamConfig { name: "MULTI", subjects: ["parallel.*"], allow_direct: true, storage: .Memory }
+    let _ = js.create_or_update_stream(cfg)?
+    let stream = js.stream(cfg.name)?
+    expect(js.account_info()?.usage.streams == 1 && js.stream_names("parallel.1")?.len() == 1, "shared stream listing")?
+    let opts = nats.ConsumerConfig { durable_name: "worker", filter_subject: "parallel.*" }
+    let key = nats.Consumer { stream: "MULTI", name: "worker" }
+    let _ = js.create_or_update_consumer(key.stream, opts)?
+    expect(js.consumer_names(key.stream)?.len() == 1, "shared consumer listing")?
+    scope {
+        let a = fork { writer(js, 1)? }
+        let b = fork { writer(js, 2)? }
+        let c = fork { writer(js, 3)? }
+        let result1 = std.tasks.Task.join(move a)
+        let result2 = std.tasks.Task.join(move b)
+        let result3 = std.tasks.Task.join(move c)
+        result_ok(result1)?
+        result_ok(result2)?
+        result_ok(result3)?
+    }
+    expect(js.stream_info(key.stream)?.state.messages == 180, "wrong stored count")?
+    expect(js.consumer_info(key)?.num_pending == 180, "wrong consumer count")?
+    expect(js.direct_last("MULTI", "parallel.2")?.text()? == "worker-2-59", "wrong last message")?
+    expect(js.get_msg("MULTI", 180)?.seq == 180, "wrong JSON lookup")?
+    let stale = try js.publish_with("parallel.1", "bad", nats.PublishOptions { expected_last_seq: .Some(0) })
+    expect(stale is .Err(nats.Error { kind: .Conflict, .. }), "missing shared CAS rejection")?
+    expect(js.list_consumers("MULTI")?.len() == 1 && js.list_streams("parallel.2")?.len() == 1, "shared listing")?
+    expect(js.stream_name_by_subject("parallel.1")? == "MULTI", "shared lookup")?
+    expect(js.get_last_msg("MULTI", "parallel.3")?.text()? == "worker-3-59", "shared last message")?
+    expect(stream.cached_info().state.messages == 0, "shared stream cache")?
+    stream.refresh_details_shared("parallel.*", false)?
+    expect(stream.cached_info().state.subjects.get_cloned("parallel.1") == .Some(60), "shared stream details")?
+    let selected = stream.get_message_shared(nats.GetOptions { seq: 180 })?
+    expect(selected.headers.get("Nats-Stream") == "MULTI" && selected.seq == 180, "shared direct lookup")?
+    let worker = stream.consumer_shared("worker")?
+    let batch = worker.fetch_shared(nats.FetchOptions { batch: 3, no_wait: true })?
+    batch.check()?
+    expect(batch.messages.len() == 3, "shared handle fetch")?
+    for m in move batch.messages { m.double_ack_shared(1000)? }
+    worker.refresh_shared()?
+    expect(worker.cached_info().ack_floor.stream_seq == 3, "shared consumer cache")?
+    expect(js.pause_consumer(key, "2099-01-01T00:00:00Z")?.paused, "shared pause")?
+    expect(!js.resume_consumer(key)?.paused, "shared resume")?
+    expect(js.reset_consumer(key, 101)?.reset_seq == 101, "shared reset")?
+    js.delete_msg("MULTI", 40)?
+    js.secure_delete_msg("MULTI", 50)?
+    expect(js.stream_details("MULTI", "", true)?.state.num_deleted == 2, "shared deletion")?
+    stream.refresh_shared()?
+    expect(stream.cached_info().state.messages == 178, "shared stream refresh")?
+    js.delete_consumer(key)?
+    expect(js.purge_stream(key.stream, nats.PurgeOptions {})? == 178, "wrong shared purge count")?
+    js.delete_stream(key.stream)?
+    expect((try js.stream_info(key.stream)) is .Err(nats.Error { kind: .NotFound, .. }), "missing shared API failure")?
+}
+
+priv fn shared_jetstream(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.JetStream { publish_retries: 0 }
+        managed_stream(js.shared())?
+    }
+    let missing = try bus.request("no.service", "", 500)
+    expect(missing is .Err(nats.Error { kind: .NoResponders, .. }), "missing shared 503")?
+    expect(bus.snapshot()?.subscriptions == 0 && bus.queued_bytes() == 0, "shared JetStream inbox leak")?
+}

@@ -1,0 +1,127 @@
+namespace natscli
+
+priv const JS_HELP: str = """
+Usage: nats js COMMAND [ARGS]
+  info                                     JetStream account summary
+  api SUFFIX [JSON]                        Raw API request, e.g. STREAM.NAMES
+  stream list [SUBJECT]                    List stream names
+  stream create NAME SUBJECT...            Create a file stream
+  stream backup NAME PATH [--no-consumers] Create PATH and PATH.json
+  stream restore PATH                      Restore into an absent stream
+  stream config create|update JSON         Full typed stream configuration
+  stream info|purge|delete NAME            Inspect, purge or remove a stream
+  consumer list STREAM                     List consumers
+  consumer create STREAM NAME [FILTER]     Create a durable pull consumer
+  consumer config create|update STREAM JSON
+  consumer info|delete STREAM NAME         Inspect or remove a consumer
+  pub SUBJECT DATA [NAME:VALUE ...]        Publish and print the acknowledgment
+  atomic STREAM JSON                       Commit an array of messages atomically
+  counter SUBJECT DELTA                    Add a signed delta to a counter
+  get STREAM SEQUENCE                      Read stored message
+  last STREAM SUBJECT                      Read latest stored message
+  fetch STREAM NAME [COUNT] [--ack] [--no-wait]
+                                           Print a pull batch, optionally ACK
+Use '-' for JSON or DATA on stdin. NATS_JS_DOMAIN selects a domain.
+"""
+
+priv fn cli_js() -> nats.JetStream needs { std.sys.Env } fails { nats.Error } {
+    let opts = nats.JetStreamOptions {
+        domain: std.sys.Env.var("NATS_JS_DOMAIN") ?? "",
+        api_prefix: std.sys.Env.var("NATS_JS_PREFIX") ?? "",
+    }
+    if !opts.domain.is_empty() && !opts.api_prefix.is_empty() {
+        fail invalid("choose NATS_JS_DOMAIN or NATS_JS_PREFIX")
+    }
+    opts.timeout_ms = env_number("NATS_TIMEOUT_MS", opts.timeout_ms)?
+    opts.publish_retries = env_number("NATS_JS_PUBLISH_RETRIES", opts.publish_retries)?
+    opts.retry_wait_ms = env_number("NATS_JS_RETRY_WAIT_MS", opts.retry_wait_ms)?
+    nats.JetStream.with_options(opts)?
+}
+
+priv fn json_text(arg: str, limit: u64 = nats.MAX_DATA) -> str needs { std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let raw = payload(arg, limit)?
+    raw.to_str() catch { _ => fail invalid("expected UTF-8 JSON") }
+}
+
+priv enum JsCommand {
+    Info,
+    Api { suffix: str, source: str },
+    Atomic { stream: str, source: str },
+    Counter { subject: str, delta: i64 },
+    Publish(Publication),
+    Get { stream: str, sequence: u64 },
+    Last { stream: str, subject: str },
+    Fetch { key: nats.Consumer, batch: u64, ack: bool, no_wait: bool },
+    Stream(StreamCommand),
+    Consumer(ConsumerCommand),
+}
+
+priv fn parse_fetch(args: Vec<str>) -> JsCommand fails { nats.Error } {
+    if args.len() < 4 { fail invalid(JS_HELP) }
+    let key = nats.Consumer { stream: args[2].clone(), name: args[3].clone() }
+    let ack = false
+    let no_wait = false
+    let batch = 1u64
+    for i in 4..args.len() {
+        if args[i] == "--ack" && !ack { ack = true }
+        else if args[i] == "--no-wait" && !no_wait { no_wait = true }
+        else if i == 4 && !args[i].starts_with("--") { batch = number(args[i])? }
+        else { fail invalid(JS_HELP) }
+    }
+    if batch == 0 || batch > 1000000 { fail invalid("invalid fetch limits") }
+    .Fetch { key, batch, ack, no_wait }
+}
+
+priv fn parse_jetstream(args: Vec<str>) -> JsCommand fails { nats.Error } {
+    let n = args.len()
+    match args[1] {
+        "info" if n == 2 => .Info,
+        "api" if n == 3 || n == 4 => .Api { suffix: args[2].clone(), source: args.get(3) ?? "" },
+        "atomic" if n == 4 => .Atomic { stream: args[2].clone(), source: args[3].clone() },
+        "counter" if n == 4 => {
+            let delta = std.num.parse_i64(args[3]) catch { _ => fail invalid("invalid signed increment") }
+            .Counter { subject: args[2].clone(), delta }
+        },
+        "pub" if n >= 4 => .Publish(publication(args, 2)?),
+        "get" if n == 4 => .Get { stream: args[2].clone(), sequence: number(args[3])? },
+        "last" if n == 4 => .Last { stream: args[2].clone(), subject: args[3].clone() },
+        "fetch" => parse_fetch(args)?,
+        "stream" => .Stream(parse_stream(args)?),
+        "consumer" => .Consumer(parse_consumer(args)?),
+        _ => fail invalid(JS_HELP),
+    }
+}
+
+priv fn cli_jetstream(js: nats.JetStream, mut c: nats.Client, cmd: JsCommand, out: Output)
+    needs { nats.Network, std.sys.Stdio, std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    match cmd {
+        .Info => output_line(std.json.encode(js.account_info(mut c)?))?,
+        .Api { suffix, source } => output_line(js.api(mut c, suffix, json_text(source, nats.max_payload(c))?)?)?,
+        .Atomic { stream, source } => cli_atomic(js, mut c, stream, source)?,
+        .Counter { subject, delta } => output_line(std.json.encode(js.increment(mut c, subject, delta)?))?,
+        .Publish(p) => {
+            let data = publication_data(c, p)?
+            let opts = nats.PublishOptions { headers: p.headers.clone() }
+            output_line(std.json.encode(js.publish_with(mut c, p.subject, data.view_of(), opts)?))?
+        },
+        .Get { stream, sequence } => {
+            let m = js.get_msg(mut c, stream, sequence)?
+            print_stored(out, m)?
+        },
+        .Last { stream, subject } => {
+            let m = js.get_last_msg(mut c, stream, subject)?
+            print_stored(out, m)?
+        },
+        .Fetch { key, batch, ack, no_wait } => {
+            let opts = nats.FetchOptions { batch, no_wait, wait_ms: js.timeout_ms }
+            let f = js.start_fetch(mut c, key, opts)?
+            defer nats.release_fetch(mut c, move f)
+            while f.next(mut c)? is .Some(m) {
+                print_message(out, m)?
+                if ack { m.double_ack(mut c, js.timeout_ms)? }
+            }
+        },
+        .Stream(s) => cli_stream(js, mut c, s)?,
+        .Consumer(k) => cli_consumer(js, mut c, k)?,
+    }
+}

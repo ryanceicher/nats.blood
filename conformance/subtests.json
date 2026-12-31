@@ -1,0 +1,1619 @@
+{
+  "headers.TestPublishMsgHeaderBufferOwnership": [
+    "pending=false",
+    "pending=true"
+  ],
+  "internal/parser/parse.TestParseNum": [
+    "parse_191817",
+    "parse_0",
+    "parse_00",
+    "empty_string",
+    "negative_number",
+    "not_a_number",
+    "max_uit64",
+    "max_uit64_+_2,_overflow"
+  ],
+  "internal/parser/parse.TestGetMetadataFields": [
+    "parse_v2_tokens",
+    "parse_v2_tokens_without_the_last_token",
+    "parse_v2_tokens_with_an_extra_token",
+    "parse_v2_tokens_with_underscore_domain",
+    "parse_v1_tokens",
+    "invalid_start_of_subject",
+    "invalid_subject_length_(10)",
+    "invalid_subject_length_(5)",
+    "invalid_subject_",
+    "no_allocations"
+  ],
+  "jetstream/jetstream.TestJetStreamReconnectWatcherCleanup": [
+    "reuse=false",
+    "reuse=true"
+  ],
+  "jetstream/jetstream.TestMessageMetadata": [
+    "valid_metadata",
+    "no_reply_subject",
+    "not_a_JetStream_message"
+  ],
+  "jetstream/jetstream.TestValidateSubject": [
+    "subj=test.A,err=false",
+    "subj=test.*,err=false",
+    "subj=*,err=false",
+    "subj=*.*,err=false",
+    "subj=test.*.A,err=false",
+    "subj=test.>,err=false",
+    "subj=>,err=false",
+    "subj=>.,err=true",
+    "subj=test.>.A,err=true",
+    "subj=,err=true",
+    "subj=test_A,err=true"
+  ],
+  "jetstream/jetstream.TestValidateStreamName": [
+    "name=\"test\",err=false",
+    "name=\"test-stream_1\",err=false",
+    "name=\"\",err=true",
+    "name=\"stream.name\",err=true",
+    "name=\"stream_name\",err=true",
+    "name=\"stream>\",err=true",
+    "name=\"stream*\",err=true",
+    "name=\"stream/name\",err=true",
+    "name=\"stream\\\\name\",err=true",
+    "name=\"stream\\tname\",err=true",
+    "name=\"stream\\rname\",err=true",
+    "name=\"stream\\nname\",err=true"
+  ],
+  "jetstream/jetstream.TestValidateConsumerName": [
+    "name=\"test\",err=false",
+    "name=\"test-consumer_1\",err=false",
+    "name=\"\",err=true",
+    "name=\"consumer.name\",err=true",
+    "name=\"consumer_name\",err=true",
+    "name=\"consumer>\",err=true",
+    "name=\"consumer*\",err=true",
+    "name=\"consumer/name\",err=true",
+    "name=\"consumer\\\\name\",err=true",
+    "name=\"consumer\\tname\",err=true",
+    "name=\"consumer\\rname\",err=true",
+    "name=\"consumer\\nname\",err=true"
+  ],
+  "jetstream/jetstream.TestRetryWithBackoff": [
+    "infinite_attempts,_5_tries_before_success",
+    "infinite_attempts,_5_tries_before_success,_without_initial_execution",
+    "5_attempts,_unsuccessful",
+    "custom_backoff_values,_should_override_other_settings",
+    "no_custom_backoff,_with_cancel",
+    "custom_backoff,_with_cancel",
+    "attempts_num_not_provided",
+    "custom_backoff,_but_attempts_num_provided"
+  ],
+  "jetstream/jetstream.TestPullSubscriptionResetPendingStopAfter": [
+    "unlimited",
+    "full_batch",
+    "initial_shortened_batch",
+    "remaining_shortened_batch",
+    "complete"
+  ],
+  "jetstream/jetstream.TestPullConsumer_checkPending": [
+    "msgs_threshold_not_reached,_bytes_not_set,_no_pull_request",
+    "pending_msgs_below_threshold,_send_pull_request",
+    "pending_msgs_below_threshold_but_PR_in_progress",
+    "pending_bytes_below_threshold,_send_pull_request",
+    "pending_bytes_above_threshold,_no_pull_request",
+    "pending_bytes_below_threshold,_fetch_in_progress,_no_pull_request",
+    "StopAfter_set,_pending_msgs_below_StopAfter,_send_pull_request",
+    "StopAfter_with_message_and_byte_limits",
+    "StopAfter_with_bytes_threshold",
+    "StopAfter_set,_pending_msgs_equal_to_StopAfter,_no_pull_request"
+  ],
+  "jetstream/jetstream.TestHeartbeatMonitorReleasedOnSubscriptionEnd": [
+    "pull,_subscription_already_closed",
+    "push,_drained"
+  ],
+  "jetstream/jetstream.TestKV_keyValid": [
+    "foo123",
+    "foo.bar",
+    "Foo.123=bar_baz-abc",
+    "foo.*.bar",
+    "foo.>",
+    ">",
+    "*",
+    "foo!",
+    "foo_bar",
+    "#00",
+    "_",
+    ".",
+    ".foo",
+    "foo."
+  ],
+  "jetstream/jetstream.TestKV_searchKeyValid": [
+    "foo123",
+    "foo.bar",
+    "Foo.123=bar_baz-abc",
+    "foo.*.bar",
+    "foo.>",
+    ">",
+    "*",
+    "foo!",
+    "foo_bar",
+    "#00",
+    "_",
+    ".",
+    ".foo",
+    "foo."
+  ],
+  "jetstream/jetstream.TestKV_bucketValid": [
+    "foo123",
+    "Foo123-bar_baz",
+    "foo.bar",
+    "foo.*.bar",
+    "foo.>",
+    ">",
+    "*",
+    "foo!",
+    "foo_bar",
+    "#00",
+    "_",
+    ".",
+    ".foo",
+    "foo."
+  ],
+  "jetstream/jetstream.TestSerialNumberFromConsumer": [
+    "prefix_5",
+    "prefix_with_underscores_12",
+    "prefix",
+    "prefix_",
+    "prefix_abc",
+    "#00",
+    "no_allocations"
+  ],
+  "jetstream/test/consumer.TestConsumerInfo": [
+    "get_pull_consumer_info,_ok",
+    "pull_consumer_does_not_exist",
+    "get_push_consumer_info,_ok",
+    "push_consumer_does_not_exist"
+  ],
+  "jetstream/test/consumer.TestConsumerOverflow": [
+    "fetch",
+    "consume",
+    "messages"
+  ],
+  "jetstream/test/consumer.TestConsumerPinned": [
+    "messages",
+    "consume",
+    "fetch"
+  ],
+  "jetstream/test/consumer.TestConsumerUnpin": [
+    "unpin_consumer",
+    "consumer_not_found"
+  ],
+  "jetstream/test/consumer.TestConsumerPrioritized": [
+    "consume",
+    "fetch",
+    "messages"
+  ],
+  "jetstream/test/consumer.TestConsumerCachedInfo": [
+    "pull",
+    "push"
+  ],
+  "jetstream/test/consumer.TestJetStreamPauseAndResumeConsumer": [
+    "pause_consumer",
+    "resume_consumer",
+    "pause_consumer_with_invalid_stream_name",
+    "resume_consumer_with_invalid_stream_name"
+  ],
+  "jetstream/test/consumer.TestJetStreamResetConsumer": [
+    "reset_to_ack_floor",
+    "reset_to_specific_sequence",
+    "reset_with_empty_stream_name",
+    "reset_to_seq_with_empty_stream_name"
+  ],
+  "jetstream/test/errors.TestJetStreamErrors": [
+    "API_error",
+    "test_non-api_error"
+  ],
+  "jetstream/test/jetstream.TestNewWithAPIPrefix": [
+    "import_subject_from_another_account",
+    "empty_API_prefix",
+    "invalid_options"
+  ],
+  "jetstream/test/jetstream.TestNewWithDomain": [
+    "jetstream_account_with_domain",
+    "empty_domain"
+  ],
+  "jetstream/test/jetstream.TestCreateStream": [
+    "create_stream,_ok",
+    "create_stream_with_metadata",
+    "create_stream_with_metadata,_reserved_prefix",
+    "with_empty_context",
+    "invalid_stream_name",
+    "stream_name_required",
+    "stream_name_already_in_use",
+    "context_timeout"
+  ],
+  "jetstream/test/jetstream.TestCreateStreamMirrorCrossDomains": [
+    "create_stream_mirror_cross_domains",
+    "create_stream_with_source_cross_domains"
+  ],
+  "jetstream/test/jetstream.TestCreateOrUpdateStream": [
+    "create_stream_ok",
+    "create_stream_empty_context",
+    "create_stream_invalid_stream_name",
+    "create_stream_stream_name_required",
+    "update_stream_ok",
+    "create_stream_context_timeout",
+    "update_stream_with_empty_context",
+    "update_stream_invalid_stream_name",
+    "update_stream_stream_name_required",
+    "update_stream_context_timeout"
+  ],
+  "jetstream/test/jetstream.TestUpdateStream": [
+    "update_existing_stream",
+    "with_empty_context",
+    "update_existing,_add_metadata",
+    "invalid_stream_name",
+    "stream_name_required",
+    "stream_not_found",
+    "context_timeout"
+  ],
+  "jetstream/test/jetstream.TestStream": [
+    "get_existing_stream",
+    "with_empty_context",
+    "invalid_stream_name",
+    "stream_name_required",
+    "stream_not_found",
+    "context_timeout"
+  ],
+  "jetstream/test/jetstream.TestDeleteStream": [
+    "delete_existing_stream",
+    "with_empty_context",
+    "invalid_stream_name",
+    "stream_name_required",
+    "stream_not_found"
+  ],
+  "jetstream/test/jetstream.TestAccountInfo": [
+    "fetch_account_info",
+    "account_limits_fields",
+    "jetstream_not_enabled_on_server",
+    "jetstream_not_enabled_for_account"
+  ],
+  "jetstream/test/jetstream.TestListStreams": [
+    "list_streams",
+    "with_empty_context",
+    "no_stream_available",
+    "list_streams_with_subject_filter",
+    "list_streams_with_subject_filter,_no_match",
+    "context_timeout"
+  ],
+  "jetstream/test/jetstream.TestStreamNames": [
+    "list_streams",
+    "with_empty_context",
+    "no_stream_available",
+    "list_streams_with_subject_filter",
+    "list_streams_with_subject_filter,_no_match",
+    "context_timeout"
+  ],
+  "jetstream/test/jetstream.TestJetStream_CreateOrUpdateConsumer": [
+    "pull_create_durable_pull_consumer",
+    "pull_create_ephemeral_pull_consumer",
+    "pull_with_empty_context",
+    "pull_consumer_already_exists,_update",
+    "pull_consumer_already_exists,_illegal_update",
+    "pull_stream_does_not_exist",
+    "pull_invalid_stream_name",
+    "pull_invalid_durable_name",
+    "pull_context_timeout",
+    "push_create_durable_pull_consumer",
+    "push_create_ephemeral_pull_consumer",
+    "push_with_empty_context",
+    "push_consumer_already_exists,_update",
+    "push_consumer_already_exists,_illegal_update",
+    "push_stream_does_not_exist",
+    "push_invalid_stream_name",
+    "push_invalid_durable_name",
+    "push_context_timeout"
+  ],
+  "jetstream/test/jetstream.TestJetStream_CreateConsumer": [
+    "pull_create_consumer",
+    "pull_consumer_already_exists,_error",
+    "pull_stream_does_not_exist",
+    "pull_invalid_stream_name",
+    "push_create_consumer",
+    "push_consumer_already_exists,_error",
+    "push_stream_does_not_exist",
+    "push_invalid_stream_name"
+  ],
+  "jetstream/test/jetstream.TestJetStream_UpdateConsumer": [
+    "pull_update_consumer",
+    "pull_illegal_update",
+    "pull_consumer_does_not_exist",
+    "pull_stream_does_not_exist",
+    "pull_invalid_stream_name",
+    "push_update_consumer",
+    "push_illegal_update",
+    "push_consumer_does_not_exist",
+    "push_stream_does_not_exist",
+    "push_invalid_stream_name"
+  ],
+  "jetstream/test/jetstream.TestJetStream_Consumer": [
+    "pull_get_existing_consumer",
+    "pull_with_empty_context",
+    "pull_consumer_does_not_exist",
+    "pull_invalid_durable_name",
+    "pull_stream_does_not_exist",
+    "pull_invalid_stream_name",
+    "pull_context_timeout",
+    "push_get_existing_consumer",
+    "push_with_empty_context",
+    "push_consumer_does_not_exist",
+    "push_invalid_durable_name",
+    "push_stream_does_not_exist",
+    "push_invalid_stream_name",
+    "push_context_timeout"
+  ],
+  "jetstream/test/jetstream.TestJetStream_DeleteConsumer": [
+    "delete_existing_consumer",
+    "with_empty_context",
+    "consumer_does_not_exist",
+    "invalid_durable_name",
+    "stream_not_found",
+    "invalid_stream_name",
+    "context_timeout"
+  ],
+  "jetstream/test/jetstream.TestStreamNameBySubject": [
+    "get_stream_name_by_subject_explicit",
+    "with_empty_context",
+    "get_stream_name_by_subject_with_wildcard",
+    "match_more_than_one_stream,_return_the_first_one",
+    "stream_not_found",
+    "invalid_subject",
+    "context_timeout"
+  ],
+  "jetstream/test/jetstream.TestJetStreamCleanupPublisher": [
+    "cleanup_js_publisher",
+    "cleanup_js_publisher,_cancel_pending_acks"
+  ],
+  "jetstream/test/kv.TestKeyValueWatch": [
+    "default_watcher",
+    "watcher_with_history_included",
+    "watcher_with_updates_only",
+    "watcher_with_start_revision",
+    "invalid_watchers",
+    "filtered_watch_with_no_filters",
+    "stop_watcher_should_not_block"
+  ],
+  "jetstream/test/kv.TestListKeyValueStores": [
+    "single_page",
+    "multi_page"
+  ],
+  "jetstream/test/kv.TestKeyValueLimitMarkerTTL": [
+    "create_with_TTL",
+    "purge_with_TTL"
+  ],
+  "jetstream/test/kv.TestKeyValueWithSources": [
+    "kv_->_kv",
+    "streams_->_kv"
+  ],
+  "jetstream/test/message.TestAckVariants": [
+    "standard_ack",
+    "ack_twice",
+    "double_ack",
+    "standard_nak",
+    "nak_with_delay",
+    "term",
+    "term_with_reason",
+    "in_progress"
+  ],
+  "jetstream/test/object.TestObjectGetFileReplacesExistingContents": [
+    "size=3",
+    "size=0"
+  ],
+  "jetstream/test/object.TestObjectWatch": [
+    "default_watcher",
+    "watcher_with_update",
+    "stop_watcher_should_close_the_channel"
+  ],
+  "jetstream/test/object.TestObjectLinksShowDeleted": [
+    "A",
+    "SAME",
+    "CROSS"
+  ],
+  "jetstream/test/object.TestObjectList": [
+    "without_deleted_objects",
+    "with_deleted_objects",
+    "with_context"
+  ],
+  "jetstream/test/object.TestListObjectStores": [
+    "single_page",
+    "multi_page"
+  ],
+  "jetstream/test/object.TestGetObjectDigestValue": [
+    "digester_test_bytes_000100.txt",
+    "digester_test_bytes_001000.txt",
+    "digester_test_bytes_010000.txt",
+    "digester_test_bytes_100000.txt"
+  ],
+  "jetstream/test/object.TestDecodeObjectDigest": [
+    "digester_test_bytes_000100.txt",
+    "digester_test_bytes_001000.txt",
+    "digester_test_bytes_010000.txt",
+    "digester_test_bytes_100000.txt"
+  ],
+  "jetstream/test/ordered.TestOrderedConsumerConsume": [
+    "base_usage,_delete_consumer",
+    "reset_consumer_before_receiving_any_messages",
+    "with_custom_start_seq",
+    "base_usage,_server_shutdown",
+    "base_usage,_consumer_does_not_exist",
+    "consumer_used_as_fetch",
+    "error_running_concurrent_consume_requests",
+    "with_auto_unsubscribe",
+    "with_auto_unsubscribe_and_consumer_reset",
+    "drain_mode",
+    "stop_consume_during_reset",
+    "wait_for_closed_after_drain",
+    "wait_for_closed_on_already_closed_consume",
+    "with_auto_unsubscribe,_stop_after_limit_is_reached",
+    "with_auto_unsubscribe_and_sequence_mismatch"
+  ],
+  "jetstream/test/ordered.TestOrderedConsumerMessages": [
+    "base_usage,_delete_consumer",
+    "base_usage,_server_restart",
+    "base_usage,_missing_heartbeat",
+    "with_auto_unsubscribe",
+    "with_auto_unsubscribe_and_consumer_reset",
+    "consumer_used_as_fetch",
+    "error_running_concurrent_consume_requests",
+    "drain_mode",
+    "with_auto_unsubscribe_and_sequence_mismatch,_stop",
+    "with_auto_unsubscribe_and_server_restart"
+  ],
+  "jetstream/test/ordered.TestOrderedConsumerFetch": [
+    "base_usage,_delete_consumer",
+    "with_custom_deliver_policy",
+    "consumer_used_as_consume",
+    "concurrent_fetch_requests",
+    "concurrent_fetch_requests_from_multiple_goroutines",
+    "byte_limit_reached_first"
+  ],
+  "jetstream/test/ordered.TestOrderedConsumerFetchBytes": [
+    "base_usage,_delete_consumer",
+    "consumer_used_as_consume",
+    "concurrent_fetch_requests"
+  ],
+  "jetstream/test/ordered.TestOrderedConsumerNext": [
+    "base_usage,_delete_consumer",
+    "consumer_used_as_consume",
+    "preserve_sequence_after_fetch_error",
+    "with_invalid_max_bytes_option"
+  ],
+  "jetstream/test/ordered.TestOrderedConsumerFetchNoWait": [
+    "base_usage,_delete_consumer",
+    "continue_from_previous_fetch",
+    "concurrent_fetch_requests",
+    "consumer_used_as_consume"
+  ],
+  "jetstream/test/ordered.TestOrderedConsumerConfig": [
+    "default_config",
+    "custom_inactive_threshold",
+    "custom_opt_start_seq_and_inactive_threshold",
+    "all_fields_customized,_start_with_custom_seq",
+    "all_fields_customized,_start_with_custom_time",
+    "both_start_seq_and_time_set,_deliver_policy_start_seq",
+    "both_start_seq_and_time_set,_deliver_policy_start_time"
+  ],
+  "jetstream/test/ordered.TestOrderedConsumerMessagesNextWithTimeout": [
+    "with_timeout_option",
+    "context_and_timeout_provided"
+  ],
+  "jetstream/test/ordered.TestOrderedConsumerCustomPrefix": [
+    "custom_prefix_is_used",
+    "increments_sequence_on_recreation"
+  ],
+  "jetstream/test/ordered.TestOrderedConsumerHeartbeat": [
+    "consume_uses_5s_default_heartbeat",
+    "consume_preserves_configured_heartbeat",
+    "consume_with_short_expiry_uses_expiry/2_heartbeat",
+    "messages_uses_5s_default_heartbeat",
+    "messages_preserves_configured_heartbeat"
+  ],
+  "jetstream/test/publish.TestPublishMsg": [
+    "publish_3_simple_messages,_no_opts",
+    "publish_3_messages_with_message_ID,_with_duplicate",
+    "expect_last_msg_ID",
+    "invalid_last_msg_id",
+    "expect_last_sequence",
+    "invalid_last_seq",
+    "expect_last_sequence_per_subject",
+    "invalid_last_sequence_per_subject",
+    "expect_last_sequence_for_subject",
+    "invalid_last_sequence_for_subject",
+    "expect_stream_header",
+    "invalid_expected_stream_header",
+    "publish_3_simple_messages_with_domain_set",
+    "publish_timeout",
+    "invalid_option_set",
+    "no_subject_set_on_message",
+    "invalid_subject_set"
+  ],
+  "jetstream/test/publish.TestPublish": [
+    "publish_single_message_on_stream,_no_options",
+    "publish_single_message_on_stream_with_message_id",
+    "empty_subject_passed",
+    "message_exceeds_stream_max_msg_size"
+  ],
+  "jetstream/test/publish.TestPublishMsgAsync": [
+    "publish_3_simple_messages,_no_opts",
+    "publish_with_ack_timeout_set",
+    "publish_3_messages_with_message_ID,_with_duplicate",
+    "expect_last_msg_ID",
+    "invalid_last_msg_id",
+    "expect_last_sequence",
+    "invalid_last_seq",
+    "expect_last_sequence_per_subject",
+    "invalid_last_sequence_per_subject",
+    "expect_last_sequence_for_subject",
+    "invalid_last_sequence_for_subject",
+    "expect_stream_header",
+    "invalid_expected_stream_header",
+    "publish_3_simple_messages_with_domain_set",
+    "invalid_subject_set",
+    "invalid_retry_number_set",
+    "invalid_retry_wait_set",
+    "invalid_stall_wait_set",
+    "reply_subject_set"
+  ],
+  "jetstream/test/publish.TestPublishMsgAsyncWithPendingMsgs": [
+    "outstanding_ack_exceed_limit",
+    "too_many_messages_without_ack",
+    "with_server_restart"
+  ],
+  "jetstream/test/publish.TestPublishAsyncRetry": [
+    "retry_until_stream_is_ready",
+    "fail_after_max_retries",
+    "retries_disabled"
+  ],
+  "jetstream/test/publish.TestPublishAsyncConcurrentPendingRecovery": [
+    "max_pending_1",
+    "max_pending_5"
+  ],
+  "jetstream/test/publish.TestPublishWithScheduleCron": [
+    "6-field_cron",
+    "predefined_schedule"
+  ],
+  "jetstream/test/publish.TestPublishWithScheduleTTL": [
+    "duration",
+    "never"
+  ],
+  "jetstream/test/publish.TestPublishWithScheduleRollup": [
+    "async"
+  ],
+  "jetstream/test/pull.TestPullConsumerFetch": [
+    "no_options",
+    "delete_consumer_during_fetch",
+    "no_options,_fetch_single_messages_one_by_one",
+    "with_no_wait,_no_messages_at_the_time_of_request",
+    "with_no_wait,_some_messages_available",
+    "with_timeout",
+    "byte_limit_reached_first",
+    "message_limit_reached_first",
+    "with_invalid_max_bytes_option",
+    "with_invalid_timeout_value",
+    "consumer_does_not_exist",
+    "with_invalid_heartbeat_value",
+    "with_context"
+  ],
+  "jetstream/test/pull.TestPullConsumerFetchBytes": [
+    "no_options,_exact_byte_count_received",
+    "no_options,_last_msg_does_not_fit_max_bytes",
+    "no_options,_single_msg_is_too_large",
+    "timeout_waiting_for_messages",
+    "consumer_does_not_exist",
+    "with_invalid_heartbeat_value",
+    "with_invalid_max_bytes_option"
+  ],
+  "jetstream/test/pull.TestPullConsumerFetch_WithCluster": [
+    "no_options",
+    "with_no_wait,_no_messages_at_the_time_of_request"
+  ],
+  "jetstream/test/pull.TestPullConsumerMessages": [
+    "no_options",
+    "with_custom_batch_size",
+    "with_max_fitting_1_message",
+    "remove_consumer_when_fetching_messages",
+    "with_custom_max_bytes",
+    "with_batch_size_set_to_1",
+    "with_auto_unsubscribe",
+    "with_auto_unsubscribe_concurrent",
+    "create_iterator,_stop,_then_create_again",
+    "with_invalid_batch_size",
+    "with_server_restart",
+    "with_server_restart_and_short_Next_timeout",
+    "with_graceful_shutdown/stop",
+    "with_graceful_shutdown/drain",
+    "with_graceful_shutdown",
+    "with_idle_heartbeat",
+    "no_messages_received_after_stop",
+    "drain_mode",
+    "with_max_messages_and_per_fetch_size_limit"
+  ],
+  "jetstream/test/pull.TestPullConsumerConsume": [
+    "no_options",
+    "subscribe_twice_on_the_same_consumer",
+    "subscribe,_cancel_subscription,_then_subscribe_again",
+    "with_custom_batch_size",
+    "fetch_messages_one_by_one",
+    "remove_consumer_during_consume",
+    "with_custom_max_bytes",
+    "with_auto_unsubscribe",
+    "with_auto_unsubscribe_after_expiry_and_reconnect",
+    "with_invalid_batch_size",
+    "with_custom_expiry",
+    "with_invalid_expiry",
+    "with_missing_heartbeat",
+    "with_server_restart",
+    "no_messages_received_after_stop",
+    "drain_mode",
+    "wait_for_closed_after_drain",
+    "wait_for_closed_after_stop",
+    "wait_for_closed_on_already_closed_consume",
+    "with_max_messages_and_per_fetch_size_limit",
+    "avoid_stall_on_batch_completed_status",
+    "invalid_heartbeat"
+  ],
+  "jetstream/test/pull.TestPullConsumerConsume_WithCluster": [
+    "num_replicas:_1,_no_options",
+    "num_replicas:_1,_subscribe,_cancel_subscription,_then_subscribe_again",
+    "num_replicas:_1,_recover_consume_after_server_restart",
+    "num_replicas:_3,_no_options",
+    "num_replicas:_3,_subscribe,_cancel_subscription,_then_subscribe_again",
+    "num_replicas:_3,_recover_consume_after_server_restart"
+  ],
+  "jetstream/test/pull.TestPullConsumerNext": [
+    "no_options",
+    "delete_consumer_while_waiting_for_message",
+    "with_custom_timeout",
+    "with_invalid_max_bytes_option"
+  ],
+  "jetstream/test/pull.TestPullConsumerMessagesNextWithTimeout": [
+    "with_timeout_option",
+    "with_context_option",
+    "context_and_timeout_provided"
+  ],
+  "jetstream/test/pull.TestPullConsumerConnectionClosed": [
+    "messages",
+    "consume"
+  ],
+  "jetstream/test/pull.TestConsumeErrHandlerNoDeadlock": [
+    "error_handler_from_background_goroutine",
+    "error_handler_from_status_message"
+  ],
+  "jetstream/test/pull.TestPullConsumerDrainWithBufferedMessages": [
+    "consume",
+    "messages"
+  ],
+  "jetstream/test/pull.TestPullConsumerMaxReconnectsExceeded": [
+    "messages",
+    "consume"
+  ],
+  "jetstream/test/pull.TestPullConsumerFetchDelayedReader": [
+    "bytes",
+    "messages",
+    "messages_and_bytes",
+    "no_wait"
+  ],
+  "jetstream/test/push.TestPushConsumerConsume": [
+    "no_options",
+    "consumer_already_consuming",
+    "missing_heartbeats",
+    "resubscribe",
+    "with_server_restart",
+    "drain",
+    "wait_for_closed_after_drain",
+    "wait_for_closed_on_already_closed_consume",
+    "empty_handler",
+    "stop_and_drain_idempotent"
+  ],
+  "jetstream/test/stream.TestCreateOrUpdateConsumer": [
+    "pull_create_durable_pull_consumer",
+    "pull_create_ephemeral_pull_consumer",
+    "pull_with_filter_subject",
+    "pull_with_multiple_filter_subjects",
+    "pull_with_multiple_filter_subjects,_overlapping_subjects",
+    "pull_with_multiple_filter_subjects_and_filter_subject_provided",
+    "pull_with_empty_subject_in_FilterSubjects",
+    "pull_consumer_already_exists,_update",
+    "pull_consumer_already_exists,_illegal_update",
+    "pull_invalid_durable_name",
+    "push_create_durable_pull_consumer",
+    "push_create_ephemeral_pull_consumer",
+    "push_with_filter_subject",
+    "push_with_multiple_filter_subjects",
+    "push_with_multiple_filter_subjects,_overlapping_subjects",
+    "push_with_multiple_filter_subjects_and_filter_subject_provided",
+    "push_with_empty_subject_in_FilterSubjects",
+    "push_consumer_already_exists,_update",
+    "push_consumer_already_exists,_illegal_update",
+    "push_invalid_durable_name"
+  ],
+  "jetstream/test/stream.TestCreateConsumer": [
+    "pull_create_durable_consumer",
+    "pull_idempotent_create,_no_error",
+    "pull_create_ephemeral_pull_consumer",
+    "pull_with_filter_subject",
+    "pull_with_metadata",
+    "pull_with_multiple_filter_subjects",
+    "pull_with_multiple_filter_subjects,_overlapping_subjects",
+    "pull_with_multiple_filter_subjects_and_filter_subject_provided",
+    "pull_with_empty_subject_in_FilterSubjects",
+    "pull_with_invalid_filter_subject,_leading_dot",
+    "pull_with_invalid_filter_subject,_trailing_dot",
+    "pull_consumer_already_exists,_error",
+    "pull_invalid_durable_name",
+    "push_create_durable_consumer",
+    "push_idempotent_create,_no_error",
+    "push_create_ephemeral_pull_consumer",
+    "push_with_filter_subject",
+    "push_with_metadata",
+    "push_with_multiple_filter_subjects",
+    "push_with_multiple_filter_subjects,_overlapping_subjects",
+    "push_with_multiple_filter_subjects_and_filter_subject_provided",
+    "push_with_empty_subject_in_FilterSubjects",
+    "push_with_invalid_filter_subject,_leading_dot",
+    "push_with_invalid_filter_subject,_trailing_dot",
+    "push_consumer_already_exists,_error",
+    "push_invalid_durable_name"
+  ],
+  "jetstream/test/stream.TestUpdateConsumer": [
+    "pull_update_consumer",
+    "pull_update_consumer,_with_metadata",
+    "pull_illegal_update",
+    "pull_consumer_does_not_exist",
+    "push_update_consumer",
+    "push_update_consumer,_with_metadata",
+    "push_illegal_update",
+    "push_consumer_does_not_exist"
+  ],
+  "jetstream/test/stream.TestConsumer": [
+    "pull_get_existing_consumer",
+    "pull_consumer_does_not_exist",
+    "pull_invalid_durable_name",
+    "pull_empty_durable_name",
+    "pull_empty_consumer_name",
+    "push_get_existing_consumer",
+    "push_consumer_does_not_exist",
+    "push_invalid_durable_name",
+    "push_empty_durable_name",
+    "push_empty_consumer_name"
+  ],
+  "jetstream/test/stream.TestDeleteConsumer": [
+    "delete_existing_consumer",
+    "consumer_does_not_exist",
+    "invalid_durable_name"
+  ],
+  "jetstream/test/stream.TestStreamInfo": [
+    "info_without_opts",
+    "with_empty_context",
+    "with_deleted_details",
+    "with_subjects_filter,_one_subject",
+    "with_subjects_filter,_wildcard_subject",
+    "with_subjects_filter,_and_deleted_details",
+    "context_timeout"
+  ],
+  "jetstream/test/stream.TestGetMsg": [
+    "get_existing_msg_-_allow_direct:_false",
+    "get_existing_msg_-_allow_direct:_true",
+    "with_empty_context_-_allow_direct:_false",
+    "with_empty_context_-_allow_direct:_true",
+    "get_deleted_msg_-_allow_direct:_false",
+    "get_deleted_msg_-_allow_direct:_true",
+    "get_non_existing_msg_-_allow_direct:_false",
+    "get_non_existing_msg_-_allow_direct:_true",
+    "with_next_for_subject_-_allow_direct:_false",
+    "with_next_for_subject_-_allow_direct:_true",
+    "get_msg_with_headers_-_allow_direct:_false",
+    "get_msg_with_headers_-_allow_direct:_true",
+    "context_timeout_-_allow_direct:_false",
+    "context_timeout_-_allow_direct:_true"
+  ],
+  "jetstream/test/stream.TestGetLastMsgForSubject": [
+    "get_existing_msg_-_allow_direct:_false",
+    "get_existing_msg_-_allow_direct:_true",
+    "with_empty_context_-_allow_direct:_false",
+    "with_empty_context_-_allow_direct:_true",
+    "get_last_msg_from_stream_-_allow_direct:_false",
+    "get_last_msg_from_stream_-_allow_direct:_true",
+    "no_messages_on_subject_-_allow_direct:_false",
+    "no_messages_on_subject_-_allow_direct:_true",
+    "context_timeout_-_allow_direct:_false",
+    "context_timeout_-_allow_direct:_true"
+  ],
+  "jetstream/test/stream.TestDeleteMsg": [
+    "delete_message",
+    "with_empty_context",
+    "msg_not_found",
+    "context_timeout"
+  ],
+  "jetstream/test/stream.TestSecureDeleteMsg": [
+    "delete_message",
+    "msg_not_found"
+  ],
+  "jetstream/test/stream.TestListConsumers": [
+    "list_consumers",
+    "list_consumers_multiple_pages",
+    "with_empty_context",
+    "no_consumers_available",
+    "context_timeout"
+  ],
+  "jetstream/test/stream.TestConsumerNames": [
+    "list_consumer_names",
+    "with_empty_context",
+    "no_consumers_available",
+    "context_timeout"
+  ],
+  "jetstream/test/stream.TestPurgeStream": [
+    "purge_all_messages",
+    "with_empty_context",
+    "purge_on_subject",
+    "purge_with_sequence",
+    "purge_with_keep",
+    "purge_with_filter_and_sequence",
+    "purge_with_filter_and_keep",
+    "with_sequence_and_keep",
+    "context_timeout"
+  ],
+  "jetstream/test/stream.TestPauseConsumer": [
+    "create_a_paused_consumer",
+    "pausing_a_consumer_that_does_not_exists",
+    "pausing_consumer",
+    "resuming_consumer"
+  ],
+  "js.TestJetStreamReconnectWatcherCleanup": [
+    "reuse=false",
+    "reuse=true"
+  ],
+  "js.TestApplyNewSIDUnregisteredSub": [
+    "registered_sub_is_re-keyed",
+    "removed_sub_is_not_re-registered",
+    "closed_connection_does_not_panic"
+  ],
+  "js.TestRewireOrderedSub": [
+    "registered_sub_is_moved_to_the_new_sid",
+    "removed_sub_only_gets_the_old_sid_unsubscribed",
+    "draining_sub_only_gets_the_old_sid_unsubscribed",
+    "closed_connection_only_gets_the_old_sid_unsubscribed"
+  ],
+  "micro/test/service.TestAddService": [
+    "minimal_config",
+    "with_single_base_endpoint",
+    "with_base_endpoint_and_additional_endpoints",
+    "with_done_handler,_no_handlers_on_nats_connection",
+    "with_error_handler,_no_handlers_on_nats_connection",
+    "with_error_handler,_no_handlers_on_nats_connection,_error_on_monitoring_subject",
+    "with_done_handler,_append_to_nats_handlers",
+    "with_error_handler,_append_to_nats_handlers",
+    "with_error_handler,_append_to_nats_handlers,_error_on_monitoring_subject",
+    "validation_error,_invalid_service_name",
+    "validation_error,_invalid_version",
+    "validation_error,_invalid_endpoint_subject"
+  ],
+  "micro/test/service.TestServiceAsyncErrorOnForeignSubscription": [
+    "wildcard_overlapping_an_endpoint",
+    "monitoring_subject"
+  ],
+  "micro/test/service.TestServiceStopRestoresConnectionHandlers": [
+    "in_the_order_added",
+    "in_reverse_order"
+  ],
+  "micro/test/service.TestGroups": [
+    "no_groups",
+    "single_group",
+    "single_empty_group",
+    "empty_groups",
+    "multiple_groups"
+  ],
+  "micro/test/service.TestMonitoringHandlers": [
+    "PING_all",
+    "PING_name",
+    "PING_ID",
+    "INFO_all",
+    "INFO_name",
+    "INFO_ID",
+    "PING_error",
+    "INFO_error",
+    "STATS_error"
+  ],
+  "micro/test/service.TestServiceStats": [
+    "stats_handler",
+    "with_stats_handler",
+    "with_default_endpoint"
+  ],
+  "micro/test/service.TestRequestRespond": [
+    "byte_response",
+    "byte_response,_with_headers",
+    "byte_response,_connection_closed",
+    "struct_response",
+    "invalid_response_data",
+    "generic_error",
+    "generic_error,_with_headers",
+    "error_without_response_payload",
+    "missing_error_code",
+    "missing_error_description"
+  ],
+  "micro/test/service.TestControlSubject": [
+    "PING_ALL",
+    "PING_name",
+    "PING_id",
+    "invalid_verb",
+    "name_not_provided"
+  ],
+  "micro/test/service.TestCustomQueueGroup": [
+    "default_queue_group",
+    "custom_queue_group_on_service_config",
+    "disable_queue_group_on_service_config",
+    "overwriting_queue_groups",
+    "empty_queue_group_in_option,_inherit_from_parent",
+    "invalid_queue_group_on_service_config",
+    "invalid_queue_group_on_endpoint"
+  ],
+  "micro/test/service.TestEndpointPendingLimits": [
+    "with_pending_limits",
+    "with_only_msg_limit",
+    "with_only_bytes_limit",
+    "invalid_limits",
+    "pending_limits_trigger_slow_consumer_error"
+  ],
+  "nats.TestExpandPath": [
+    "unix_case_0",
+    "unix_case_1",
+    "unix_case_2",
+    "unix_case_3",
+    "unix_case_4"
+  ],
+  "nats.TestSimplifiedURLs": [
+    "nats",
+    "ws",
+    "wss"
+  ],
+  "nats.TestExpiredAuthentication": [
+    "expired_users_credentials",
+    "revoked_users_credentials",
+    "expired_account",
+    "expired_users_credentials#01",
+    "revoked_users_credentials#01",
+    "expired_account#01"
+  ],
+  "nats.TestLameDuckMode": [
+    "without_connect_urls",
+    "with_connect_urls"
+  ],
+  "nats.TestValidateSubject": [
+    "valid_short",
+    "valid_with_dots",
+    "valid_long",
+    "empty_string",
+    "contains_space",
+    "contains_tab",
+    "contains_CR",
+    "contains_LF",
+    "space_at_start",
+    "space_at_end",
+    "tab_at_start",
+    "newline_at_end",
+    "valid_with_wildcards",
+    "valid_with_hyphen",
+    "valid_with_underscore"
+  ],
+  "nats.TestParseServerURLPreservesTLSName": [
+    "gossiped_IP_secure",
+    "gossiped_hostname_secure",
+    "gossiped_IP_insecure",
+    "explicit_IP"
+  ],
+  "nats.TestMakeTLSConnUsesPreservedTLSName": [
+    "preserved_name_is_used",
+    "no_preserved_name_fails_against_IP"
+  ],
+  "nats.TestForceReconnectRestoresBackoff": [
+    "ReconnectWait",
+    "CustomReconnectDelay",
+    "ReconnectToServer"
+  ],
+  "nats.TestSetServerPoolWithTLSURLAsksForTLS": [
+    "tls_URL",
+    "plaintext_only"
+  ],
+  "nats.TestSetServerPoolTLSURLKeepsState": [
+    "refused_pool_changes_nothing",
+    "user_TLS_config_kept,_scheme_case_ignored,_never_turned_off"
+  ],
+  "test/basic.TestConnectedDomain": [
+    "no_domain_configured"
+  ],
+  "test/basic.TestRemoteAccount": [
+    "named_account",
+    "system_account",
+    "global_account"
+  ],
+  "test/cluster.TestIgnoreDiscoveredServers": [
+    "add_new_servers_to_pool",
+    "ignore_new_servers"
+  ],
+  "test/cluster.TestDiscoveredServerCredentials": [
+    "credentials_in_URL",
+    "credentials_in_options",
+    "token_in_options",
+    "no_credentials",
+    "plain_entry,_credentials_in_URL",
+    "plain_entry,_token_in_URL",
+    "empty_user_info",
+    "user_info_that_does_not_parse",
+    "token_handler",
+    "user_JWT",
+    "entry_listed_again_without_user_info"
+  ],
+  "test/cluster.TestDiscoveredServersFromTLSInfo": [
+    "plaintext",
+    "plaintext_failed_attempt",
+    "TLS_before_2.12",
+    "TLS_2.12",
+    "TLS_2.12_without_INFO_after_PONG",
+    "TLS_2.12_PING_during_the_wait",
+    "TLS_first",
+    "custom_dialer",
+    "dialer_that_does_TLS",
+    "TLS_failed_attempt",
+    "TLS_required_without_TLS_options",
+    "TLS_cluster",
+    "ignore_discovered_servers"
+  ],
+  "test/conn.TestTLSConfigAsksForTLS": [
+    "TLSConfig_without_TLS",
+    "RootCAsCB_without_TLS",
+    "TLSCertCB_without_TLS",
+    "Secure_without_TLS",
+    "Secure_with_a_TLSConfig_without_TLS",
+    "RootCAs_without_TLS",
+    "ClientCert_without_TLS",
+    "ClientTLSConfig_without_TLS",
+    "tls_URL_without_TLS",
+    "in-process_server_without_TLS",
+    "TLS_offered"
+  ],
+  "test/conn.TestReconnectErrHandler": [
+    "with_RetryOnFailedConnect,_MaxReconnects(-1),_no_connection"
+  ],
+  "test/conn.TestConnectHandler": [
+    "with_RetryOnFailedConnect,_connection_established",
+    "with_RetryOnFailedConnect,_connection_failed",
+    "no_RetryOnFailedConnect,_connection_established",
+    "no_RetryOnFailedConnect,_connection_failed",
+    "with_RetryOnFailedConnect,_initial_connection_failed,_reconnect_successful",
+    "with_RetryOnFailedConnect,_initial_connection_successful,_server_restart"
+  ],
+  "test/conn.TestReconnectOnFlusherError": [
+    "enabled",
+    "disabled",
+    "no_reconnect"
+  ],
+  "test/conn.TestPartialWriteReconnects": [
+    "flusher",
+    "publish",
+    "websocket"
+  ],
+  "test/conn.TestConnStatusChangedEvents": [
+    "default_events",
+    "custom_event_only",
+    "do_not_block_on_channel_if_it's_not_used",
+    "unread_events_are_not_lost",
+    "closed_by_the_caller"
+  ],
+  "test/conn.TestRemoveStatusListener": [
+    "with_channel_not_closed",
+    "with_channel_closed",
+    "with_unread_event",
+    "does_not_remove_other_listeners"
+  ],
+  "test/context.TestFlushWithContext": [
+    "flush_on_closed_connection"
+  ],
+  "test/drain.TestDrainSlowSubscriber": [
+    "reconnect=false",
+    "reconnect=true"
+  ],
+  "test/drain.TestDrainConnectionCloseDuringDrain": [
+    "no_requests",
+    "after_request"
+  ],
+  "test/headers.TestMsgHeadersCasePreserving": [
+    "multi_value_header/#00",
+    "multi_value_header/#01",
+    "multi_value_header/#02",
+    "multi_value_header/#03",
+    "multi_value_header/#04",
+    "multi_value_header"
+  ],
+  "test/js.TestJetStreamErrors": [
+    "API_error",
+    "test_non-api_error"
+  ],
+  "test/js.TestJetStreamSubscribe_SkipConsumerLookup": [
+    "use_Bind_to_skip_consumer_lookup_and_create",
+    "use_Durable,_skip_consumer_lookup_but_overwrite_the_consumer",
+    "create_new_consumer_with_Durable,_skip_lookup",
+    "create_new_consumer_with_ConsumerName,_skip_lookup",
+    "create_ephemeral_consumer,_SkipConsumerLookup_has_no_effect",
+    "attempt_to_update_ack_policy_of_existing_consumer"
+  ],
+  "test/js.TestPullSubscribeFetchBatch": [
+    "basic_fetch",
+    "multiple_concurrent_fetches",
+    "deliver_all,_then_consume",
+    "fetch_with_context",
+    "fetch_subset_of_messages",
+    "context_timeout,_no_error",
+    "request_expired",
+    "cancel_context_during_fetch",
+    "remove_durable_consumer_during_fetch",
+    "validation_errors",
+    "close_subscription"
+  ],
+  "test/js.TestPullSubscribeConsumerDeleted": [
+    "delete_consumer",
+    "delete_stream"
+  ],
+  "test/js.TestJetStreamManagement": [
+    "create_stream",
+    "stream_with_given_name_already_exists",
+    "stream_not_found",
+    "stream_info",
+    "create_bad_stream",
+    "bad_stream_info",
+    "stream_update",
+    "create_consumer/with_durable_set",
+    "create_consumer/with_name_set",
+    "create_consumer/with_same_Durable_and_Name_set",
+    "create_consumer/with_name_and_filter_subject",
+    "create_consumer/legacy_ephemeral_consumer_without_name",
+    "create_consumer/legacy_durable_with_jetstream_context_option",
+    "create_consumer/durable_consumer_with_multiple_filter_subjects",
+    "create_consumer/ephemeral_consumer_with_multiple_filter_subjects",
+    "create_consumer/multiple_filter_subjects_errors",
+    "create_consumer/with_invalid_filter_subject",
+    "create_consumer/with_invalid_consumer_name",
+    "create_consumer/consumer_with_given_name_already_exists,_configs_do_not_match",
+    "create_consumer/consumer_with_given_name_already_exists,_configs_are_the_same",
+    "create_consumer/stream_does_not_exist",
+    "create_consumer/params_validation_error",
+    "create_consumer",
+    "consumer_info",
+    "consumer_not_found",
+    "list_streams",
+    "list_consumers",
+    "list_consumer_names",
+    "delete_consumers",
+    "update_consumer",
+    "purge_stream",
+    "list_stream_names",
+    "delete_stream",
+    "fetch_account_info"
+  ],
+  "test/js.TestJetStreamCreateStreamDiscardPolicy": [
+    "with_discard_policy_'new'_and_discard_new_per_subject_set",
+    "with_discard_policy_'new'_and_discard_new_per_subject_not_set",
+    "with_discard_policy_'old'_and_discard_new_per_subject_set",
+    "with_discard_policy_'old'_and_discard_new_per_subject_not_set",
+    "with_discard_policy_'new'_and_discard_new_per_subject_set_and_max_msgs_per_subject_not_set"
+  ],
+  "test/js.TestJetStreamOrderedConsumerDeleteAssets": [
+    "remove_stream,_expect_error",
+    "remove_consumer,_expect_it_to_be_recreated"
+  ],
+  "test/js.TestJetStreamAckTokens": [
+    "valid_token_size_but_not_js_ack",
+    "valid_token_size_but_not_js_ack#01",
+    "invalid_token_size",
+    "invalid_token_size#01",
+    "v1_style",
+    "v2_style_no_domain_with_hash",
+    "v2_style_with_domain_and_hash",
+    "more_than_12_tokens"
+  ],
+  "test/js.TestStreamLister": [
+    "single_page",
+    "multi_page"
+  ],
+  "test/js.TestStreamLister_FilterSubject": [
+    "foo",
+    "bar",
+    "*",
+    ">",
+    "*.A"
+  ],
+  "test/js.TestConsumersLister": [
+    "single_page",
+    "multi_page"
+  ],
+  "test/js.TestAccountInfo": [
+    "server_with_default_values",
+    "server_with_limits_set",
+    "jetstream_not_enabled",
+    "jetstream_not_enabled_for_account"
+  ],
+  "test/js.TestPurgeStream": [
+    "purge_all_messages",
+    "with_filter_subject",
+    "with_sequence",
+    "with_keep",
+    "with_filter_and_sequence",
+    "with_filter_and_keep",
+    "empty_stream_name",
+    "invalid_stream_name",
+    "invalid_request_-_both_sequence_and_keep_provided"
+  ],
+  "test/js.TestStreamInfoDeletedDetails": [
+    "empty_request_body",
+    "with_deleted_details",
+    "with_deleted_details_set_to_false",
+    "empty_stream_name",
+    "invalid_stream_name",
+    "stream_not_found"
+  ],
+  "test/js.TestJetStreamManagement_GetMsg": [
+    "1-node/get_message",
+    "1-node/get_deleted_message",
+    "1-node/get_message_with_headers",
+    "1-node",
+    "3-node/get_message",
+    "3-node/get_deleted_message",
+    "3-node/get_message_with_headers",
+    "3-node"
+  ],
+  "test/js.TestJetStreamSubscribe_DeliverPolicy": [
+    "deliver.all",
+    "deliver.last",
+    "deliver.new",
+    "deliver.starttime",
+    "deliver.startseq"
+  ],
+  "test/js.TestJetStreamSubscribe_AckPolicy": [
+    "ack-none",
+    "ack-all",
+    "ack-explicit",
+    "js_sub_ack",
+    "non_js_sub_ack",
+    "Nak_with_delay",
+    "BackOff_redeliveries"
+  ],
+  "test/js.TestJetStreamSubscribe_AutoAck": [
+    "with_ack_explicit",
+    "with_ack_all",
+    "with_ack_none"
+  ],
+  "test/js.TestJetStream_Unsubscribe": [
+    "consumers_deleted_on_unsubscribe",
+    "not_deleted_on_unsubscribe_if_consumer_created_externally",
+    "consumers_deleted_on_drain",
+    "durable_consumers_deleted_on_drain"
+  ],
+  "test/js.TestJetStream_UnsubscribeCloseDrain": [
+    "conn_drain_deletes_ephemeral_consumers",
+    "conn_close_does_not_delete_any_consumer",
+    "reattached_durables_consumers_cannot_be_deleted_with_unsubscribe"
+  ],
+  "test/js.TestJetStreamSubscribe_FilterSubjects": [
+    "ephemeral_consumer",
+    "durable_consumer"
+  ],
+  "test/js.TestJetStreamSubscribe_ConfigCantChange": [
+    "description",
+    "deliver_policy",
+    "optional_start_sequence",
+    "optional_start_time",
+    "ack_wait",
+    "max_deliver",
+    "replay_policy",
+    "max_waiting",
+    "max_ack_pending",
+    "ack_policy",
+    "rate_limit",
+    "flow_control",
+    "heartbeat",
+    "description_not_set",
+    "deliver_policy_not_set",
+    "optional_start_sequence_not_set",
+    "optional_start_time_not_set",
+    "ack_wait_not_set",
+    "max_deliver_not_set",
+    "replay_policy_not_set",
+    "max_waiting_not_set",
+    "max_ack_pending_not_set",
+    "default_deliver_policy",
+    "default_ack_wait",
+    "default_replay_policy",
+    "default_max_waiting",
+    "default_ack_pending",
+    "policy_changed_from_default",
+    "ack_wait_changed_from_default",
+    "replay_policy_changed_from_default",
+    "max_waiting_changed_from_default",
+    "ack_pending_changed_from_default"
+  ],
+  "test/js.TestJetStreamStreamMirror": [
+    "create_mirrors/consume_from_mirror",
+    "create_mirrors",
+    "consume_from_original_source",
+    "bind_to_non_existing_stream_fails",
+    "bind_to_origin_stream",
+    "get_mirror_info",
+    "create_stream_from_sources/consume_from_sourced_stream",
+    "create_stream_from_sources",
+    "update_stream_with_sources",
+    "bind_to_stream_with_subject_not_in_stream/can_consume_after_stream_update",
+    "bind_to_stream_with_subject_not_in_stream",
+    "create_sourced_stream_with_a_cycle"
+  ],
+  "test/js.TestJetStream_ClusterMultipleSubscribe": [
+    "qsub_n=1_r=1",
+    "psub_n=1_r=1",
+    "psub_n=1_r=1_multi_fetch",
+    "qsub_n=3_r=1",
+    "psub_n=3_r=1",
+    "psub_n=3_r=1_multi_fetch"
+  ],
+  "test/js.TestJetStreamPullSubscribeOptions": [
+    "max_request_batch",
+    "max_request_max_bytes",
+    "max_request_expires",
+    "batch_size",
+    "sub_drain_is_no_op",
+    "fetch_after_unsubscribe",
+    "max_waiting_exceeded",
+    "no_wait"
+  ],
+  "test/js.TestPublishAsyncRetry": [
+    "retry_until_stream_is_ready",
+    "fail_after_max_retries",
+    "no_retries",
+    "invalid_retry_attempts"
+  ],
+  "test/js.TestJetStreamCleanupPublisher": [
+    "cleanup_js_publisher",
+    "cleanup_js_publisher,_cancel_pending_acks",
+    "cleanup_js_publisher_and_reconnect_on_different_goroutines"
+  ],
+  "test/js.TestJetStreamMaxMsgsPerSubject": [
+    "MemoryStore",
+    "FileStore"
+  ],
+  "test/js.TestJetStreamPullSubscribeFetchContext": [
+    "ctx_background",
+    "ctx_canceled",
+    "ctx_timeout",
+    "ctx_with_cancel",
+    "MaxWait_timeout_should_return_nats_error",
+    "Context_timeout_should_return_context_error"
+  ],
+  "test/js.TestJetStreamSubscribeContextCancel": [
+    "cancel_unsubscribes_and_deletes_ephemeral",
+    "unsubscribe_cancels_child_context"
+  ],
+  "test/js.TestJetStreamOrderedConsumerSlowConsumer": [
+    "NoSkippedMessages/Subscribe",
+    "NoSkippedMessages/SubscribeSync",
+    "NoSkippedMessages/ChanSubscribe",
+    "NoSkippedMessages",
+    "HeartbeatRecovery/Subscribe",
+    "HeartbeatRecovery/SubscribeSync",
+    "HeartbeatRecovery/ChanSubscribe",
+    "HeartbeatRecovery"
+  ],
+  "test/js.TestJetStreamOrderedConsumerUnbufferedChan": [
+    "no_reader",
+    "late_reader"
+  ],
+  "test/kv.TestKeyValueWatch": [
+    "default_watcher",
+    "watcher_with_history_included",
+    "watcher_with_updates_only",
+    "invalid_watchers",
+    "filtered_watch_with_no_filters",
+    "stop_watcher_should_not_block",
+    "error_channel_with_select"
+  ],
+  "test/kv.TestKeyValueListKeys": [
+    "error_channel_with_select",
+    "error_check_after_completion"
+  ],
+  "test/kv.TestListKeyValueStores": [
+    "single_page",
+    "multi_page"
+  ],
+  "test/nats_iter.TestSubscribeIterator": [
+    "with_timeout",
+    "timeout_keeps_yielding_only_ErrTimeout",
+    "no_timeout",
+    "permissions_violation",
+    "attempt_iterator_on_async_sub"
+  ],
+  "test/nats_iter.TestQueueSubscribeIterator": [
+    "basic",
+    "permissions_violation",
+    "timeout_does_not_yield_phantom_nil_message"
+  ],
+  "test/norace.TestNoRaceJetStreamPushFlowControlHeartbeats_SubscribeSync": [
+    "idle_heartbeats",
+    "with_context"
+  ],
+  "test/norace.TestNoRaceJetStreamPushFlowControlHeartbeats_ChanSubscribe": [
+    "idle_heartbeats"
+  ],
+  "test/object.TestObjectGetFileReplacesExistingContents": [
+    "size=3",
+    "size=0"
+  ],
+  "test/object.TestObjectWatch": [
+    "default_watcher",
+    "watcher_with_update",
+    "stop_watcher_should_not_block"
+  ],
+  "test/object.TestObjectLinksContext": [
+    "A",
+    "SAME",
+    "CROSS"
+  ],
+  "test/object.TestObjectLinksShowDeleted": [
+    "A",
+    "SAME",
+    "CROSS"
+  ],
+  "test/object.TestObjectList": [
+    "without_deleted_objects",
+    "with_deleted_objects",
+    "with_context"
+  ],
+  "test/object.TestListObjectStores": [
+    "single_page",
+    "multi_page"
+  ],
+  "test/object.TestGetObjectDigestValue": [
+    "digester_test_bytes_000100.txt",
+    "digester_test_bytes_001000.txt",
+    "digester_test_bytes_010000.txt",
+    "digester_test_bytes_100000.txt"
+  ],
+  "test/object.TestDecodeObjectDigest": [
+    "digester_test_bytes_000100.txt",
+    "digester_test_bytes_001000.txt",
+    "digester_test_bytes_010000.txt",
+    "digester_test_bytes_100000.txt"
+  ],
+  "test/reconnect.TestForceReconnectPendingRequest": [
+    "Request",
+    "RequestWithContext"
+  ],
+  "test/reconnect.TestReconnectToServerCallback": [
+    "select_custom_server",
+    "wait_before_reconnect",
+    "server_not_in_pool_fires_error_callback",
+    "nil_server_falls_back_to_default_selection"
+  ],
+  "test/reconnect.TestSetServerPool": [
+    "reconnect_to_server_from_new_pool",
+    "atomic_operation_-_partial_failure_doesn't_modify_pool",
+    "websocket_URLs_rejected_for_non-websocket_connection",
+    "preserves_reconnect_count_for_existing_servers",
+    "server_pool_returns_deep_copy"
+  ],
+  "test/reconnect.TestFailedAttemptInfoNotKept": [
+    "TLS_handshake_fails",
+    "fails_after_the_TLS_handshake",
+    "TLS_handshake_fails,_no_TLS_options"
+  ],
+  "test/sub.TestSubscriptionPendingHeaderBytes": [
+    "async=false/headers_only",
+    "async=false/headers_and_data",
+    "async=false/data_only",
+    "async=true/headers_only",
+    "async=true/headers_and_data",
+    "async=true/data_only"
+  ],
+  "test/sub.TestSubscriptionEvents": [
+    "default_events",
+    "slow_consumer_event_only",
+    "return_closed_channel_if_subscription_is_closed",
+    "return_closed_channel_without_status_if_not_listening_for_closed",
+    "do_not_block_channel_if_it's_not_read"
+  ],
+  "test/sub.TestClosedHandlerOnConnectionClose": [
+    "subscribe",
+    "chan_subscribe",
+    "sync_subscribe"
+  ],
+  "test/sub.TestSubscribeSyncPermissionError": [
+    "PermissionErrOnSubscribe_enabled",
+    "PermissionErrOnSubscribe_disabled"
+  ],
+  "test/ws.TestWSCompression": [
+    "srv_off_cli_off",
+    "srv_off_cli_on",
+    "srv_on_cli_off",
+    "srv_on_cli_on"
+  ],
+  "test/ws.TestWSWithTLS": [
+    "without_compression",
+    "with_compression"
+  ],
+  "test/ws.TestWsWithCustomHeaders": [
+    "Failure_1:_Both_headers_and_handler_present",
+    "Success_1:_Headers_present_as_static_headers",
+    "Success_2:_Header_supplied_through_handler"
+  ],
+  "ws.TestWSProtocolErrors": [
+    "close_with_one_byte_payload",
+    "close_with_one_byte_payload_while_buffering",
+    "close_with_status_999",
+    "close_with_status_999_while_buffering",
+    "close_with_status_1004",
+    "close_with_status_1004_while_buffering",
+    "close_with_status_1005",
+    "close_with_status_1005_while_buffering",
+    "close_with_status_1006",
+    "close_with_status_1006_while_buffering",
+    "close_with_status_1015",
+    "close_with_status_1015_while_buffering",
+    "close_with_status_1016",
+    "close_with_status_1016_while_buffering",
+    "close_with_status_2999",
+    "close_with_status_2999_while_buffering",
+    "close_with_status_5000",
+    "close_with_status_5000_while_buffering",
+    "close_with_invalid_status_and_body",
+    "close_with_invalid_status_and_body_while_buffering",
+    "compressed_frame_without_negotiated_compression",
+    "compressed_frame_without_negotiated_compression_while_buffering",
+    "close_with_status_1000",
+    "close_with_status_1000_while_buffering",
+    "close_with_status_3000",
+    "close_with_status_3000_while_buffering",
+    "close_with_status_4999",
+    "close_with_status_4999_while_buffering"
+  ],
+  "ws.TestWSNoMixingScheme": [
+    "Options",
+    "Options#01",
+    "Options#02",
+    "Options#03",
+    "Options#04",
+    "Options#05",
+    "Connect",
+    "Connect#01",
+    "Connect#02",
+    "Connect#03",
+    "Connect#04",
+    "Connect#05",
+    "Connect#06",
+    "Connect#07",
+    "Connect#08",
+    "Connect#09",
+    "Connect#10"
+  ],
+  "ws.TestWSCompressionWithEmptyFrames": [
+    "only",
+    "first",
+    "middle",
+    "last"
+  ],
+  "ws.TestWSProxyPath": [
+    "without_slash",
+    "with_slash"
+  ],
+  "ws.TestWSURLPath": [
+    "with_path",
+    "with_nested_path",
+    "with_query_params",
+    "query_only",
+    "encoded_query_value",
+    "trailing_slash_with_query",
+    "proxy_path_overrides_url_path",
+    "proxy_path_preserves_query_params"
+  ]
+}

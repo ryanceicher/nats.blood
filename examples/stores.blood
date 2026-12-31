@@ -1,0 +1,22 @@
+namespace sample
+
+priv fn stores(opts: nats.Options) -> str needs { nats.Network } fails { nats.Error } {
+    nats.with_client(opts) { c =>
+        let js = nats.JetStream {}
+        let name = unique_name()?
+        let kv = js.create_key_value(mut c, nats.KeyValueConfig { bucket: name.clone(), storage: .Memory })?
+        errdefer { let _ = try js.delete_key_value(mut c, name) }
+        let objects = js.create_object_store(mut c, nats.ObjectStoreConfig { bucket: name.clone(), storage: .Memory })?
+        errdefer { let _ = try js.delete_object_store(mut c, name) }
+
+        let revision = kv.create(mut c, "order.42", "queued")?
+        let _ = objects.put_bytes(mut c, "receipt.txt", "order 42")?
+        // Compare and set. A concurrent update would fail with Conflict.
+        let _ = kv.update(mut c, "order.42", "paid", revision)?
+        let receipt = objects.get_string(mut c, "receipt.txt")?
+        let status = kv.get(mut c, "order.42")?.text()?
+        js.delete_object_store(mut c, name)?
+        js.delete_key_value(mut c, name)?
+        "$receipt is $status"
+    }?
+}

@@ -1,0 +1,46 @@
+namespace nats
+
+// A confirmed consumer deletion can overtake the server's registration of
+// a pull. In that case no 409 is generated for the outstanding request.
+// Associate only live delivery SIDs, scoped by the JetStream API prefix.
+priv struct ConsumerRoute {
+    prefix: str,
+    key: Consumer,
+    // A reusable reply subject has one outstanding reader at a time.
+    wildcard: bool = false,
+    active: str = "",
+    credit: Option<std.Box<PriorityCredit>> = .None,
+}
+
+priv fn track_consumer(mut c: Client, sid: u64, js: JetStream, key: Consumer) {
+    if c.subs.contains(sid) {
+        c.consumer_routes.insert(sid, ConsumerRoute { prefix: js.prefix.clone(), key: key.clone() })
+    }
+}
+
+priv fn consumer_deleted(mut c: Client, js: JetStream, key: Consumer) {
+    for sid in c.consumer_routes.keys_view() {
+        let .Some(route) = c.consumer_routes.get_view(sid) else { continue }
+        if route.prefix != js.prefix || route.key != key { continue }
+        if (try c.subs.index_of(sid)) is .Ok(i) {
+            let all = c.subs.values_view_mut()
+            if !all[i].push { all[i].consumer_deleted = true }
+        }
+    }
+}
+
+/// Look up the consumer for a live push or pull delivery SID. A normal
+/// subscription has no JetStream consumer, even on a stream subject.
+pub fn JetStream.subscription_consumer_info(js: JetStream, mut c: Client, sid: u64)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    let .Some(sub) = c.subs.get_view(sid) else { fail no_subscription() }
+    if sub.consumer_deleted { fail deleted_consumer() }
+    let .Some(route) = c.consumer_routes.get_view(sid) else { fail invalid("not a JetStream subscription") }
+    if route.prefix != js.prefix { fail invalid("subscription belongs to another JetStream domain") }
+    let key = route.key.clone()
+    js.consumer_info(mut c, key)?
+}
+
+priv fn deleted_consumer() -> Error {
+    Error { kind: .Deleted, code: 409, reason: "Consumer Deleted" }
+}

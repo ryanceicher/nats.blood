@@ -1,0 +1,102 @@
+namespace nats
+
+test "stream config matches JetStream wire spelling and defaults" {
+    let source = StreamConfig {
+        name: "q", subjects: ["jobs.*"], storage: .Memory,
+        retention: .WorkQueue, discard: .New, compression: .S2,
+    }
+    let json = std.json.encode(source)
+    let fields = std.json.Cursor.new(json)
+    assert fields.field("retention")?.as_str()? == "workqueue"
+    assert fields.field("storage")?.as_str()? == "memory"
+    assert fields.field("discard")?.as_str()? == "new"
+    assert fields.field("compression")?.as_str()? == "s2"
+    assert fields.opt_field("mirror")?.is_none()
+    assert fields.opt_field("allow_batched")?.is_none()
+    let cfg: StreamConfig = std.json.decode("{\"name\":\"x\",\"future\":22}")?
+    assert cfg.storage == .File
+    assert cfg.max_bytes == -1
+}
+
+test "JetStream API retains code and err_code" {
+    let result = try inspect_api("{\"error\":{\"description\":\"stale\",\"code\":400,\"err_code\":10071}}")
+    assert result is .Err(Error { kind: .Conflict, code: 400, err_code: 10071, .. })
+    assert JetStream.domain("west")?.prefix == r"$JS.west.API"
+    for name in ["", "foo.bar", "foo\nbar", "/", ">", "*", "\\"] {
+        let bad = try valid_name(name)
+        assert bad.is_err()
+    }
+}
+
+
+test "error wins when the reply also contains an acknowledgment" {
+    let m = Message.new("a", r#"{"error":{"code":400,"err_code":10071,"description":"stale"},"stream":"S","seq":0}"#)
+    let failed = try parse_ack(m)
+    assert failed is .Err(Error { kind: .Conflict, err_code: 10071, .. })
+}
+
+test "publish window template preserves special fields, errors and other streams" {
+    let cache = AckTemplate {}
+    let first = Message.new("a", r#"{"stream":"X","seq":1}"#)
+    assert window_ack(mut cache, first)?.seq == 1
+    assert cache.prefix == r#"{"stream":"X","seq":"#
+    let last = Message.new("a", r#"{"stream":"X","seq":18446744073709551615}"#)
+    assert window_ack(mut cache, last)?.seq == std.u64.MAX
+    let duplicate = Message.new("a", r#"{"stream":"X","seq":1,"duplicate":true}"#)
+    assert window_ack(mut cache, duplicate)?.duplicate
+    let failed = Message.new("a", r#"{"stream":"X","seq":1,"error":{"code":400}}"#)
+    assert (try window_ack(mut cache, failed)) is .Err(Error { code: 400, .. })
+    let other = Message.new("a", r#"{"stream":"Y","seq":2}"#)
+    assert window_ack(mut cache, other)?.stream == "Y"
+    let malformed = Message.new("a", r#"{"stream":"X","seq":12Q}"#)
+    assert (try window_ack(mut cache, malformed)).is_err()
+    first.headers.status = 403
+    assert (try window_ack(mut cache, first)) is .Err(Error { code: 403, .. })
+}
+
+test "cluster placement state and traffic account" {
+    let raw = r#"{"leader":"one","system_account":true,"traffic_account":"SYS","replicas":[{"name":"two","peer":"id","current":true}],"desired":{"created":"2026-12-01T00:00:00Z","origin":{"replicas":1},"status":{"description":"moving","type":"membership"}}}"#
+    let info: ClusterInfo = std.json.decode(raw)?
+    assert info.traffic_account == "SYS"
+    assert info.replicas[0].current
+    let .Some(desired) = info.desired else { assert false; return }
+    let .Some(status) = desired.status else { assert false; return }
+    assert status.kind == "membership"
+}
+
+test "JetStream API checks the whole object before accepting an outcome" {
+    inspect_api(" \r\n{\"ok\":true,\"error\":null} \n")?
+    for text in [
+        "{} {}", r#"{"error":null,"error":{"code":404}}"#,
+        r#"{"error":{"code":404},"err\u006fr":null}"#,
+        r#"{"error":{"code":404}}junk"#, r#"{"error":null,"more":[1,]}"#, "[]",
+    ] {
+        let result = try inspect_api(text)
+        assert result is .Err(Error { kind: .Protocol, .. })
+    }
+    let missing = try inspect_api(r#"{"err\u006fr":{"code":404,"err_code":10059}}"#)
+    assert missing is .Err(Error { kind: .NotFound, err_code: 10059, .. })
+}
+
+test "ambiguous JetStream acknowledgment cannot hide a server error" {
+    for raw in [
+        r#"{"stream":"S","seq":12,"error":{"code":400},"error":null}"#,
+        r#"{"stream":"S","seq":12,"error":null,"error":{"code":400}}"#,
+        r#"{"stream":"S","seq":12}{"error":{"code":400}}"#,
+    ] {
+        let result = try parse_ack(Message.new("a", raw))
+        assert result.is_err()
+    }
+}
+
+test "publish budgets include generated headers and replacement values" {
+    let opts = PublishOptions { msg_id: "fresh", expected_last_subject_seq: .Some(999) }
+    opts.headers.add("Nats-Msg-Id", "old")?
+    opts.headers.add("Trace", "blue")?
+    let wire = publication_headers(opts)?.encode()?.len()
+    assert opts.max_body_size(wire + 17)? == 17
+    assert opts.headers.get("Nats-Msg-Id") == "old"
+    assert (try opts.max_body_size(wire - 1)) is .Err(Error { kind: .MaxPayload, .. })
+    opts.rollup = "unknown"
+    assert (try opts.max_body_size(1024)) is .Err(Error { kind: .Invalid, .. })
+}

@@ -1,0 +1,258 @@
+namespace nats
+
+@derive(Eq)
+pub struct Header {
+    name: str,
+    value: str,
+}
+
+/// Original case, insertion order and duplicate values are preserved. Status
+/// and description come from the first line of a NATS/1.0 header block.
+@derive(Eq)
+pub struct Headers {
+    fields: Vec<Header> = [],
+    /// Emit an empty NATS/1.0 header block instead of a plain PUB.
+    explicit: bool = false,
+    /// Three-digit NATS/1.0 status code, or zero for application data.
+    status: u16 = 0,
+    description: str = "",
+}
+
+pub fn Headers.is_empty(h: Headers) -> bool {
+    !h.explicit && h.fields.is_empty() && h.status == 0 && h.description.is_empty()
+}
+
+pub fn Headers.get(h: Headers, name: str) -> str {
+    for field in h.fields {
+        if field.name == name { return field.value.clone() }
+    }
+    if name == "Status" && h.status != 0 { return "${h.status}" }
+    if name == "Description" { return h.description.clone() }
+    ""
+}
+
+/// The final value for a repeated field. Direct GET appends its metadata
+/// after user fields, which may have the same name.
+pub fn Headers.last(h: Headers, name: str) -> str {
+    let n = h.fields.len()
+    while n > 0 {
+        n -= 1
+        if h.fields[n].name == name { return h.fields[n].value.clone() }
+    }
+    if name == "Status" && h.status != 0 { return "${h.status}" }
+    if name == "Description" { return h.description.clone() }
+    ""
+}
+
+pub fn Headers.values(h: Headers, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for field in h.fields {
+        if field.name == name { found.push(field.value.clone()) }
+    }
+    if name == "Status" && h.status != 0 { found.push("${h.status}") }
+    if name == "Description" && !h.description.is_empty() { found.push(h.description.clone()) }
+    found
+}
+
+priv fn check_header_name(name: str) fails { Error } {
+    if name.is_empty() { fail invalid("empty NATS header name") }
+    let raw: [u8] = name
+    for b in raw {
+        if b <= 32 || b >= 127 || b == ':' { fail invalid("invalid NATS header name") }
+    }
+}
+
+// C0 except horizontal tab, plus DEL. A low nibble of 9 only
+// rejects 0x19, while 0x0f, 0x1f and 0x7f share the final entry.
+priv const VALUE_LO: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 3, 3, 3, 3, 7]
+priv const VALUE_HI: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]
+
+priv fn valid_header_value(bytes: [u8]) -> bool {
+    std.bytes.find_stop_nibble(bytes, 0, bytes.len(), VALUE_LO, VALUE_HI) == bytes.len()
+}
+
+priv fn check_header(name: str, value: str) fails { Error } {
+    check_header_name(name)?
+    if !valid_header_value(value) { fail invalid("invalid NATS header value") }
+}
+
+pub fn Headers.add(mut h: Headers, name: str, value: str) fails { Error } {
+    check_header(name, value)?
+    h.fields.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn Headers.remove(mut h: Headers, name: str) {
+    h.fields.retain { field => field.name != name }
+    if name == "Status" { h.status = 0; h.description = "" }
+    if name == "Description" { h.description = "" }
+}
+
+pub fn Headers.set(mut h: Headers, name: str, value: str) fails { Error } {
+    check_header(name, value)?
+    h.remove(name)
+    h.fields.push(Header { name: name.clone(), value: value.clone() })
+}
+
+priv fn checked_header_size(h: Headers) -> u64 fails { Error } {
+    let length = h.wire_size()
+    if length > MAX_HEADER { fail Error { kind: .MaxPayload, reason: "NATS header block too large" } }
+    if h.status != 0 && (h.status < 100 || h.status > 999) { fail invalid("invalid NATS status code") }
+    if !h.description.is_empty() {
+        if h.status == 0 { fail invalid("status description requires a status code") }
+        check_header("Description", h.description)?
+    }
+    for field in h.fields { check_header_name(field.name)? }
+    length
+}
+
+// The Go header writer flattens each line break in a supplied field
+// to one space. Preserve the length and every other octet. Header names,
+// status descriptions, set() and add() still reject embedded newlines.
+priv fn write_header_value(mut out: std.bytes.Bytes, value: str) {
+    let bytes: [u8] = value
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte2(bytes, start, bytes.len(), '\r', '\n')
+        out.push_bytes(bytes[start..end])
+        if end == bytes.len() { return }
+        out.push_byte(' ')
+        start = end + 1
+    }
+}
+
+/// Encode an HPUB header block. Raw field values cannot add extra lines.
+pub fn Headers.encode(h: Headers) -> std.bytes.Bytes fails { Error } {
+    let length = checked_header_size(h)?
+    let out = std.bytes.Bytes.with_capacity(std.num.max(12u64, length))
+    append_header_block(mut out, h)
+    out
+}
+
+// Validate the complete block before touching either connection buffer.
+// Once a control line has been appended, encoding can no longer fail.
+priv fn append_header_block(mut out: std.bytes.Bytes, h: Headers) {
+    out.push_str("NATS/1.0")
+    if h.status != 0 {
+        out.push_byte(' ')
+        out.push_u64(h.status.to_u64())
+    }
+    if !h.description.is_empty() {
+        out.push_byte(' ')
+        out.push_str(h.description)
+    }
+    out.push_str("\r\n")
+    for field in h.fields {
+        out.push_str(field.name)
+        out.push_str(": ")
+        write_header_value(mut out, field.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+}
+
+priv fn header_text(bytes: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(bytes) catch { _ => fail Error { reason: "invalid UTF-8 in header" } }
+}
+
+priv fn wire_header_value(raw: [u8]) -> str fails { Error } {
+    // Check first so trimming cannot hide an extra carriage return.
+    if !valid_header_value(raw) { fail Error { reason: "invalid NATS header value" } }
+    header_text(std.bytes.trim_ascii(raw))?
+}
+
+priv fn parse_status(mut h: Headers, line: [u8]) fails { Error } {
+    if line.len() < 8 || !std.bytes.eq(line[0..8], "NATS/1.0") {
+        fail Error { reason: "invalid NATS header version" }
+    }
+    if line.len() == 8 { return }
+    if line[8] != ' ' && line[8] != '\t' { fail Error { reason: "invalid NATS header version" } }
+    let start = 9u64
+    while start < line.len() && (line[start] == ' ' || line[start] == '\t') { start += 1 }
+    if line.len() - start < 3 { fail Error { reason: "short status code" } }
+    h.status = decimal(line[start..start + 3])?.to_u16()
+    start += 3
+    if h.status < 100 || (start < line.len() && line[start] != ' ' && line[start] != '\t') {
+        fail Error { reason: "invalid status code" }
+    }
+    if start < line.len() { h.description = wire_header_value(line[start..line.len()])? }
+}
+
+/// Decode a complete NATS/1.0 block (up to 1 MiB). Malformed fields are
+/// protocol errors. Field names retain their original case and order.
+pub fn decode_headers(raw: [u8]) -> Headers fails { Error } {
+    if raw.len() > MAX_HEADER { fail Error { kind: .MaxPayload, reason: "NATS header block too large" } }
+    let h = Headers {}
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let end = std.bytes.find_byte(raw, pos, raw.len(), '\n')
+        if end == raw.len() || end == pos || raw[end - 1] != '\r' {
+            fail Error { reason: "unterminated NATS header" }
+        }
+        let line = raw[pos..end - 1]
+        if pos == 0 {
+            parse_status(mut h, line)?
+        } else if line.len() == 0 {
+            if end + 1 != raw.len() { fail Error { reason: "extra bytes after header terminator" } }
+            if h.is_empty() { h.explicit = true }
+            return h
+        } else if line[0] == ' ' || line[0] == '\t' {
+            if h.fields.is_empty() { fail Error { reason: "header continuation without field" } }
+            let value = wire_header_value(line)?
+            let last = h.fields.len() - 1
+            h.fields[last].value.push(" ")
+            h.fields[last].value.push(value)
+        } else {
+            let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+            if colon == line.len() { fail Error { reason: "header missing colon" } }
+            let name = header_text(line[0..colon])?
+            check_header_name(name) catch { e => fail Error { reason: e.reason } }
+            let value = wire_header_value(line[colon + 1..line.len()])?
+            h.fields.push(Header { name, value })
+        }
+        pos = end + 1
+    }
+    fail Error { reason: "missing header terminator" }
+}
+
+/// Encoded header length for HPUB. Empty headers use PUB and contribute zero.
+/// Validity is checked separately when the message is sent.
+pub fn Headers.wire_size(headers: Headers) -> u64 {
+    if headers.is_empty() { return 0 }
+    let size = 12 + headers.description.len()
+    if headers.status != 0 { size += 4 }
+    if !headers.description.is_empty() { size += 1 }
+    for field in headers.fields { size += field.name.len() + field.value.len() + 4 }
+    size
+}
+
+/// Maximum data bytes after encoding the headers. Pass max_payload(c)
+/// or a SharedClient snapshot's max_payload. Recheck after reconnect.
+/// A zero result permits an empty body. An oversized header block fails.
+pub fn Headers.max_body_size(h: Headers, payload_limit: u64) -> u64 fails { Error } {
+    let limit = std.num.min(payload_limit, MAX_DATA)
+    if h.is_empty() { return limit }
+    let bytes = checked_header_size(h)?
+    if bytes > limit { fail Error { kind: .MaxPayload, reason: "headers exceed maximum payload" } }
+    limit - bytes
+}
+
+// Values for the same name are ordered. Interleaving different names is
+// immaterial. Store indexes into b instead of copying its header values.
+priv fn equivalent_headers(a: Headers, b: Headers) -> bool {
+    if a == b { return true }
+    let n = b.fields.len()
+    if a.status != b.status || a.description != b.description || a.fields.len() != n { return false }
+    let head: Map<str, u64> = Map.new()
+    let next: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let name = b.fields[n - 1 - i].name
+        next.push(head.get_cloned(name) ?? n)
+        head.insert(name.clone(), i)
+    }
+    for field in a.fields {
+        let .Some(i) = head.get_cloned(field.name) else { return false }
+        if i >= n || b.fields[n - 1 - i].value != field.value { return false }
+        head.insert(field.name.clone(), next[i])
+    }
+    true
+}

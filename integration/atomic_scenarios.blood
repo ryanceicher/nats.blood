@@ -1,0 +1,59 @@
+namespace verify
+
+priv fn staged_batch(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let b = js.begin_atomic(mut c, "ATOMIC")?
+    defer nats.release_atomic(move b)
+    b.append(mut c, "events.a", "1", nats.PublishOptions { msg_id: "one" })?
+    b.append(mut c, "events.b", "2", nats.PublishOptions { msg_id: "two" })?
+    expect(js.stream_info(mut c, "ATOMIC")?.state.messages == 0, "uncommitted batch visible")?
+    let ack = b.commit(mut c)?
+    expect(ack.count == 2 && ack.batch == b.id() && ack.seq == 2, "commit marker stored")?
+    expect(b.closed() && b.count() == 2, "batch status")?
+    let twice = try b.commit(mut c)
+    expect(twice is .Err(nats.Error { kind: .Closed, .. }), "double commit")?
+}
+
+priv fn rejected_batch(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let b = js.begin_atomic(mut c, "ATOMIC")?
+    defer nats.release_atomic(move b)
+    b.append(mut c, "events.a", "ignored", nats.PublishOptions {})?
+    let bad = try b.commit_with(mut c, "events.b", "conflict", nats.PublishOptions { expected_last_seq: .Some(99) })
+    expect(bad.is_err() && b.closed(), "stale expected sequence accepted")?
+    expect(js.stream_info(mut c, "ATOMIC")?.state.messages == 2, "partial transaction")?
+    expect(js.get_last_msg(mut c, "ATOMIC", "events.a")?.text()? == "1", "partial batch overwritten")?
+}
+
+priv fn scenario_atomic(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let cfg = nats.StreamConfig { name: "ATOMIC", storage: .Memory, subjects: ["events.*"] }
+    let _ = js.create_stream(mut c, cfg)?
+    let one = [nats.Message.new("events.a", "test")]
+    let unsupported = try js.publish_atomic(mut c, "ATOMIC", one)
+    expect(unsupported is .Err(nats.Error { kind: .Unsupported, .. }), "batch disabled")?
+    cfg.allow_atomic = true
+    let _ = js.update_stream(mut c, cfg)?
+    staged_batch(js, mut c)?
+    rejected_batch(js, mut c)?
+    let msgs: Vec<nats.Message> = []
+    for i in 0..100 {
+        let m = nats.Message.new("events.$i", "$i")
+        m.headers.set("Index", "$i")?
+        msgs.push(m)
+    }
+    let ack = js.publish_atomic(mut c, "ATOMIC", msgs)?
+    expect(ack.count == 100 && ack.seq == 102, "pipelined commit")?
+    for i in 0..100 {
+        let stored = js.get_msg(mut c, "ATOMIC", i + 3)?
+        expect(stored.text()? == "$i" && stored.headers.get("Index") == "$i", "batch message mismatch")?
+    }
+    let last = js.publish_atomic(mut c, "ATOMIC", one)?
+    expect(last.count == 1 && last.seq == 103, "single commit")?
+    let invalid_subjects = [nats.Message.new("events.a", "ok"), nats.Message.new("other", "bad")]
+    let invalid = try js.publish_atomic(mut c, "ATOMIC", invalid_subjects)
+    expect(invalid.is_err(), "accepted stream mismatch")?
+    let duplicate = nats.Message.new("events.x", "dup")
+    duplicate.headers.set("Nats-Msg-Id", "one")?
+    let bad = [nats.Message.new("events.b", "3"), duplicate]
+    let result = try js.publish_atomic(mut c, "ATOMIC", bad)
+    expect(result.is_err() && js.stream_info(mut c, "ATOMIC")?.state.messages == 103, "batch duplicate escaped")?
+}
+

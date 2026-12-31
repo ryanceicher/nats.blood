@@ -1,0 +1,107 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/js.TestStreamLister js
+priv fn legacy_stream_list() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    for i in 0..1025 {
+        let _ = js.create_stream(mut c, StreamConfig { name: "stream_$i" })?
+        if i != 4 && i != 1024 { continue }
+        let expected = i + 1
+        check(list_size(js, mut c, true, "")? == expected, "stream names at $expected")?
+        check(list_size(js, mut c, false, "")? == expected, "stream iterator at $expected")?
+        check(js.list_streams(mut c, "")?.len() == expected, "stream infos at $expected")?
+        row_ok(if i == 4 { 0 } else { 1 })
+    }
+}
+
+// @go test/js.TestConsumersLister js
+priv fn legacy_consumer_list() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "foo", max_consumers: 2000 })?
+    for i in 0..1025 {
+        let _ = js.create_consumer(mut c, "foo", ConsumerConfig { durable_name: "cons_$i", ack_policy: .Explicit })?
+        if i != 4 && i != 1024 { continue }
+        let expected = i + 1
+        check(js.consumer_names(mut c, "foo")?.len() == expected, "consumer names at $expected")?
+        let infos = js.iter_consumers("foo")?
+        let n = 0u64
+        while infos.next(mut c)?.is_some() { n += 1 }
+        check(n == expected, "consumer iterator at $expected")?
+        check(js.list_consumers(mut c, "foo")?.len() == expected, "consumer infos at $expected")?
+        row_ok(if i == 4 { 0 } else { 1 })
+    }
+}
+
+// @go test/js.TestStreamLister_FilterSubject js
+priv fn legacy_stream_filters() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let subjects: Vec<Vec<str>> = [["foo"], ["bar"], ["foo.*", "bar.*"], ["foo-1.A"], ["foo.A.bar.B"], ["foo.C.bar.D.E"]]
+    for i in 0..subjects.len() {
+        let _ = js.create_stream(mut c, StreamConfig { name: "s${i + 1}", subjects: subjects[i].clone() })?
+    }
+    let filters = ["foo", "bar", "*", ">", "*.A"]
+    let expected: Vec<Vec<str>> = [["s1"], ["s2"], ["s1", "s2"], ["s1", "s2", "s3", "s4", "s5", "s6"], ["s3", "s4"]]
+    for i in 0..filters.len() {
+        let names = js.stream_names(mut c, filters[i])?
+        check(std.json.encode(names) == std.json.encode(expected[i]), "names for ${filters[i]} in order")?
+        let actual: Vec<str> = []
+        for info in js.list_streams(mut c, filters[i])? { actual.push(info.config.name.clone()) }
+        check(std.json.encode(actual) == std.json.encode(expected[i]), "stream infos for ${filters[i]} in order")?
+        row_ok(i)
+    }
+}
+
+// @go test/js.TestStreamInfoSubjectInfo js
+priv fn legacy_filter_counts() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "foo.*")?
+    for subject in ["foo.A", "foo.B"] { let _ = s.js.publish(mut c, subject, "")? }
+    let state = s.js.stream_details(mut c, "foo", "foo.A", false)?.state
+    check(state.num_subjects == 2 && state.subjects.len() == 1 && (state.subjects.get("foo.A") ?? 0) == 1,
+          "total count and filtered subject details")?
+}
+
+// @go test/js.TestJetStreamStreamInfoWithSubjectDetails js
+priv fn legacy_subject_pages() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "test.*")?
+    let payload = repeated("\0", 10)
+    for i in 0..100001 { let _ = s.js.publish(mut c, "test.$i", payload)? }
+    let n = s.js.stream_details(mut c, "TEST", ">", false)?.state.subjects.len()
+    check(n == 100001, "paged details for $n of 100001 subjects")?
+    check(s.js.stream_info(mut c, "TEST")?.state.subjects.is_empty(), "leaked subject details on subsequent request")?
+}
+
+// @go test/js.TestStreamInfoDeletedDetails js
+priv fn legacy_deleted_details() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "foo.A")?
+    for message in ["one", "two", "three", "four"] { let _ = s.js.publish(mut c, "foo.A", message)? }
+    s.delete_msg(mut c, 2)?
+    s.delete_msg(mut c, 4)?
+    for i in 0..3 {
+        let info = if i == 0 { s.js.stream_info(mut c, "foo")? }
+                   else { s.js.stream_details(mut c, "foo", "", i == 1)? }
+        let deleted = info.state.deleted
+        check(info.config.name == "foo" && info.state.num_deleted == 2, "stream name or deletion count")?
+        if i == 1 { check(deleted.len() == 2 && deleted[0] == 2 && deleted[1] == 4, "deleted sequences")? }
+        else { check(deleted.is_empty(), "unexpected deleted sequences")? }
+        row_ok(i)
+    }
+    for name in ["", "bad.stream.name"] {
+        want_error(try s.js.stream_info(mut c, name), .Invalid)?
+        row_ok(if name.is_empty() { 3 } else { 4 })
+    }
+    expect_missing(try s.js.stream_info(mut c, "bar"))?
+    row_ok(5)
+}

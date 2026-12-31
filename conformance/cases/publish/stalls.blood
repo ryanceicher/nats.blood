@@ -1,0 +1,117 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn waiting_publish(q: PublishQueue, started: std.sync.Atomic<u64>, cap: u64, delay: u64)
+    needs { std.sys.Clock } fails { Error } {
+    let _ = started.fetch_add(1, .AcqRel)
+    let f = q.publish_wait("FOO.A", "hello", PublishOptions {}, delay)?
+    release_pub_ack(move f)
+    check(q.pending() <= cap, "exceeded pending limit")?
+}
+
+priv fn stall_waiters(q: PublishQueue, started: std.sync.Atomic<u64>, cap: u64, count: u64)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let jobs: Vec<u64> = []
+    for i in 0..count { jobs.push(i) }
+    let errors = std.tasks.par_map(jobs) { _ => try waiting_publish(q, started, cap, if count == 1 { 1000 } else { 5000 }) }
+    for r in errors { if r is .Err(e) { fail e.clone() } }
+}
+
+priv fn exercise_stall(bus: SharedClient, q: PublishQueue, sid: u64, cap: u64, count: u64)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let response = r#"{"stream":"foo","seq":1}"#
+    let held: Vec<Message> = []
+    for _ in 0..cap {
+        let f = q.publish("FOO.A", "hello")?
+        release_pub_ack(move f)
+        held.push(bus.next_for(sid, 1000)?)
+    }
+    let started = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move started) }
+    scope {
+        let waiting = fork { stall_waiters(q, started, cap, count)? }
+        let exercise = try {
+            expect_count(started, count, 2000)?
+            want_error(try bus.next_for(sid, if count == 1 { 20 } else { 100 }), .Timeout)?
+            check(q.pending() == cap, "stalled producers consumed extra pending slots")?
+            let until = deadline_ms(if count == 1 { 200 } else { 5000 })
+            for m in held { bus.respond(m, response)? }
+            for _ in 0..count {
+                let m = bus.next_for(sid, 2000)?
+                check(q.pending() <= cap, "pending count exceeded during recovery")?
+                bus.respond(m, response)?
+            }
+            check(std.sys.Clock.now() < until, "stalled publishers took too long to resume")?
+        }
+        if exercise.is_err() { q.stop() }
+        let r = std.tasks.Task.join(move waiting)
+        joined(move exercise)?
+        joined(move r)?
+    }
+}
+
+priv fn unblock_producers(bus: SharedClient, cap: u64, count: u64)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("FOO.A")?
+    defer { let _ = try bus.unsubscribe(sid) }
+    bus.flush()?
+    let q = JetStream { max_pending: cap, ack_timeout_ms: .Some(10000) }.publish_queue()?
+    defer release_publish_queue(move q)
+    let log = with_observer(bus, q, false) { try exercise_stall(bus, q, sid, cap, count) }?
+    check(log.len() == count + cap && q.pending_bytes() == 0, "lost publication receipts")?
+    for r in log { if r.value is .Err(e) { fail e.clone() } }
+}
+
+// As in clearPAF, remove one registration locally. There is no broker
+// acknowledgement to wake the waiting producer.
+priv fn clear_registration(q: PublishQueue) fails { Error } {
+    let item = q.commands.try_recv()
+    let .Ok(entry) = move item else { fail invalid("missing registered publication") }
+    failed_submission(q, move entry, caller_cancelled()) { _ => }
+}
+
+priv fn stalled_on_registration() needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let q = JetStream { max_pending: 1 }.publish_queue()?
+    defer release_publish_queue(move q)
+    let first = q.publish_wait("FOO.A", "hello", PublishOptions {}, 1000)?
+    defer release_pub_ack(move first)
+    let started = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move started) }
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    scope {
+        let second = fork {
+            waiting_publish(q, started, 1, 1000)?
+            done.notify_all()
+        }
+        let cleared = try {
+            expect_count(started, 1, 1000)?
+            wait_ms(20)?
+            check(!done.is_set() && q.pending() == 1 && !first.ready(), "did not stall on held future")?
+            clear_registration(q)?
+            check(done.wait_timeout(200000000), "stalled producer not released by clear")?
+            want_error(try first.wait_ack(100), .Cancelled)?
+        }
+        if cleared.is_err() { q.stop() }
+        let result = std.tasks.Task.join(move second)
+        joined(move cleared)?
+        joined(move result)?
+        check(q.pending() == 1, "replacement not registered")?
+    }
+}
+
+// @go jetstream/publish.TestRegisterPAFUnstallOnClear core
+priv fn js_unstall_on_clear() needs { TestHost } fails { Error } {
+    stalled_on_registration()?
+    with_shared(opts()?, SharedOptions {}) { bus => unblock_producers(bus, 1, 1)? }?
+}
+
+// @go jetstream/test/publish.TestPublishAsyncConcurrentPendingRecovery core
+priv fn js_concurrent_pending_recovery() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let issues = ""
+        go_row(mut issues, 0, try unblock_producers(bus, 1, 16))
+        go_row(mut issues, 1, try unblock_producers(bus, 5, 16))
+        check(issues.is_empty(), issues)?
+    }?
+}

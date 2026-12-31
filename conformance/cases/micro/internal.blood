@@ -1,0 +1,168 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn exercise_callback_queue(bus: SharedClient, log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    provide { TestHooks(log) } {
+        let s = bus.add_service(test_service_config())?
+        let pool = s.into_pool()
+        defer release_service_pool(bus, move pool)
+        let sid = pool.add_endpoint(bus, default_endpoint("work"))?
+        let observer = pool.observe_with_capacity(bus, 100)?
+        defer release_service_observer(move observer)
+        bus.set_service_error_notifications(false)
+        check(!dispatch_service_overflow(bus.listeners, pool.anchor.sid, sid, "disabled"), "disabled callback fired")?
+        bus.set_service_error_notifications(true)
+        for _ in 0..100 {
+            check(dispatch_service_overflow(bus.listeners, pool.anchor.sid, sid, "overflow"), "missed enqueue")?
+        }
+        observer.stop()
+        check(failed_count(log) == 0, "hook executed before dispatcher ran")?
+        observer.run(pool, bus)?
+        check(failed_count(log) == 100 && pool.stats().endpoints[0].num_errors == 100, "lost accepted service callbacks")?
+        for _ in 0..200 {
+            check(!dispatch_service_overflow(bus.listeners, pool.anchor.sid, sid, "late"), "accepted after stop")?
+        }
+        observer.run(pool, bus)?
+        check(failed_count(log) == 100, "delivered late callback")?
+        observer.stop()
+    }
+}
+
+// @go micro/service_internal.TestAsyncCallbacksHandlerClose core
+priv fn callback_queue_close() needs { TestHost } fails { Error } {
+    let log = std.sync.Mutex.new(HookRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    with_shared(opts()?, SharedOptions {}) { bus => exercise_callback_queue(bus, log)? }?
+    let listeners = new_listeners()
+    defer release_listeners(move listeners)
+    let q = add_listener(listeners, EventFilter { capacity: 100 })?
+    defer release_listener(move q)
+    for _ in 0..100 { broadcast(listeners, Event { kind: .ServerError }) }
+    q.stop()
+    let n = q.listen(1000) { _e => Flow.Continue }?
+    check(n == 100 && q.dropped() == 0, "closed callback queue lost work")?
+    for _ in 0..200 { broadcast(listeners, Event { kind: .ServerError }) }
+    check(q.listen(1000) { _e => Flow.Continue }? == 0, "accepted work on closed queue")?
+    q.stop()
+}
+
+priv fn listener_count(c: Client) -> u64 {
+    c.listeners.state.with_mutex { mut set => set.items.len() }
+}
+
+priv fn expect_service_hooks(c: Client, n: u64, errors: bool) fails { Error } {
+    let current = service_notifications(c)
+    check(current.services == n && current.on_close == (n > 0) && current.on_error == errors,
+          "expected $n services with error notifications $errors")?
+}
+
+// @go micro/service_internal.TestConnHooks core
+priv fn service_conn_hooks() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let f = EventFilter { kinds: [.Closed, .ServerError] }
+    let initial = watch_events(c, f)?
+    defer release_listener(move initial)
+    let a = add_service(mut c, test_service_config())?
+    defer release_service(mut c, move a)
+    check(c.subs.len() == 9 && listener_count(c) == 1, "first registration")?
+    expect_service_hooks(c, 1, true)?
+    initial.stop()
+    set_service_error_notifications(c, false)
+    let b = add_service(mut c, test_service_config())?
+    defer release_service(mut c, move b)
+    check(c.subs.len() == 18 && listener_count(c) == 0, "reinstalled removed connection handler")?
+    expect_service_hooks(c, 2, false)?
+    set_service_error_notifications(c, true)
+    let replacement = watch_events(c, f)?
+    defer release_listener(move replacement)
+    a.stop(mut c)?
+    check(c.subs.len() == 9 && listener_count(c) == 1, "second registration lost")?
+    expect_service_hooks(c, 1, true)?
+    let ping = inspect_control(mut c, mut b, .Ping)?
+    check(ping.decode_json<ServicePing>()?.identity.id == b.id, "second service detached")?
+    b.stop(mut c)?
+    check(c.subs.len() == 0 && listener_count(c) == 1, "last service did not clear routes")?
+    expect_service_hooks(c, 0, false)?
+    let broken = test_service_config()
+    broken.endpoint = .Some(default_endpoint("endpoint subject"))
+    check_bad_config(mut c, broken)?
+    expect_service_hooks(c, 0, false)?
+    let mut_cfg = test_service_config()
+    mut_cfg.name = "invalid service"
+    check_bad_config(mut c, mut_cfg)?
+    let bad = add_service(mut c, test_service_config())?
+    defer release_service(mut c, move bad)
+    want_error(try bad.add_endpoint(mut c, default_endpoint("endpoint subject")), .Invalid)?
+    bad.stop(mut c)?
+    check(c.subs.len() == 0, "left stale handlers after error")?
+    event(mut c, Event { kind: .ServerError, detail: "restored" })
+    check(await_kind(replacement, .ServerError, 1000)?.detail == "restored", "replacement listener lost")?
+}
+
+// The hook receives both typed arguments. ServiceFailure retains the
+// cause for callers that need to compare or unwrap it later.
+priv fn hook_errors(log: std.sync.Mutex<HookRecord>, mode: str) needs { TestHost } fails { Error } {
+    provide { TestHooks(log) } {
+        let c = open_test()?
+        defer close(move c)
+        let s = add_service(mut c, test_service_config())?
+        defer release_service(mut c, move s)
+        let first = s.add_endpoint(mut c, default_endpoint("test.subject"))?
+        let other = s.add_endpoint(mut c, EndpointConfig { name: "other", subject: "different.subject" })?
+        if mode.ends_with("Unwrap") {
+            let base = Error { kind: .Server, reason: "base error", sid: first, code: 501 }
+            service_delivery_error(mut s, base)
+            let found = log.with { mut state =>
+                state.subjects[0] == "test.subject" && state.failures[0].reason == base.reason &&
+                state.failures[0].kind == base.kind && state.failures[0].code == base.code
+            }
+            check(found, "underlying cause lost")?
+            let f = ServiceFailure { subject: "test.subject", description: "test description", cause: .Some(base.clone()) }
+            check(f.caused_by(base) && f.cause is .Some(Error { code: 501, .. }), "unwrapped cause")?
+            let without_cause = ServiceFailure { subject: "test.subject", description: "test description" }
+            check(without_cause.cause.is_none() && !without_cause.caused_by(base), "unexpected underlying cause")?
+        } else if mode.ends_with("Is") {
+            let base = Error { kind: .Server, reason: "test description", sid: first }
+            service_delivery_error(mut s, base)
+            service_delivery_error(mut s, base)
+            service_delivery_error(mut s, Error { kind: .Server, reason: "test description", sid: other })
+            service_delivery_error(mut s, Error { kind: .Server, reason: "different description", sid: first })
+            let ok = log.with { mut state =>
+                state.subjects[0] == state.subjects[1] && state.failures[0].reason == state.failures[1].reason &&
+                state.subjects[0] != state.subjects[2] && state.failures[0].reason == state.failures[2].reason &&
+                state.subjects[0] == state.subjects[3] && state.failures[0].reason != state.failures[3].reason &&
+                state.failures[0].kind != invalid("other error").kind
+            }
+            check(ok, "subject and description comparison")?
+            let f = ServiceFailure { subject: "test.subject", description: "test description" }
+            let g = ServiceFailure { subject: "test.subject", description: "test description" }
+            check(f.matches(g) && !f.caused_by(invalid("other error")), "service failure equality")?
+            g.subject = "different.subject"
+            check(!f.matches(g), "different subjects matched")?
+            g.subject = "test.subject"
+            g.description = "different description"
+            check(!f.matches(g), "different descriptions matched")?
+        } else {
+            let base = Error { kind: .Disconnected, reason: "connection failed", sid: first }
+            service_delivery_error(mut s, base)
+            let matches = log.with { mut state =>
+                state.failures[0].kind == base.kind && state.failures[0].reason == base.reason
+            }
+            check(matches, "underlying connection failure not found")?
+            let expected = "\"test.subject\": service error: connection failed"
+            let f = ServiceFailure { subject: "test.subject", description: "service error: connection failed", cause: .Some(base.clone()) }
+            check(f.caused_by(base) && f.message() == expected, "service error chain")?
+            check(s.stats().endpoints[0].last_error == expected, "service error lacks subject and wrapper prefix")?
+        }
+    }
+}
+
+// @go micro/error.TestNATSErrorUnwrap core
+// @go micro/error.TestNATSErrorIs core
+// @go micro/error.TestNATSErrorWrapping core
+priv fn service_error_details() needs { TestHost } fails { Error } {
+    let log = std.sync.Mutex.new(HookRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    hook_errors(log, port_id())?
+}

@@ -1,0 +1,85 @@
+namespace nats
+
+// Exhaust all completion patterns of eight calls, including none and all.
+test "shared waiter sweep preserves order and releases only completed calls" {
+    for mask in 0u64..256u64 {
+        let calls: Vec<Waiter> = []
+        let observers: Vec<ReplyPort> = []
+        for i in 0u64..8u64 {
+            let sink = new_port()
+            observers.push(ReplyPort { cell: sink.cell.share() })
+            calls.push(Waiter { condition: .Pong(1), generation: 0, deadline: i, sink })
+        }
+        let visits = 0u64
+        retain_calls(mut calls) { entry =>
+            let live = mask & (1u64 << entry.deadline) != 0
+            visits += 1
+            if !live { let _ = signal_answer(entry.sink, .Ok(.Done)) }
+            live
+        }
+        assert visits == 8
+        let index = 0u64
+        for i in 0u64..8u64 {
+            if mask & (1u64 << i) != 0 {
+                assert !abandoned(observers[i])
+                assert calls[index].deadline == i
+                index += 1
+            } else {
+                let done = observers[i].cell.with { cell =>
+                    cell.ready.is_set() && claim_answer(cell) is .Some(.Ok(.Done))
+                }
+                assert done
+            }
+        }
+        assert calls.len() == index
+        retain_calls(mut calls) { _ => false }
+        assert calls.is_empty()
+        std.Vec.drain_with(move calls) { move w =>
+            let Waiter { sink, .. } = w
+            release_port(move sink)
+        }
+        std.Vec.drain_with(move observers) { move p => release_port(move p) }
+    }
+}
+
+test "a caller can claim a staged pull exactly once before driver completion" {
+    let port = new_port()
+    defer release_port(move port)
+    let sender = ReplyPort { cell: port.cell.share() }
+    let progress = FetchProgress {
+        deadline: std.u64.MAX, heartbeat_ms: 0, heartbeat_deadline: std.u64.MAX,
+        batch: 8193, max_bytes: 0,
+    }
+    for i in 0u64..8192u64 {
+        let m = Message.new("jobs", "item-$i")
+        progress.bytes += m.size()
+        if i == 4096 { progress.pin_id = "second" }
+        assert stage_delivery(sender, move m, progress)
+    }
+    assert !abandoned(sender)
+    let first = port.cell.with { cell => claim_answer(cell) }
+    assert abandoned(sender)
+    assert !stage_delivery(sender, Message.new("jobs", "late"), progress)
+    answer_pull(move sender, "", .None)
+    assert (port.cell.with { cell => claim_answer(cell) }).is_none()
+    let .Some(.Ok(.Batch(batch))) = first else { fail invalid("lost staged batch") }
+    assert batch.bytes == progress.bytes && batch.pin_id == "second"
+    assert batch.error is .Some(Error { kind: .Timeout, .. })
+    assert batch.messages.len() == 8192
+    for i in 0u64..8192u64 { assert batch.messages[i].text()? == "item-$i" }
+}
+
+test "shared requests bound buffered reads before checking commands again" {
+    for plain in [true, false] {
+        assert request_frames(0, plain) == 16
+        assert request_frames(1, plain) == 1
+        assert request_frames(8, plain) == 4
+        assert request_frames(10, plain) == 5
+        assert request_frames(31, plain) == 15
+        assert request_frames(32, plain) == 16
+        assert request_frames(std.u64.MAX, plain) == 16
+    }
+    for n in 2u64..5u64 { assert request_frames(n, true) == n }
+    for n in 5u64..8u64 { assert request_frames(n, true) == 4 }
+    for n in 2u64..8u64 { assert request_frames(n, false) == n / 2 }
+}

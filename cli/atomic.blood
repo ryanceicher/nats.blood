@@ -1,0 +1,29 @@
+namespace natscli
+
+@derive(std.Json)
+priv struct BatchItem {
+    subject: str,
+    data: str = "",
+    base64: str = "",
+    headers: Map<str, str> = Map.new(),
+}
+
+priv fn cli_atomic(js: nats.JetStream, mut c: nats.Client, stream: str, arg: str)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let json = json_text(arg)?
+    let items: Vec<BatchItem> = std.json.decode(json) catch { _ => fail invalid("expected a JSON array of messages") }
+    let messages: Vec<nats.Message> = []
+    for item in items {
+        let msg = if item.base64.is_empty() {
+            nats.Message.new(item.subject, item.data)
+        } else {
+            if !item.data.is_empty() { fail invalid("choose data or base64") }
+            let raw = std.enc.base64_decode_vec(item.base64, .Standard) catch { _ => fail invalid("invalid base64 data") }
+            nats.Message.new(item.subject, raw)
+        }
+        for k in item.headers.keys_view() { msg.headers.add(k, item.headers.get(k) ?? "")? }
+        messages.push(msg)
+    }
+    output_line(std.json.encode(js.publish_atomic(mut c, stream, messages)?))?
+}
+

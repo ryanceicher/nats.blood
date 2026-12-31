@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.blood text eol=lf
+*.blood.in text eol=lf
+conformance/baseline.json linguist-generated
+conformance/current.json linguist-generated
+conformance/upstream.tsv linguist-generated
+conformance/subtests.json linguist-generated
+conformance/vectors/samples.json linguist-generated
+docs/api.md linguist-generated
+docs/types.md linguist-generated

@@ -1,0 +1,89 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_accept(mut c: Client, js: JetStream, ack: PubAck, seq: u64) needs { Network } fails { Error } {
+    check(ack.stream == "TEST" && ack.seq == seq, "expected TEST sequence $seq, got ${ack.stream}/${ack.seq}")?
+    check(js.stream_info(mut c, "TEST")?.state.messages == seq, "stream count after accepted publish")?
+}
+
+priv fn legacy_rejection(result: Result<PubAck, Error>, reason: str) fails { Error } {
+    let .Err(e) = result else { fail invalid("expected $reason") }
+    check(e.reason.contains(reason), "expected $reason, got ${e.reason}")?
+}
+
+priv fn legacy_publish_cancel(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = JetStream { timeout_ms: 1000 }.shared()
+        scope {
+            std.tasks.scope_token().cancel()
+            want_error(try js.publish("baz", "Hello JS"), .Cancelled)?
+        }
+    }
+}
+
+// @go test/js.TestJetStreamPublish reject-js
+priv fn legacy_publish_checks() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let body = "Hello JS"
+    want_error(try js.publish(mut c, "foo", body), .NoResponders)?
+    let initial = js.create_stream(mut c, StreamConfig { name: "TEST", subjects: ["test", "foo", "bar"] })?
+    check(initial.config.storage == .File, "default storage")?
+    let _ = js.stream_info(mut c, "TEST")?
+    let one = js.publish(mut c, "foo", body)?
+    legacy_accept(mut c, js, one, 1)?
+    let wrong_stream = PublishOptions { expected_stream: "ORDERS" }
+    legacy_rejection(try js.publish_with(mut c, "foo", body, wrong_stream), "stream does not match")?
+    let seq = PublishOptions { expected_last_seq: .Some(10) }
+    legacy_rejection(try js.publish_with(mut c, "foo", body, seq), "wrong last sequence")?
+    check(js.stream_info(mut c, "TEST")?.state.messages == 1, "rejected messages stored")?
+    let raw = Message.new("foo", "")
+    raw.headers.add("Nats-Expected-Last-Sequence", "10")?
+    legacy_rejection(try js.publish_msg(mut c, raw), "wrong last sequence")?
+    check(js.stream_info(mut c, "TEST")?.state.messages == 1, "rejected message with header stored")?
+    let opts_id = PublishOptions { msg_id: "ZZZ" }
+    for i in 0..2 {
+        let ack = js.publish_with(mut c, "foo", body, opts_id)?
+        legacy_accept(mut c, js, ack, 2)?
+        check(ack.duplicate == (i == 1), "wrong duplicate flag")?
+    }
+    let id = PublishOptions { expected_last_msg_id: "AAA" }
+    legacy_rejection(try js.publish_with(mut c, "foo", body, id), "wrong last msg")?
+    seq.expected_last_seq = .Some(22)
+    legacy_rejection(try js.publish_with(mut c, "foo", body, seq), "wrong last sequence")?
+    check(js.stream_info(mut c, "TEST")?.state.messages == 2, "wrong stream count")?
+    seq.expected_last_seq = .Some(2)
+    let three = js.publish_with(mut c, "foo", body, seq)?
+    legacy_accept(mut c, js, three, 3)?
+    let lower = Message.new("foo", "")
+    lower.headers.add("nats-expected-last-sequence", "4")?
+    let four = js.publish_msg(mut c, lower)?
+    legacy_accept(mut c, js, four, 4)?
+    let _ = subscribe(mut c, "baz")?
+    flush(mut c)?
+    let short = JetStream { timeout_ms: 1 }
+    let issues = ""
+    test_issues(mut issues, "two deadlines", try type_rejected("publish_double_deadline", "argument_arity_mismatch"))
+    test_issues(mut issues, "ack wait", try want_error(try short.publish(mut c, "baz", body), .Timeout))
+    let msg = Message.new("foo", body)
+    let both = PublishParameters { context: .Some(RequestContext.after_ms(1000)), ack_wait_ns: .Some(1000000000) }
+    let .Err(e) = try js.publish_msg_with(mut c, mut msg, both) else { fail invalid("two deadlines accepted") }
+    check(e == invalid("context and timeout can not both be set"), e.reason)?
+    check(js.stream_info(mut c, "TEST")?.state.messages == 4, "conflicting options sent a publish")?
+    msg = Message.new("baz", body)
+    want_error(try js.publish_msg_with(mut c, mut msg, PublishParameters { ack_wait_ns: .Some(1) }), .Timeout)?
+    scope {
+        std.tasks.scope_token().cancel()
+        let cancel = PublishParameters { context: .Some(.Scoped) }
+        want_error(try js.publish_msg_with(mut c, mut msg, cancel), .Cancelled)?
+    }
+    let cancelled = try with_shared(opts()?, SharedOptions {}) { bus => legacy_publish_cancel(bus)? }
+    test_issues(mut issues, "cancel", cancelled)
+    let sid = subscribe(mut c, "test")?
+    let observed = try js.publish_with(mut c, "test", "msg", PublishOptions { expected_last_subject_seq: .Some(1) })
+    if observed is .Err(e) && e.err_code != 10071 { fail e.clone() }
+    let m = next_for(mut c, sid, 1000)?
+    check(m.headers.get("Nats-Expected-Last-Subject-Sequence") == "1", "expected per-subject header")?
+    check(issues.is_empty(), issues)?
+}

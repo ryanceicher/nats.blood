@@ -1,0 +1,23 @@
+namespace nats
+
+pub fn ObjectStore.put_json<T: std.Json>(store: ObjectStore, mut c: Client, name: str, value: T)
+    -> ObjectInfo needs { Network } fails { Error } {
+    store.put_bytes(mut c, name, json_bytes(value).view_of())?
+}
+
+pub fn ObjectStore.get_json<T: std.Json>(store: ObjectStore, mut c: Client, name: str, max_size: u64)
+    -> T needs { Network } fails { Error } {
+    let b = store.get_bytes_limited(mut c, name, max_size)?
+    decode_json<T>(b.view_of())?
+}
+
+pub fn SharedObjectStore.put_json<T: std.Json>(store: SharedObjectStore, name: str, value: T)
+    -> ObjectInfo needs { Messaging, Inboxes, ConnectionInfo, std.sys.Clock, std.sys.Random } fails { Error } {
+    store.put_bytes(name, json_bytes(value).view_of())?
+}
+
+pub fn SharedObjectStore.get_json<T: std.Json>(store: SharedObjectStore, name: str, max_size: u64)
+    -> T needs { Messaging, Inboxes, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let b = store.get_bytes_limited(name, max_size)?
+    decode_json<T>(b.view_of())?
+}

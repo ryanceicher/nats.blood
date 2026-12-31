@@ -1,0 +1,56 @@
+namespace nats
+
+/// One result from a PublishQueue. It can outlive the queue. Releasing
+/// this handle discards the result without retracting the publication.
+pub linear struct PubAckFuture {
+    ticket: u64,
+    priv port: ReplyPort,
+    priv finished: bool = false,
+}
+
+pub fn PubAckFuture.ready(f: PubAckFuture) -> bool { f.finished || abandoned(f.port) }
+pub fn PubAckFuture.finished(f: PubAckFuture) -> bool { f.finished }
+
+/// A wait timeout leaves the future available to poll or await later.
+/// The broker acknowledgment timeout is part of the returned result.
+pub fn PubAckFuture.wait(mut f: PubAckFuture, timeout_ms: u64) -> PublishResult fails { Error } {
+    if f.finished { fail Error { kind: .Closed, reason: "publish result already consumed" } }
+    let limit = std.num.min(timeout_ms, std.u64.MAX / 1000000) * 1000000
+    if !(f.port.cell.with { cell => cell.ready.wait_cancel(.Some(limit)) }) {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        fail timed_out()
+    }
+    take_published(mut f)?
+}
+
+/// Return None without blocking while the server response is outstanding.
+pub fn PubAckFuture.poll(mut f: PubAckFuture) -> Option<PublishResult> fails { Error } {
+    if f.finished { fail Error { kind: .Closed, reason: "publish result already consumed" } }
+    if !f.ready() { return .None }
+    .Some(take_published(mut f)?)
+}
+
+priv fn published_slot(cell: ReplyCell) -> Option<Result<Answer, Error>> {
+    cell.slot.with { mut value => value.take() }
+}
+
+priv fn take_published(mut f: PubAckFuture) -> PublishResult fails { Error } {
+    f.finished = true
+    let reply = f.port.cell.with { cell => published_slot(cell) }
+    let .Some(outcome) = move reply else { fail driver_closed() }
+    match move outcome {
+        .Ok(.Published(value)) => value.take(),
+        .Err(e) => fail e,
+        _ => fail invalid("unexpected publisher reply"),
+    }
+}
+
+pub fn PubAckFuture.wait_ack(mut f: PubAckFuture, timeout_ms: u64) -> PubAck fails { Error } {
+    let result = f.wait(timeout_ms)?
+    result.ack()?
+}
+
+pub fn release_pub_ack(move f: PubAckFuture) {
+    let PubAckFuture { port, .. } = f
+    release_port(move port)
+}

@@ -1,0 +1,100 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn object_color(info: ObjectInfo, color: str) fails { Error } {
+    let .Some(values) = info.meta.headers.get_view("color") else { fail invalid("missing color") }
+    check(values.len() == 1 && values[0] == color, "object color")?
+}
+
+// @go jetstream/test/object.TestObjectMetadata js
+// @go test/object.TestObjectMetadata js
+priv fn object_metadata_change() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let cfg = ObjectStoreConfig { bucket: "META-TEST" }
+    cfg.metadata.insert("foo", "bar")
+    cfg.metadata.insert("baz", "boo")
+    let store = js.create_object_store(mut c, cfg)?
+    let metadata = store.status(mut c)?.config().metadata
+    check(metadata.get_view("foo") == .Some("bar") && metadata.get_view("baz") == .Some("boo"),
+          "bucket metadata")?
+    let _ = store.put_bytes(mut c, "A", "AAA")?
+    let meta = ObjectMeta { name: "C" }
+    meta.metadata.insert("name", "C")
+    meta.metadata.insert("description", "descC")
+    let initial = store.put(mut c, meta, "CCC")?
+    check(initial.meta.metadata.len() == 2 && initial.meta.metadata.get_view("name") == .Some("C") &&
+          initial.meta.metadata.get_view("description") == .Some("descC"), "stored metadata")?
+    meta.name = "A"
+    meta.description = "descA"
+    meta.headers.insert("color", ["blue"])
+    meta.metadata.insert("description", "updated desc")
+    meta.metadata.insert("version", "0.1")
+    let _ = store.update_meta(mut c, "A", meta)?
+    let a = store.info(mut c, "A")?
+    check(a.meta.name == "A" && a.meta.description == "descA" && a.meta.metadata.len() == 3 &&
+          a.meta.metadata.get_view("name") == .Some("C") &&
+          a.meta.metadata.get_view("description") == .Some("updated desc") &&
+          a.meta.metadata.get_view("version") == .Some("0.1"), "metadata after update")?
+    object_color(a, "blue")?
+    let renamed = ObjectMeta { name: "B", description: "descB" }
+    renamed.headers.insert("color", ["red"])
+    let _ = store.update_meta(mut c, "A", renamed)?
+    expect_missing(try store.info(mut c, "A"))?
+    let b = store.info(mut c, "B")?
+    check(b.meta.name == "B" && b.meta.description == "descB" && b.meta.metadata.len() == 0, "renamed object")?
+    object_color(b, "red")?
+    let conflict = ObjectMeta { name: "C" }
+    want_error(try store.update_meta(mut c, "B", conflict), .Conflict)?
+    store.delete(mut c, "C")?
+    let _ = store.update_meta(mut c, "B", conflict)?
+    store.delete(mut c, "C")?
+    want_error(try store.update_meta(mut c, "C", conflict), .Deleted)?
+    check((try store.update_meta(mut c, "X", conflict)).is_err(), "metadata applied to missing object")?
+    conflict.options.link = .Some(ObjectLink { bucket: "DoesntMatter" })
+    want_error(try store.put(mut c, conflict, ""), .Invalid)?
+}
+
+// @go jetstream/test/object.TestObjectHistory js
+// @go test/object.TestObjectHistory js
+priv fn object_history_default() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "OBJS")?
+    check(store.put_bytes(mut c, "A", repeated("A", 10))?.size == 10, "first version")?
+    check(store.put_bytes(mut c, "A", repeated("a", 20))?.size == 20, "second version")?
+    check(store.status(mut c)?.info.state.messages == 2, "expected one data chunk and one metadata message")?
+}
+
+// @go jetstream/test/object.TestObjectStoreMirror js
+// @go test/object.TestObjectStoreMirror js
+priv fn object_mirror_reads() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let store = js.create_object_store(mut c, ObjectStoreConfig { bucket: "test-bucket", description: "testing" })?
+    let mirror = StreamSource {
+        name: "OBJ_test-bucket",
+        subject_transforms: [SubjectTransform { src: r"$O.test-bucket.>", dest: r"$O.mirror-test-bucket.>" }],
+    }
+    let _ = js.create_stream(mut c, StreamConfig {
+        name: "OBJ_mirror-test-bucket", mirror: .Some(mirror), allow_rollup_hdrs: true,
+    })?
+    let _ = store.put_bytes(mut c, "A", "abc")?
+    let target = js.object_store(mut c, "mirror-test-bucket")?
+    let end = deadline_ms(2000)
+    loop {
+        let result = try target.get_string(mut c, "A")
+        if result is .Ok(v) && v == "abc" { break }
+        if std.sys.Clock.now() >= end {
+            if result is .Err(e) { fail e }
+            fail invalid("object did not arrive on mirror")
+        }
+        wait_ms(15)?
+    }
+    let w = target.watch(mut c, WatchOptions {})?
+    defer release_object_watcher(mut c, move w)
+    let .Entry(info) = w.next(mut c, 2000)? else { fail invalid("no mirrored object") }
+    check(info.meta.name == "A" && w.next(mut c, 2000)? is .Ready, "mirror snapshot")?
+}

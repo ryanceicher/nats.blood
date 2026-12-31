@@ -1,0 +1,80 @@
+namespace nats
+
+test "typed event keeps the original API codes and error scope" {
+    let cause = Error { kind: .Conflict, reason: "stale revision", code: 400, err_code: 10071, sid: 9 }
+    let e = error_event(.ServerError, cause)
+    let .Some(error) = e.error() else { assert false; return }
+    assert error.kind == cause.kind && error.reason == cause.reason
+    assert error.code == cause.code && error.err_code == cause.err_code && error.sid == e.sid
+}
+
+test "closing a connection ends a scoped listener even without UNSUB" {
+    let bus = SharedClient.new(4, 100)?
+    defer release_shared(move bus)
+    broadcast(bus.listeners, Event { kind: .SubscriptionActive, sid: 7 })
+    let listener = bus.watch_events(EventFilter { sid: 7 })?
+    defer release_listener(move listener)
+    bus.stop()
+    assert listener.is_closed() && listener.pending() == 1
+    assert listener.try_next() is .Some(Event { kind: .SubscriptionClosed, sid: 7, .. })
+    assert bus.subscription_status(7) == .Closed
+}
+
+priv fn count_disconnects(counter: std.sync.Atomic<u64>, event: Event) -> Flow {
+    if event.kind == .Disconnected { let _ = counter.fetch_add(1, .AcqRel) }
+    .Continue
+}
+
+priv fn finish_observing(counter: std.sync.Atomic<u64>, event: Event) -> Flow {
+    if event.kind == .Closed { let _ = counter.fetch_add(10, .AcqRel) }
+    .Stop
+}
+
+test "event handlers support replacement, removal, restoration and independent state" {
+    let handlers = EventHandlers.new<std.sync.Atomic<u64>>()
+    let counter = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move counter) }
+    assert handlers.get(.Disconnected).is_none()
+    let saved: Option<fn(std.sync.Atomic<u64>, Event) -> Flow> = .Some(count_disconnects)
+    assert !handlers.set(.Disconnected, saved)
+    assert !handlers.set(.Closed, .Some(finish_observing))
+    assert handlers.set(.Disconnected, .None)
+    assert handlers.get(.Disconnected).is_none()
+    assert handlers.dispatch(counter, Event { kind: .Disconnected }) == .Continue
+    assert counter.load(.Acquire) == 0
+    let _ = handlers.set(.Disconnected, saved)
+    let .Some(active) = handlers.get(.Disconnected) else { assert false; return }
+    assert active(counter, Event { kind: .Disconnected }) == .Continue
+    assert counter.load(.Acquire) == 1
+}
+
+test "a replacement affects only the selected event table" {
+    let first = EventHandlers.new<std.sync.Atomic<u64>>()
+    let second = EventHandlers.new<std.sync.Atomic<u64>>()
+    let counter = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move counter) }
+    let _ = first.set(.Disconnected, .Some(count_disconnects))
+    assert first.set(.Disconnected, .Some(finish_observing))
+    assert first.dispatch(counter, Event { kind: .Disconnected }) == .Stop
+    assert second.get(.Disconnected).is_none()
+    assert counter.load(.Acquire) == 0
+}
+
+test "event dispatch counts only registered events through close" {
+    let handlers = EventHandlers.new<std.sync.Atomic<u64>>()
+    let counter = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move counter) }
+    let _ = handlers.set(.Disconnected, .Some(count_disconnects))
+    let _ = handlers.set(.Closed, .Some(finish_observing))
+    let bus = SharedClient.new(4, 100)?
+    defer release_shared(move bus)
+    let listener = bus.watch_events(EventFilter {})?
+    defer release_listener(move listener)
+    broadcast(bus.listeners, Event { kind: .Reconnected })
+    broadcast(bus.listeners, Event { kind: .Disconnected })
+    bus.stop()
+    provide { std.sys.Clock.Live } {
+        assert handlers.listen(listener, counter, 500)? == 2
+    }
+    assert counter.load(.Acquire) == 11
+}

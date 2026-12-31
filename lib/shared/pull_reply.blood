@@ -1,0 +1,51 @@
+namespace nats
+
+// A pull is the one command whose reply grows over time. Keep its prefix
+// in the existing reply slot with the ready flag clear. The reader can
+// claim the prefix at its own deadline even if the driver is stuck in an
+// unrelated write. Never hold the slot across I/O or application code.
+priv fn stage_delivery(port: ReplyPort, move m: Message, progress: FetchProgress) -> bool {
+    let item = Option.Some(m)
+    port.cell.with { cell => stage_batch(cell, mut item, progress) }
+}
+
+priv fn stage_batch(cell: ReplyCell, mut item: Option<Message>, progress: FetchProgress) -> bool {
+    cell.slot.with { mut slot =>
+        if cell.ready.is_set() { return false }
+        let .Some(msg) = item.take() else { return false }
+        let batch = match slot.take() {
+            .Some(.Ok(.Batch(prior))) => prior,
+            _ => MessageBatch {},
+        }
+        batch.messages.push(move msg)
+        batch.bytes = progress.bytes
+        if batch.pin_id != progress.pin_id { batch.pin_id = progress.pin_id.clone() }
+        slot = .Some(.Ok(.Batch(batch)))
+        true
+    }
+}
+
+priv fn pull_result(move pending: Option<Result<Answer, Error>>, pin: str, move error: Option<Error>)
+    -> Result<Answer, Error> {
+    if pending is .Some(.Ok(.Batch(batch))) {
+        batch.error = error
+        return .Ok(.Batch(batch))
+    }
+    if error is .Some(e) { return .Err(e) }
+    .Ok(.Batch(MessageBatch { pin_id: pin.clone() }))
+}
+
+priv fn answer_pull(move port: ReplyPort, pin: str, move error: Option<Error>) {
+    defer release_port(move port)
+    let reason = error
+    port.cell.with { cell => complete_batch(cell, pin, mut reason) }
+}
+
+priv fn complete_batch(cell: ReplyCell, pin: str, mut reason: Option<Error>) {
+    cell.slot.with { mut slot =>
+        if !cell.ready.is_set() {
+            slot = .Some(pull_result(slot.take(), pin, reason.take()))
+            cell.ready.notify_all()
+        }
+    }
+}

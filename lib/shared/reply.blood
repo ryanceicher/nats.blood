@@ -1,0 +1,81 @@
+namespace nats
+
+// One response, one allocation shared by the driver and caller. A wait
+// flag reacts to native task cancellation, unlike Channel.recv_timeout in
+// the pinned toolchain. The mutex decides races at the deadline.
+priv struct ReplyCell {
+    ready: std.sync.WaitFlag,
+    slot: std.sync.Mutex<Option<Result<Answer, Error>>>,
+}
+
+priv linear struct ReplyPort {
+    cell: std.sync.Shared<ReplyCell>,
+}
+
+priv fn new_port() -> ReplyPort {
+    let cell = ReplyCell {
+        ready: std.sync.WaitFlag.new(),
+        slot: std.sync.Mutex.new<Option<Result<Answer, Error>>>(.None),
+    }
+    ReplyPort { cell: std.sync.Shared.new(move cell) }
+}
+
+priv fn release_port(move port: ReplyPort) {
+    let ReplyPort { cell } = port
+    std.sync.Shared.release_with(move cell) { move inner =>
+        let ReplyCell { ready, slot } = inner
+        std.sync.WaitFlag.close(move ready)
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+priv fn abandoned(port: ReplyPort) -> bool {
+    port.cell.with { cell => cell.ready.is_set() }
+}
+
+priv fn answer(move port: ReplyPort, move result: Result<Answer, Error>) -> bool {
+    defer release_port(move port)
+    signal_answer(port, move result)
+}
+
+// Batch completion retains the driver reference until the sweep ends.
+priv fn signal_answer(port: ReplyPort, move result: Result<Answer, Error>) -> bool {
+    let value = Option.Some(result)
+    port.cell.with { cell => post_answer(cell, mut value) }
+}
+
+priv fn post_answer(cell: ReplyCell, mut value: Option<Result<Answer, Error>>) -> bool {
+    cell.slot.with { mut slot =>
+        if cell.ready.is_set() { false }
+        else {
+            slot = value.take()
+            cell.ready.notify_all()
+            true
+        }
+    }
+}
+
+// Serialize a timeout or a lost session with a simultaneous driver reply.
+// A command still waiting in the driver queue will see the abandoned flag.
+// Only a batch can have a staged value before the ready notification.
+priv fn claim_answer(cell: ReplyCell) -> Option<Result<Answer, Error>> {
+    cell.slot.with { mut slot =>
+        if cell.ready.is_set() { return slot.take() }
+        cell.ready.notify_all()
+        if slot.is_none() { return .None }
+        let error = if std.tasks.scope_cancelled() { caller_cancelled() } else { timed_out() }
+        .Some(pull_result(slot.take(), "", .Some(error)))
+    }
+}
+
+priv fn await_reply(bus: SharedClient, port: ReplyPort, ns: u64) -> Option<Result<Answer, Error>> {
+    port.cell.with { cell =>
+        let ready = cell.ready.wait_cancel(.Some(ns))
+        let result = claim_answer(cell)
+        if !ready {
+            bus.cancelled.store(true, .Release)
+            notify_driver(bus)
+        }
+        result
+    }
+}

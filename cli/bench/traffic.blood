@@ -1,0 +1,166 @@
+namespace natscli
+
+// Keep these workloads separate from the historical four-client Core loop.
+priv struct Traffic {
+    mode: str,
+    subjects: Vec<str> = [],
+    sids: Vec<u64> = [],
+    headers: nats.Headers = nats.Headers {},
+    payloads: Vec<std.bytes.Bytes> = [],
+    data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    requests: Vec<nats.Request> = [],
+}
+
+priv fn prepare_traffic(mut c: nats.Client, w: Workload) -> Traffic
+    needs { nats.Network } fails { nats.Error } {
+    let t = Traffic { mode: w.mode.clone() }
+    t.data.resize(w.size, 120)
+    if w.mode == "publisher" || w.mode == "subscriber" {
+        let filter = if w.mode == "publisher" { "bench.flow.control" } else { "bench.flow.data" }
+        t.sids.push(nats.subscribe(mut c, filter)?)
+    } else if w.mode == "pipeline" {
+        t.requests.reserve(w.width)
+    } else {
+        let topics = w.mode == "topics"
+        let copies = if w.mode == "fanout" { 4u64 } else { 1 }
+        for _ in 0..copies { t.sids.push(nats.subscribe(mut c, if topics { "bench.topic.*" } else { TOPIC })?) }
+        if topics {
+            for i in 0..256 { t.subjects.push("bench.topic.$i") }
+        } else { t.subjects.push(TOPIC.clone()) }
+        if w.mode == "headers" {
+            t.headers.add("X-Trace", "0123456789abcdef0123456789abcdef")?
+            t.headers.add("X-Tag", "alpha")?
+            t.headers.add("X-Tag", "beta")?
+        }
+        if w.mode == "immutable" {
+            // Both clients can reuse these complete messages without a
+            // payload allocation on the sending side. Bound the ring to 4 MiB.
+            for i in 0..std.num.min(256u64, 4194304 / w.size) {
+                t.data.put_u64_le(0, i)
+                t.payloads.push(t.data.clone())
+            }
+        }
+    }
+    nats.flush(mut c)?
+    t
+}
+
+priv fn request_group(mut c: nats.Client, mut t: Traffic, first: u64, count: u64)
+    needs { nats.Network } fails { nats.Error } {
+    t.requests.clear()
+    for i in first..first + count {
+        t.data.put_u64_le(0, i)
+        t.requests.push(nats.request_buffered(mut c, "bench.echo", nats.Headers {}, t.data.view_of(), 5000)?)
+    }
+    for i in 0..count {
+        let response = nats.finish_request(mut c, t.requests[i])?
+        t.data.put_u64_le(0, first + i)
+        if !std.bytes.eq(response.data.view_of(), t.data.view_of()) { fail invalid("incorrect pipelined reply") }
+    }
+}
+
+// The Go peer confirms the last sequence after checking the complete
+// group. In the opposite direction it accepts the first sequence as credit.
+priv fn transfer(mut c: nats.Client, mode: str, mut data: std.bytes.Bytes, first: u64, count: u64)
+    needs { nats.Network } fails { nats.Error } {
+    let payload = "bench.flow.data"
+    let control = "bench.flow.control"
+    if mode == "publisher" {
+        for i in first..first + count {
+            data.put_u64_le(0, i)
+            nats.publish(mut c, payload, data.view_of())?
+        }
+        let receipt = nats.next(mut c)?
+        if receipt.subject != control || !std.bytes.eq(receipt.data.view_of(), data.view_range(0, 8)) {
+            fail invalid("incorrect group receipt")
+        }
+    } else {
+        data.put_u64_le(0, first)
+        nats.publish(mut c, control, data.view_range(0, 8))?
+        for i in first..first + count {
+            let m = nats.next(mut c)?
+            data.put_u64_le(0, i)
+            if m.subject != payload || !std.bytes.eq(m.data.view_of(), data.view_of()) {
+                fail invalid("invalid transfer at $i")
+            }
+        }
+    }
+}
+
+// Visit all 257 steps from the eight-byte sequence to the configured
+// maximum in a different order than a simple ramp. Mirror traffic.rs.
+priv fn varying_size(maximum: u64, seq: u64) -> u64 {
+    8 + ((seq % 257) * 73 % 257) * (maximum - 8) / 256
+}
+
+priv fn traffic_group(mut c: nats.Client, mut t: Traffic, first: u64, count: u64)
+    needs { nats.Network } fails { nats.Error } {
+    if t.mode == "publisher" || t.mode == "subscriber" { return transfer(mut c, t.mode, mut t.data, first, count)? }
+    if t.sids.is_empty() { return request_group(mut c, mut t, first, count)? }
+    let varying = t.mode == "varying"
+    for i in first..first + count {
+        let topic = t.subjects[i % t.subjects.len()]
+        if !t.payloads.is_empty() {
+            nats.publish(mut c, topic, t.payloads[i % t.payloads.len()].view_of())?
+        } else {
+            t.data.put_u64_le(0, i)
+            if varying { nats.publish(mut c, topic, t.data.view_range(0, varying_size(t.data.len(), i)))? }
+            else if t.headers.is_empty() { nats.publish(mut c, topic, t.data.view_of())? }
+            else { nats.publish_headers(mut c, topic, "", t.headers, t.data.view_of())? }
+        }
+    }
+    // A broker need not visit subscriptions in any particular order.
+    // Each one must receive exactly the full sequence, in order.
+    let seen = [0u64; 4]
+    for _ in 0..count * t.sids.len() {
+        let m = nats.next(mut c)?
+        let slot: u64 = 0
+        while slot < t.sids.len() && m.sid != t.sids[slot] { slot += 1 }
+        if slot == t.sids.len() || seen[slot] >= count { fail invalid("unexpected subscription delivery") }
+        let i = first + seen[slot]
+        seen[slot] += 1
+        if m.subject != t.subjects[i % t.subjects.len()] || m.headers != t.headers {
+            fail invalid("incorrect subject or headers")
+        }
+        let valid = if t.payloads.is_empty() {
+            t.data.put_u64_le(0, i)
+            let n = if varying { varying_size(t.data.len(), i) } else { t.data.len() }
+            std.bytes.eq(m.data.view_of(), t.data.view_range(0, n))
+        } else {
+            std.bytes.eq(m.data.view_of(), t.payloads[i % t.payloads.len()].view_of())
+        }
+        if !valid { fail invalid("incorrect payload at sequence $i") }
+    }
+}
+
+priv fn benchmark_traffic(mut c: nats.Client, w: Workload)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let t = prepare_traffic(mut c, w)?
+    let warm = std.num.min(1024u64, 1048576 / w.size) + 1
+    let i: u64 = 0
+    while i < warm {
+        let n = std.num.min(w.width, warm - i)
+        traffic_group(mut c, mut t, w.total + i, n)?
+        i += n
+    }
+    let samples: Vec<u64> = []
+    if w.width == 1 { samples.reserve(w.total) }
+    i = 0
+    let start = std.perf.now_ns()
+    while i < w.total {
+        let n = std.num.min(w.width, w.total - i)
+        let before = if w.width == 1 { std.perf.now_ns() } else { 0 }
+        traffic_group(mut c, mut t, i, n)?
+        if w.width == 1 { samples.push(std.perf.now_ns() - before) }
+        i += n
+    }
+    let elapsed = std.perf.now_ns() - start
+    let p50: u64 = 0
+    let p99: u64 = 0
+    if w.width == 1 {
+        samples.sort()
+        p50 = samples[(w.total - 1) / 2]
+        p99 = samples[(w.total * 99 - 1) / 100]
+    }
+    std.sys.Stdio.write_out("${w.total} $elapsed $p50 $p99\n")?
+}

@@ -1,0 +1,58 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv layer QueuedStats(started: std.sync.WaitFlag, done: std.sync.Atomic<u64>): ServiceHooks {
+    fn stats_data(_s: MicroService, _e: EndpointStats) -> Option<std.json.Value> {
+        started.notify_all()
+        if (try wait_ms(100)).is_err() { return .None }
+        .None
+    }
+    fn failed(_s: MicroService, _subject: str, _error: Error) {}
+    fn stopped(_s: MicroService) { let _ = done.fetch_add(1, .AcqRel) }
+}
+
+priv fn stop_with_pending(bus: SharedClient, started: std.sync.WaitFlag, done: std.sync.Atomic<u64>)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { Error } {
+    provide { TestEcho, QueuedStats(started, done) } {
+        let registered = {
+            let srv = bus.add_service(ServiceConfig { name: "stop_queued", version: "0.1.0" })?
+            errdefer release_shared_service(bus, move srv)
+            let _ = srv.add_endpoint_shared(bus, default_endpoint("stop.queued"))?
+            move srv
+        }
+        let pool = registered.into_pool()
+        defer release_service_pool(bus, move pool)
+        let reply = bus.subscribe("responses")?
+        let subject = control_subject(.Stats, "stop_queued", "")?
+        scope {
+            let worker = fork { pool.serve(bus)? }
+            let result = try {
+                for _ in 0..3 { bus.publish(subject, "")? }
+                bus.publish_request(subject, "responses", "")?
+                check(started.wait_timeout(1000000000), "StatsHandler did not start")?
+            }
+            // Graceful stop keeps the requests accepted before unsubscribe.
+            let stop = try pool.start_drain(bus)
+            let served = std.tasks.Task.join(move worker)
+            joined(move result)?
+            joined(move stop)?
+            let _ = joined(move served)?
+        }
+        pool.finish_drain(bus)?
+        check(pool.stopped() && done.load(.Acquire) == 1, "done callback did not run during shutdown")?
+        let answer = bus.next_for(reply, 2000)?
+        check(answer.decode_json<ServiceStats>()?.identity.name == "stop_queued", "missing final response")?
+    }
+}
+
+// @go micro/test/service.TestServiceStopWithQueuedMonitoringRequests core
+priv fn stop_queued_stats() needs { TestHost } fails { Error } {
+    let started = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move started)
+    let done = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move done) }
+    with_shared(opts()?, SharedOptions {}) { bus => stop_with_pending(bus, started, done)? }?
+    check(done.load(.Acquire) == 1, "missing done callback")?
+    wait_ms(100)?
+    check(done.load(.Acquire) == 1, "duplicate done callback")?
+}

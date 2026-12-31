@@ -1,0 +1,58 @@
+namespace nats
+
+// Make the preferred real loopback socket look stalled by suppressing its
+// readiness notification. The alternate family still uses the system poller.
+priv layer DelayPreferred(observed: std.sync.Atomic<u64>): std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if token.raw == 1 {
+            observed.store(fd.to_u64() + 1, .Release)
+            return
+        }
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+}
+
+priv fn delayed_fallback(routes: Vec<std.sys.SocketAddr>, observed: std.sync.Atomic<u64>) needs { Network } fails { Error } {
+    provide { DelayPreferred(observed) } {
+        let before = std.sys.Clock.now()
+        let winner = connect_routes(routes, deadline_ms(1500), 25, false)?
+        defer close_route(move winner)
+        let waited = std.sys.Clock.now() - before
+        check(winner.remote == routes[1] && waited >= 25000000, "staggered address-family fallback")?
+        let previous = observed.load(.Acquire)
+        check(previous > 0, "missing preferred connection attempt")?
+        let value = std.os.SockValue { bytes: [0; 128] }
+        let size = std.os.SockLen { len: 4 }
+        let result = try Native.getsockopt((previous - 1).to_i32(), std.os.SOL_SOCKET, std.os.SO_ERROR, mut value, mut size)
+        let .Err(e) = result else { fail invalid("losing connection still open") }
+        check(e.code == std.os.EBADF, "losing connection descriptor")?
+    }
+}
+
+priv fn dual_stack_routes(port: u16) needs { Network } fails { Error } {
+    let v4 = addresses("127.0.0.1", port)?[0]
+    let mapped = addresses("::ffff:127.0.0.1", port)?[0]
+    let serial = connect_routes([v4, mapped], deadline_ms(1500), -1, false)?
+    defer close_route(move serial)
+    check(serial.remote == v4, "negative fallback delay should keep resolver order")?
+    let observed = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move observed) }
+    delayed_fallback([v4, mapped], observed)?
+    let down = addresses("::ffff:127.0.0.2", port)?[0]
+    // A definitive refusal should release the second lane immediately,
+    // even when the configured fallback delay exceeds the whole budget.
+    let fast = connect_routes([down, v4], deadline_ms(1000), 2000, false)?
+    defer close_route(move fast)
+    check(fast.remote == v4, "refused primary blocked usable fallback")?
+}

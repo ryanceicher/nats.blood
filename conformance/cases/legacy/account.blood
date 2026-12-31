@@ -1,0 +1,93 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/js.TestJetStreamNotEnabled core
+priv fn legacy_no_js() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    want_error(try js.account_info(mut c), .Unsupported)?
+}
+
+priv fn legacy_account_row(addr: str, limited: bool) needs { Network } fails { Error } {
+    let c = connect_with(Options { servers: [addr.clone()] })?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let got = js.account_info(mut c)?
+    let limits = if limited {
+        AccountLimits {
+            max_memory: 67108864, max_storage: 33554432, max_streams: 10, max_consumers: 20,
+            max_ack_pending: 100, memory_max_stream_bytes: 2048, storage_max_stream_bytes: 4096, max_bytes_required: true,
+        }
+    } else {
+        AccountLimits {
+            max_memory: -1, max_storage: -1, max_streams: -1, max_consumers: -1,
+            max_ack_pending: -1, memory_max_stream_bytes: -1, storage_max_stream_bytes: -1,
+        }
+    }
+    let expected = AccountInfo {
+        usage: Tier { limits }, api: ApiStats { level: got.api.level },
+        domain: if limited { "test-domain" } else { "" },
+    }
+    check(std.json.encode(got) == std.json.encode(expected), "unexpected account info ${std.json.encode(got)}")?
+    let _ = js.create_stream(mut c, StreamConfig { name: "FOO", max_bytes: 1024 })?
+    let _ = js.create_consumer(mut c, "FOO", ConsumerConfig { ack_policy: .Explicit })?
+    expected.api.total = 3
+    expected.usage.streams = 1
+    expected.usage.consumers = 1
+    let updated = js.account_info(mut c)?
+    // Storage reservation is assigned by the server and varies across runs.
+    updated.usage.reserved_storage = expected.usage.reserved_storage
+    check(std.json.encode(updated) == std.json.encode(expected),
+          "unexpected account counters after stream and consumer creation ${std.json.encode(updated)}")?
+}
+
+// @go test/js.TestAccountInfo js-limits
+priv fn legacy_js_limits() needs { TestHost } fails { Error } {
+    let errors = ""
+    go_row(mut errors, 0, try legacy_account_row(setting("NATS_ADDR")?, false))
+    go_row(mut errors, 1, try legacy_account_row(setting("PORT_LIMITED")?, true))
+    let js = JetStream { timeout_ms: 10000 }
+    let core = connect_with(Options { servers: [setting("PORT_CORE")?] })?
+    defer close(move core)
+    go_row(mut errors, 2, try want_error(try js.account_info(mut core), .Unsupported))
+    let off = connect_with(Options { servers: [setting("PORT_DISABLED")?] })?
+    defer close(move off)
+    go_row(mut errors, 3, try api_failure(try js.account_info(mut off), .Unsupported, 10039))
+    check(errors.is_empty(), errors)?
+}
+
+// @go test/js.TestJetStreamDomainInPubAck js-hub
+priv fn legacy_domain_ack() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = js.create_stream(mut c, StreamConfig { name: "TEST", subjects: ["foo"], storage: .Memory })?
+    let ack = js.publish(mut c, "foo", "msg")?
+    check(ack.domain == "HUB", "missing domain in PubAck")?
+}
+
+// @go test/js.TestAckForNonJetStream js
+priv fn legacy_core_ack() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    publish_request(mut c, "foo", "_INBOX_", "OK")?
+    let m = next_for(mut c, sid, 1000)?
+    m.ack(mut c)?
+}
+
+// @go test/js.TestJetStreamStreamAndConsumerDescription js
+priv fn legacy_js_descriptions() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let si = js.create_stream(mut c, StreamConfig {
+        name: "TEST", subjects: ["foo"], description: "stream description",
+    })?
+    check(si.config.description == "stream description", "stream description")?
+    let ci = js.create_consumer(mut c, "TEST", ConsumerConfig {
+        description: "consumer description", durable_name: "dur", deliver_subject: "bar",
+    })?
+    check(ci.config.description == "consumer description", "consumer description")?
+}

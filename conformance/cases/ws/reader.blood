@@ -1,0 +1,153 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// The decoder normally starts with the bytes already buffered during the
+// HTTP upgrade. Supply those directly and use a real transport for replies,
+// short reads, and EOF. No NATS protocol parser in these frame-level tests.
+priv fn raw_ws() -> Wire needs { Network, std.sys.Env } fails { Error } {
+    let ep = parse_url(setting("NATS_ADDR")?)?
+    let w = dial(ep, Options {}, deadline_ms(2000))?
+    w.ws.limit = MAX_DATA
+    w
+}
+
+priv fn ws_frame_bytes(mut w: Wire, opcode: u8, data: [u8]) {
+    w.ws.rx.push_byte(opcode)
+    w.ws.rx.push_byte(data.len().to_u8())
+    w.ws.rx.push_bytes(data)
+}
+
+priv fn ws_consume(mut w: Wire, expected: str) needs { Network } fails { Error } {
+    let end = deadline_ms(1500)
+    let n = std.bytes.of_str(expected).len()
+    w.partial.message.data.clear()
+    while w.partial.message.data.len() < n {
+        append_ws_fragment(mut w, n - w.partial.message.data.len(), end)?
+    }
+    check(std.bytes.eq(w.partial.message.data.view_of(), expected), "expected data $expected")?
+}
+
+priv fn ws_reader_signal(mut w: Wire) needs { Network } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("+")
+    write_stream(mut w.stream, b, deadline_ms(1000))?
+}
+
+// @go ws.TestWSReader wire.ws-reader
+priv fn ws_reader_boundaries() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    ws_frame_bytes(mut w, 130, "ABCDEFGHIJ")
+    ws_consume(mut w, "ABCDEFGHIJ")?
+    let checks: Vec<Vec<str>> = [["ABCDEFGHIJ"], ["ABCDE", "FGHIJ"], ["ABC", "DEFGHIJ"],
+                                ["ABC", "DE", "FGH", "IJ"]]
+    for parts in checks {
+        ws_frame_bytes(mut w, 130, "ABCDE")
+        ws_frame_bytes(mut w, 130, "FGHIJ")
+        for part in parts { ws_consume(mut w, part)? }
+        check(w.ws.left == 0 && w.ws.pos == w.ws.rx.len() && w.pos == w.rx.len(), "pending bytes after read")?
+    }
+    let early = 0u64
+    for i in 0..3 {
+        let size = if i == 0 { 5u8 } else { 4u8 }
+        w.ws.rx.push_bytes([130u8, size])
+        w.ws.rx.push_str("AB")
+        ws_reader_signal(mut w)?
+        if i == 2 {
+            let before = w.rx.len()
+            want_error(try read_ws(mut w, deadline_ms(1000)), .Disconnected)?
+            check(w.rx.len() == before, "partial frame reached the caller on EOF")?
+            continue
+        }
+        read_ws(mut w, deadline_ms(1000))?
+        if w.ws.left > 0 { early += 1 }
+        if size == 5 { ws_consume(mut w, "ABCDE")?; ws_consume(mut w, "FG")? }
+        else if i == 1 {
+            ws_consume(mut w, "ABCD")?
+            ws_consume(mut w, "EF")?
+        }
+    }
+    check(early == 0, "reader returned data before the frame was complete ($early reads)")?
+}
+
+// @go ws.TestWSParseControlFrames wire.ws-sink
+priv fn ws_control_reads() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    for op in [137u8, 138u8] {
+        ws_frame_bytes(mut w, op, "")
+        ws_frame_bytes(mut w, 130, "body")
+        ws_consume(mut w, "body")?
+    }
+    for i in 0..4 {
+        w.ws = WebSocket {}
+        w.rx.clear()
+        w.pos = 0
+        if i == 3 { w.read_size = 1 }
+        if i == 2 {
+            ws_frame_bytes(mut w, 136, [100u8])
+            want_error(try read_ws(mut w, deadline_ms(1000)), .Protocol)?
+        } else {
+            let data = std.bytes.Bytes.new()
+            data.push_u16_be(1000)
+            if i != 1 { data.push_str("test") }
+            ws_frame_bytes(mut w, 136, data.view_of())
+            want_error(try read_ws(mut w, deadline_ms(1000)), .Disconnected)?
+        }
+        check(w.rx.len() == 0, "close leaked bytes")?
+    }
+}
+
+// @go ws.TestWSPongPayloadWhileBuffering wire.ws-pong
+priv fn ws_pong_while_buffering() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    ws_frame_bytes(mut w, 137, "ping")
+    ws_frame_bytes(mut w, 130, "hello")
+    read_ws_buffered(mut w, deadline_ms(1000))?
+    check(std.bytes.eq(w.rx.view_of(), "hello"), "coalesced payload")?
+    check(w.ws.controls_pending && !w.stream.socket.may_have_written && w.ws.tx.len() == 10, "buffered PONG")?
+    w.ws.rx.clear()
+    w.ws.rx.push_str("new data overwriting the PING")
+    flush_ws_controls(mut w, deadline_ms(1000))?
+    check(!w.ws.controls_pending && w.stream.socket.may_have_written, "PONG flush")?
+}
+
+// @go ws.TestWSDataBeforeCloseFrame wire.ws-sink
+priv fn ws_error_before_close() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    let text = "-ERR 'Authorization Violation'\r\n"
+    ws_frame_bytes(mut w, 130, text)
+    let data = std.bytes.Bytes.new()
+    data.push_u16_be(1000)
+    data.push_str("Authentication Failure")
+    ws_frame_bytes(mut w, 136, data.view_of())
+    read_ws(mut w, deadline_ms(1000))?
+    check(std.bytes.eq(w.rx.view_of(), text), "server error was lost before close")?
+    w.rx.clear()
+    want_error(try read_ws(mut w, deadline_ms(1000)), .Disconnected)?
+    check(w.rx.len() == 0, "extra data on close")?
+}
+
+// @go ws.TestWSCloseReplyWithoutStatus wire.ws-close
+priv fn ws_close_no_code() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    ws_frame_bytes(mut w, 136, "")
+    want_error(try read_ws(mut w, deadline_ms(1000)), .Disconnected)?
+    check(w.rx.len() == 0 && w.ws.tx.len() == 6, "empty close reply")?
+}
+
+// @go ws.TestWSControlFrameBetweenDataFrames wire.ws-sink
+priv fn ws_pong_mid_message() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    ws_frame_bytes(mut w, 2, "ABC")
+    ws_frame_bytes(mut w, 138, "")
+    ws_frame_bytes(mut w, 0, "DEF")
+    ws_frame_bytes(mut w, 138, "")
+    ws_frame_bytes(mut w, 128, "GHI")
+    ws_consume(mut w, "ABCDEFGHI")?
+    check(!w.ws.fragmented && w.ws.left == 0, "unfinished message")?
+}

@@ -1,0 +1,152 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn with_deadline(s: Stream, timeout: JetStream) -> Stream {
+    let copy = s.clone()
+    copy.js.timeout_ms = timeout.timeout_ms
+    copy
+}
+
+priv fn verify_stored(m: StoredMessage, direct: bool, headers: bool) fails { Error } {
+    let expected = if headers { "msg with headers" } else { "msg 1 on subject B" }
+    check(m.text()? == expected, "wrong stored data for sequence ${m.seq}")?
+    if !direct { check(m.headers.fields.len() == (if headers { 2 } else { 0 }), "wrong header count")? }
+    if headers {
+        let data = m.headers.values("X-Nats-Test-Data")
+        let key = m.headers.values("X-Nats-Key")
+        check(data.len() == 1 && data[0] == "test_data" && key.len() == 1 && key[0] == "123", "wrong headers")?
+    }
+}
+
+priv fn stored_reads(mut c: Client, direct: bool) needs { TestHost } fails { Error } {
+    let offset = if direct { 1u64 } else { 0u64 }
+    let s = numbered_stream(mut c, direct, 1, 4)?
+    let msg = Message.new(if direct { "BAR.C" } else { "FOO.C" }, "msg with headers")
+    msg.headers.add("X-Nats-Test-Data", "test_data")?
+    msg.headers.add("X-Nats-Key", "123")?
+    let _ = s.js.publish_msg(mut c, msg)?
+    s.delete_msg(mut c, 3)?
+    s.delete_msg(mut c, 5)?
+    let long = with_deadline(s, JetStream { timeout_ms: 5000 })
+    verify_stored(long.get_msg(mut c, 2)?, direct, false)?
+    row_ok(offset)
+    verify_stored(s.get_msg(mut c, 2)?, direct, false)?
+    row_ok(2 + offset)
+    expect_missing(try s.get_msg(mut c, 3))?
+    row_ok(4 + offset)
+    expect_missing(try s.get_msg(mut c, 50))?
+    row_ok(6 + offset)
+    let opts = GetOptions { seq: 1, next_by_subj: "*.C" }
+    verify_stored(s.get_message(mut c, opts)?, direct, true)?
+    row_ok(8 + offset)
+    verify_stored(s.get_msg(mut c, 9)?, direct, true)?
+    row_ok(10 + offset)
+    js_timeout() { short => try with_deadline(s, short).get_msg(mut c, 1) }?
+    row_ok(12 + offset)
+}
+
+// @go jetstream/test/stream.TestGetMsg js-control
+priv fn js_get_stored_message() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let errors = ""
+    for direct in [false, true] { test_issues(mut errors, "direct=$direct", try stored_reads(mut c, direct)) }
+    check(errors.is_empty(), errors)?
+}
+
+// @go jetstream/test/stream.TestGetLastMsgForSubject js-control
+priv fn js_last_stored_message() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    for direct in [false, true] {
+        let offset = if direct { 1u64 } else { 0u64 }
+        let s = numbered_stream(mut c, direct, 1, 4)?
+        let long = with_deadline(s, JetStream { timeout_ms: 5000 })
+        check(long.get_last_msg(mut c, "*.A")?.text()? == "msg 4 on subject A", "with deadline")?
+        row_ok(offset)
+        check(s.get_last_msg(mut c, "*.A")?.text()? == "msg 4 on subject A", "default deadline")?
+        row_ok(2 + offset)
+        check(long.get_last_msg(mut c, ">")?.text()? == "msg 4 on subject B", "last in stream")?
+        row_ok(4 + offset)
+        expect_missing(try s.get_last_msg(mut c, "*.Z"))?
+        row_ok(6 + offset)
+        js_timeout() { short => try with_deadline(s, short).get_last_msg(mut c, "*.A") }?
+        row_ok(8 + offset)
+    }
+}
+
+// @go jetstream/test/stream.TestDeleteMsg js-control
+// @go jetstream/test/stream.TestSecureDeleteMsg js
+priv fn js_message_deletion() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let secure = port_id().ends_with(".TestSecureDeleteMsg")
+    let s = numbered_stream(mut c, false, 1, 4)?
+    let monitor = subscribe(mut c, r"$JS.API.STREAM.MSG.DELETE.foo")?
+    for seq in [3u64, 2] {
+        if secure {
+            if seq == 2 { break }
+            s.secure_delete_msg(mut c, seq)?
+        } else {
+            if seq == 3 { s.js.timeout_ms = 5000 } else { s.js = JetStream {} }
+            s.delete_msg(mut c, seq)?
+        }
+        let wire = next_for(mut c, monitor, 5000)?.text()?
+        check(wire.contains("\"no_erase\":true") != secure, "no_erase flag in $wire")?
+        expect_missing(try s.get_msg(mut c, seq))?
+        row_ok(if seq == 3 { 0 } else { 1 })
+    }
+    if secure {
+        want_error(try s.secure_delete_msg(mut c, 10), .JetStream)?
+        row_ok(1)
+    } else {
+        want_error(try s.delete_msg(mut c, 10), .JetStream)?
+        row_ok(2)
+        js_timeout() { short => try with_deadline(s, short).delete_msg(mut c, 1) }?
+        row_ok(3)
+    }
+}
+
+priv fn purge_stream_row(i: u64, req: PurgeOptions, expected: Vec<u64>) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    for n in 0..5 {
+        let _ = s.js.publish(mut c, "FOO.1", "msg $n on FOO.1")?
+        let _ = s.js.publish(mut c, "FOO.2", "msg $n on FOO.2")?
+    }
+    if i == 7 { want_error(try s.purge(mut c, req), .Invalid)?; return }
+    if i == 8 { js_timeout() { short => try with_deadline(s, short).purge(mut c, req) }?; return }
+    if i != 1 { s.js.timeout_ms = 5000 }
+    let _ = s.purge(mut c, req)?
+    let consumer = s.js.bind_pull(s.create_or_update_consumer(mut c, ConsumerConfig {})?)?
+    let seen = 0u64
+    loop {
+        let batch = consumer.fetch_no_wait(mut c, 1)?
+        batch.check()?
+        if batch.messages.is_empty() { break }
+        let seq = batch.messages[0].metadata()?.stream_seq
+        check(seen < expected.len() && expected[seen] == seq, "unexpected seq $seq at $seen")?
+        seen += 1
+    }
+    check(seen == expected.len(), "received $seen of ${expected.len()}")?
+}
+
+// @go jetstream/test/stream.TestPurgeStream js-control
+priv fn js_purge_stream() needs { TestHost } fails { Error } {
+    let options = [
+        PurgeOptions {}, PurgeOptions {}, PurgeOptions { filter: "FOO.2" }, PurgeOptions { seq: 5 },
+        PurgeOptions { keep: 3 }, PurgeOptions { filter: "FOO.2", seq: 8 },
+        PurgeOptions { filter: "FOO.2", keep: 3 }, PurgeOptions { seq: 5, keep: 3 }, PurgeOptions {},
+    ]
+    let expected: Vec<Vec<u64>> = [
+        [], [], [1, 3, 5, 7, 9], [5, 6, 7, 8, 9, 10], [8, 9, 10], [1, 3, 5, 7, 8, 9, 10],
+        [1, 3, 5, 6, 7, 8, 9, 10], [], [],
+    ]
+    let errors = ""
+    for i in 0..options.len() {
+        go_row(mut errors, i, try purge_stream_row(i, options[i], expected[i]))
+    }
+    check(errors.is_empty(), errors)?
+}

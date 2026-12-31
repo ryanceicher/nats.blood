@@ -1,0 +1,72 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn object_from_file(mut c: Client, store: ObjectStore, name: str) needs { TestHost } fails { Error } {
+    let _ = store.put_file(mut c, ObjectMeta { name: name.clone() }, name) catch {
+        std.sys.IoError { .. } => fail invalid("could not upload $name"),
+        e => fail e,
+    }
+}
+
+priv fn download_file(mut c: Client, store: ObjectStore, name: str, path: str) needs { TestHost } fails { Error } {
+    let _ = store.get_file(mut c, name, path) catch {
+        std.sys.IoError { .. } => fail invalid("could not download $path"),
+        e => fail e,
+    }
+}
+
+priv fn port_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_regular_bounded(path, 67108864) catch { _ => fail invalid("could not read $path") }
+}
+
+priv fn write_port_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_atomic(path, bytes) catch { _ => fail invalid("could not write $path") }
+}
+
+// @go jetstream/test/object.TestObjectGetFileReplacesExistingContents js
+// @go test/object.TestObjectGetFileReplacesExistingContents js
+priv fn object_replace_file() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "FILES")?
+    for data in ["new", ""] {
+        let _ = store.put_bytes(mut c, "object", data)?
+        write_port_file("object", "previous contents")?
+        download_file(mut c, store, "object", "object")?
+        let restored = port_file("object")?
+        check(std.bytes.eq(restored.view_of(), data), "replacing file with ${data.len()} bytes")?
+        row_ok(if data.is_empty() { 1 } else { 0 })
+    }
+}
+
+// @go jetstream/test/object.TestObjectFileBasics js
+// @go test/object.TestObjectFileBasics js
+priv fn object_file_basics() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "FILES")?
+    let blob = random_blob(8 * 1024 * 1024 + 33)?
+    write_port_file("objfile", blob.view_of())?
+    object_from_file(mut c, store, "objfile")?
+    write_port_file("objfileresult", "")?
+    download_file(mut c, store, "objfile", "objfileresult")?
+    let original = port_file("objfile")?
+    let restored = port_file("objfileresult")?
+    check(std.bytes.eq(original.view_of(), restored.view_of()), "8 MiB file round trip")?
+}
+
+// @go jetstream/test/object.TestObjectMulti object-files
+// @go test/object.TestObjectMulti legacy-object-files
+priv fn object_go_sources() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "TEST_FILES")?
+    let names = setting("PORT_FILES")?
+    for file in names.split_views(",") { object_from_file(mut c, store, file.to_owned())? }
+    store.seal(mut c)?
+    let js = JetStream {}
+    let _ = js.stream_info(mut c, "OBJ_TEST_FILES")?
+    let restored = read_object(mut c, store, "object_test.go")?
+    let original = port_file("object_test.go")?
+    check(std.bytes.eq(original.view_of(), restored.view_of()), "Go test file differs")?
+}

@@ -1,0 +1,117 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn ordered_asset(mut c: Client, data: [u8], width: u64, eof: bool) -> Stream
+    needs { Network } fails { Error } {
+    let js = JetStream { timeout_ms: 10000, max_pending: 2048 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "OBJECT", subjects: ["a"], storage: .Memory })?
+    let stream = js.bind_stream(js.stream_info(mut c, "OBJECT")?)?
+    let pub = js.publisher(mut c)?
+    defer release_publisher(mut c, move pub)
+    let start = 0u64
+    while start < data.len() {
+        let end = std.num.min(data.len(), start + width)
+        if eof {
+            let msg = Message.new("a", data[start..end])
+            msg.headers.set("data", "true")?
+            let _ = pub.publish_msg(mut c, msg)?
+        } else { let _ = pub.publish(mut c, "a", data[start..end])? }
+        start = end
+    }
+    if eof { let _ = pub.publish(mut c, "a", "")? }
+    let until = deadline_ms(1000)
+    pub.complete_with(mut c) { move receipt => let _ = receipt.ack()? }?
+    let _ = remaining_ms(until)?
+    stream
+}
+
+priv fn asset_read(cfg: SubscriptionPlan, digest: str, callback: bool)
+    needs { Inboxes, Messaging, std.sys.Random, std.sys.Clock } fails { Error } {
+    let js = SharedJetStream {}
+    let p = cfg.ordered_push_shared(js)?
+    defer { let _ = release_shared_ordered_push(move p) }
+    let hash = std.crypto.Sha256.new()
+    let end = deadline_ms(5000)
+    let eof = false
+    if callback {
+        let _ = p.consume(5000) { m =>
+            let _ = remaining_ms(end)?
+            if m.data.is_empty() { eof = true; .Stop }
+            else { hash.update(m.data.view_of()); .Continue }
+        }?
+    } else {
+        while std.sys.Clock.now() < end && p.next(1000)? is .Some(m) {
+            if m.data.is_empty() { eof = true; break }
+            hash.update(m.data.view_of())
+        }
+    }
+    check(eof && object_digest(mut hash) == digest, "missing EOF or altered ordered content")?
+}
+
+priv fn asset_loss(cfg: SubscriptionPlan, digest: str, pattern: str, last: u64, callback: bool,
+                   plan: std.sync.Mutex<LossPlan>)
+    needs { Inboxes, Messaging, std.sys.Random, std.sys.Clock } fails { Error } {
+    plan.with { mut state => state = LossPlan { pattern: pattern.clone(), last } }
+    asset_read(cfg, digest, callback)?
+    let n = loss_count(plan)?
+    if pattern == "multi" { check(n > 1, "only $n injected losses")? }
+    else { check(n == (if pattern == "none" { 0 } else { 1 }), "unexpected drop count $n")? }
+}
+
+priv fn ordered_asset_rows(bus: SharedClient, cfg: SubscriptionPlan, digest: str, last: u64, plan: std.sync.Mutex<LossPlan>)
+    needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    let errors = ""
+    provide { Messaging.Shared(bus) } {
+        for pattern in ["none", "single", "multi", "first", "last"] {
+            for cb in [true, false] {
+                test_issues(mut errors, "$pattern callback=$cb", try asset_loss(cfg, digest, pattern, last, cb, plan))
+            }
+        }
+    }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn asset_filter(o: Options, cfg: SubscriptionPlan, digest: str, last: u64, plan: std.sync.Mutex<LossPlan>)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    let options = o.clone()
+    options.filter_subject = "a"
+    provide { PortLoss(plan) } {
+        with_shared(options, SharedOptions {}) { bus => ordered_asset_rows(bus, cfg, digest, last, plan)? }?
+    }
+}
+
+priv fn invalid_ordered_options(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let invalid_settings: Vec<SubscriptionOption> = [
+        .Durable("dlc"), .Ack(.Explicit), .MaxDeliver(10), .DeliverySubject("some.subject"),
+        .Queue("workers"), .Bind(Consumer { stream: "OBJECT", name: "borrowed" }),
+    ]
+    for setting in move invalid_settings {
+        let plan = SubscriptionPlan.new([.Subject("a"), setting])?
+        let result = try plan.ordered_push(js, mut c)
+        match move result {
+            .Ok(sub) => { release_ordered_push(mut c, move sub); fail invalid("bad ordered subscription accepted") },
+            .Err(e) => check(e.kind == .Invalid && e.reason.contains("ordered consumer"), e.reason)?,
+        }
+    }
+}
+
+// @go test/js_internal.TestJetStreamOrderedConsumer reject-js
+priv fn ordered_consumer_internal() needs { TestHost } fails { Error } {
+    for name in ["durable", "ack", "max_deliver", "subject"] {
+        type_rejected("ordered_push_$name", "extra_struct_field")?
+    }
+    let c = open_test()?
+    defer close(move c)
+    let raw = random_blob(1024 * 1024)?
+    let data = std.enc.base64_str(raw.view_of(), .Standard)
+    let hash = std.crypto.Sha256.new()
+    hash.update(data)
+    let digest = object_digest(mut hash)
+    let s = ordered_asset(mut c, data, 1024, true)?
+    invalid_ordered_options(mut c, s.js)?
+    let cfg = SubscriptionPlan.new([.Subject("a"), .StartTime(s.cache.created.clone()), .HeartbeatMs(250)])?
+    let last = s.js.stream_info(mut c, "OBJECT")?.state.last_seq
+    let plan = std.sync.Mutex.new(LossPlan { pattern: "none" })
+    defer { let _ = std.sync.Mutex.into_inner(move plan) }
+    asset_filter(opts()?, cfg, digest, last, plan)?
+}

@@ -1,0 +1,250 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn kv_event(mut c: Client, mut w: KeyWatcher, key: str, value: str, rev: u64, op: KeyValueOp)
+    needs { Network } fails { Error } {
+    let .Entry(e) = w.next(mut c, 1000)? else { fail invalid("unexpected ready at $key revision $rev") }
+    check(e.key == key && e.operation == op && e.text()? == value && e.revision == rev,
+          "wanted $key $op at $rev, received ${e.key} ${e.operation} at ${e.revision}")?
+}
+
+priv fn kv_ready(mut c: Client, mut w: KeyWatcher) needs { Network } fails { Error } {
+    check(w.next(mut c, 1000)? is .Ready, "missing initial state marker")?
+}
+
+priv fn kv_wildcard_data(mut c: Client, kv: KeyValue) needs { Network } fails { Error } {
+    let _ = kv.put(mut c, "t.name", "rip")?
+    let _ = kv.put(mut c, "t.name", "ik")?
+    let _ = kv.put(mut c, "t.age", "22")?
+    let _ = kv.put(mut c, "t.age", "44")?
+}
+
+priv fn kv_live_updates(mut c: Client, kv: KeyValue, empty_filters: bool) needs { Network } fails { Error } {
+    let w = if empty_filters { kv.watch_filtered(mut c, [], WatchOptions {})? }
+            else { kv.watch_all(mut c, WatchOptions {})? }
+    defer release_watcher(mut c, move w)
+    kv_ready(mut c, mut w)?
+    let _ = kv.create(mut c, "name", "derek")?
+    kv_event(mut c, mut w, "name", "derek", 1, .Put)?
+    let _ = kv.put(mut c, "name", "rip")?
+    kv_event(mut c, mut w, "name", "rip", 2, .Put)?
+    let _ = kv.put(mut c, "name", "ik")?
+    kv_event(mut c, mut w, "name", "ik", 3, .Put)?
+    let _ = kv.put(mut c, "age", "22")?
+    kv_event(mut c, mut w, "age", "22", 4, .Put)?
+    let _ = kv.put(mut c, "age", "33")?
+    kv_event(mut c, mut w, "age", "33", 5, .Put)?
+    let _ = kv.delete(mut c, "age")?
+    kv_event(mut c, mut w, "age", "", 6, .Delete)?
+    w.stop(mut c)
+    if empty_filters { return }
+    kv_wildcard_data(mut c, kv)?
+    let wildcard = kv.watch(mut c, "t.*", WatchOptions {})?
+    defer release_watcher(mut c, move wildcard)
+    kv_event(mut c, mut wildcard, "t.name", "ik", 8, .Put)?
+    kv_event(mut c, mut wildcard, "t.age", "44", 10, .Put)?
+    kv_ready(mut c, mut wildcard)?
+    wildcard.stop(mut c)
+    let multi = kv.watch_filtered(mut c, ["t.name", "name"], WatchOptions {})?
+    defer release_watcher(mut c, move multi)
+    kv_event(mut c, mut multi, "name", "ik", 3, .Put)?
+    kv_event(mut c, mut multi, "t.name", "ik", 8, .Put)?
+    kv_ready(mut c, mut multi)?
+    let _ = kv.purge(mut c, "name")?
+    kv_event(mut c, mut multi, "name", "", 11, .Purge)?
+}
+
+priv fn kv_bad_watch(mut c: Client, kv: KeyValue, filter: str, options: WatchOptions)
+    -> str needs { Network } fails { Error } {
+    let result = if filter == ">" { try kv.watch_all(mut c, options) }
+                 else { try kv.watch(mut c, filter, options) }
+    match move result {
+        .Err(e) => {
+            check(e.kind == .Invalid, "watch input routed to server - ${e.reason}")?
+            e.reason
+        },
+        .Ok(w) => {
+            release_watcher(mut c, move w)
+            fail invalid("invalid watch accepted - $filter")
+        },
+    }
+}
+
+priv fn kv_history_updates(mut c: Client, kv: KeyValue) -> str needs { Network } fails { Error } {
+    let _ = kv.create(mut c, "name", "derek")?
+    let _ = kv.put(mut c, "name", "rip")?
+    let _ = kv.put(mut c, "name", "ik")?
+    let _ = kv.put(mut c, "age", "22")?
+    let _ = kv.put(mut c, "age", "33")?
+    let _ = kv.delete(mut c, "age")?
+    let .Err(err) = try WatchOptions {}.with_history()?.with_updates_only() else { fail invalid("accepted conflicting watch options") }
+    check(err.kind == .Invalid, "expected invalid watch options")?
+    let reason = err.reason.clone()
+    let opts = WatchOptions { include_history: true }
+    let w = kv.watch_all(mut c, opts)?
+    defer release_watcher(mut c, move w)
+    kv_event(mut c, mut w, "name", "derek", 1, .Put)?
+    kv_event(mut c, mut w, "name", "rip", 2, .Put)?
+    kv_event(mut c, mut w, "name", "ik", 3, .Put)?
+    kv_event(mut c, mut w, "age", "22", 4, .Put)?
+    kv_event(mut c, mut w, "age", "33", 5, .Put)?
+    kv_event(mut c, mut w, "age", "", 6, .Delete)?
+    kv_ready(mut c, mut w)?
+    let _ = kv.put(mut c, "name", "pp")?
+    kv_event(mut c, mut w, "name", "pp", 7, .Put)?
+    w.stop(mut c)
+    kv_wildcard_data(mut c, kv)?
+    let wildcard = kv.watch(mut c, "t.*", opts)?
+    defer release_watcher(mut c, move wildcard)
+    kv_event(mut c, mut wildcard, "t.name", "rip", 8, .Put)?
+    kv_event(mut c, mut wildcard, "t.name", "ik", 9, .Put)?
+    kv_event(mut c, mut wildcard, "t.age", "22", 10, .Put)?
+    kv_event(mut c, mut wildcard, "t.age", "44", 11, .Put)?
+    kv_ready(mut c, mut wildcard)?
+    let _ = kv.put(mut c, "t.name", "pp")?
+    kv_event(mut c, mut wildcard, "t.name", "pp", 12, .Put)?
+    reason
+}
+
+priv fn kv_watch_latest(mut c: Client, kv: KeyValue, resume: bool) -> str needs { Network } fails { Error } {
+    let _ = kv.create(mut c, "name", "derek")?
+    let _ = kv.put(mut c, "name", "rip")?
+    let _ = kv.put(mut c, "age", "22")?
+    if resume {
+        let first = kv.watch_all(mut c, WatchOptions { resume_from_revision: 2 })?
+        defer release_watcher(mut c, move first)
+        kv_event(mut c, mut first, "name", "rip", 2, .Put)?
+        kv_event(mut c, mut first, "age", "22", 3, .Put)?
+        first.stop(mut c)
+        let _ = kv.put(mut c, "name2", "ik")?
+        let next = kv.watch_all(mut c, WatchOptions { resume_from_revision: 3 })?
+        defer release_watcher(mut c, move next)
+        kv_event(mut c, mut next, "age", "22", 3, .Put)?
+        kv_event(mut c, mut next, "name2", "ik", 4, .Put)?
+        return ""
+    }
+    let .Err(err) = try WatchOptions {}.with_updates_only()?.with_history() else { fail invalid("accepted conflicting watch options") }
+    check(err.kind == .Invalid, "expected invalid watch options")?
+    let reason = err.reason.clone()
+    let opts = WatchOptions { updates_only: true }
+    let w = kv.watch_all(mut c, opts)?
+    defer release_watcher(mut c, move w)
+    let _ = kv.put(mut c, "name", "pp")?
+    kv_event(mut c, mut w, "name", "pp", 4, .Put)?
+    let _ = kv.put(mut c, "age", "44")?
+    kv_event(mut c, mut w, "age", "44", 5, .Put)?
+    let _ = kv.delete(mut c, "age")?
+    kv_event(mut c, mut w, "age", "", 6, .Delete)?
+    w.stop(mut c)
+    kv_wildcard_data(mut c, kv)?
+    let wildcard = kv.watch(mut c, "t.*", opts)?
+    defer release_watcher(mut c, move wildcard)
+    let _ = kv.put(mut c, "t.name", "pp")?
+    kv_event(mut c, mut wildcard, "t.name", "pp", 11, .Put)?
+    let _ = kv.put(mut c, "t.age", "66")?
+    kv_event(mut c, mut wildcard, "t.age", "66", 12, .Put)?
+    reason
+}
+
+// @go jetstream/test/kv.TestKeyValueWatch js
+// @go test/kv.TestKeyValueWatch js
+priv fn kv_watch_cases() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let legacy = legacy_test()
+    let offset = if legacy { 3u64 } else { 4u64 }
+    let issues = ""
+    go_row(mut issues, 0, try kv_live_updates(mut c, test_bucket(mut c, "WATCH", 1)?, false))
+    go_row(mut issues, offset + 1, try kv_live_updates(mut c, test_bucket(mut c, "NO_FILTERS", 1)?, true))
+    go_row(mut issues, 1, try {
+        let history = kv_history_updates(mut c, test_bucket(mut c, "HISTORY", 64)?)?
+        if legacy { check(history.contains("updates only can not be used with include history"), "wrong diagnostic - $history")? }
+    })
+    go_row(mut issues, 2, try {
+        let updates = kv_watch_latest(mut c, test_bucket(mut c, "UPDATES", 64)?, false)?
+        if legacy { check(updates.contains("include history can not be used with updates only"), "wrong diagnostic - $updates")? }
+    })
+    if !legacy {
+        go_row(mut issues, 3, try { let _ = kv_watch_latest(mut c, test_bucket(mut c, "RESUME", 1)?, true)? })
+    }
+    let kv = test_bucket(mut c, "INVALID", 1)?
+    for bad in ["", "a.>.b", "foo.", "foo..bar", "a..b.c"] {
+        let _ = kv_bad_watch(mut c, kv, bad, WatchOptions {})?
+    }
+    let _ = kv_bad_watch(mut c, kv, "foo", WatchOptions { include_history: true, updates_only: true })?
+    row_ok(offset)
+    let w = kv.watch_all(mut c, WatchOptions {})?
+    defer release_watcher(mut c, move w)
+    kv_ready(mut c, mut w)?
+    let limit = deadline_ms(100)
+    w.stop(mut c)
+    want_error(try w.next(mut c, remaining_ms(limit)?), .Closed)?
+    let _ = remaining_ms(limit)?
+    row_ok(offset + 2)
+    if legacy {
+        let extra = test_bucket(mut c, "WATCH_ERROR", 1)?
+        let _ = extra.put(mut c, "test1", "value1")?
+        let _ = extra.put(mut c, "test2", "value2")?
+        let errors = extra.watch_all(mut c, WatchOptions {})?
+        defer release_watcher(mut c, move errors)
+        let seen: u64 = 0
+        while errors.next(mut c, 2000)? is .Entry(_) { seen += 1 }
+        check(seen >= 2, "missing legacy initial updates")?
+        go_row(mut issues, 6, try with_shared(opts()?, SharedOptions {}) { bus => watch_channels(bus, extra)? })
+    }
+    check(issues.is_empty(), issues)?
+}
+
+// @go test/kv.TestKeyValueWatcherStopTimer js
+priv fn kv_watch_stop_timer() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 100 }
+    let kv = js.create_key_value(mut c, KeyValueConfig { bucket: "TEST" })?
+    for i in 0..1000 { let _ = kv.put(mut c, "key-$i", "val")? }
+    let w = kv.watch_all(mut c, WatchOptions {})?
+    defer release_watcher(mut c, move w)
+    w.stop(mut c)
+    wait_ms(500)?
+    check(w.is_closed(c), "watch active after stop")?
+}
+
+priv fn kv_cancel_watch(js: SharedJetStream, waiting: bool)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let kv = js.create_key_value(KeyValueConfig { bucket: "WATCHCTX" })?
+    scope {
+        let token = std.tasks.scope_token()
+        let w = kv.watch_all(WatchOptions {})?
+        defer { let _ = release_shared_watcher(move w) }
+        if waiting {
+            check(w.next(1000)? is .Ready, "watch ready")?
+            let cancel = fork { let _ = token.wait_timeout(250000000); token.cancel() }
+            let stopped = try w.next(5000)
+            std.tasks.Task.join_ok(move cancel)
+            check(stopped is .Err(Error { kind: .Cancelled, .. }) ||
+                  stopped is .Err(Error { kind: .Closed, .. }), "cancel did not interrupt pending watch read")?
+        } else {
+            token.cancel()
+            let flag = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move flag)
+            let _ = flag.wait_timeout(500000000)
+            let auto_stopped = w.is_closed()
+            want_error(try w.stop_checked(), .NoSubscription)?
+            w.stop()
+            check(auto_stopped, "watch still active 500ms after scope cancellation")?
+        }
+    }
+}
+
+priv fn kv_watch_on_bus(bus: SharedClient, waiting: bool) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } { kv_cancel_watch(SharedJetStream {}, waiting)? }
+}
+
+// @go jetstream/test/kv.TestKeyValueWatchContext js
+// @go test/kv.TestKeyValueWatchContext js
+// @go jetstream/test/kv.TestKeyValueWatchContextUpdates js
+// @go test/kv.TestKeyValueWatchContextUpdates js
+priv fn kv_watch_context() needs { TestHost } fails { Error } {
+    let waiting = port_id().ends_with("Updates")
+    with_shared(opts()?, SharedOptions {}) { bus => kv_watch_on_bus(bus, waiting)? }?
+}

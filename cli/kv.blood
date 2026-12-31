@@ -1,0 +1,128 @@
+namespace natscli
+
+priv const KV_HELP: str = """
+Usage: nats kv COMMAND [ARGS]
+  list | info BUCKET | drop BUCKET
+  create BUCKET [HISTORY]
+  config create|update JSON
+  keys BUCKET [PATTERN]
+  get BUCKET KEY [REVISION]
+  put|add BUCKET KEY DATA            Set or create a key
+  update BUCKET KEY REVISION DATA    Compare and set
+  delete|purge BUCKET KEY [REVISION]
+  history BUCKET KEY
+  watch BUCKET PATTERN [COUNT]
+Use '-' for DATA or JSON on stdin. NATS_RAW=1 prints only the value.
+Set NATS_LEADER_READS=1 to look up keys on the bucket's stream leader.
+"""
+
+priv fn cli_kv_watch(kv: nats.KeyValue, mut c: nats.Client, key: str, count: u64, out: Output)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let w = kv.watch(mut c, key, nats.WatchOptions {})?
+    defer nats.release_watcher(mut c, move w)
+    let received: u64 = 0
+    while count == 0 || received < count {
+        match w.next(mut c, std.u64.MAX)? {
+            .Ready => std.sys.Stdio.eprintln("Snapshot complete"),
+            .Entry(entry) => {
+                print_entry(out, entry)?
+                received += 1
+            },
+        }
+    }
+}
+
+priv enum KvCommand {
+    List,
+    Create { bucket: str, history: u64 },
+    Configure { create: bool, source: str },
+    Drop(str),
+    Bucket { name: str, operation: KeyOperation },
+}
+
+priv enum KeyOperation {
+    Info,
+    Keys(str),
+    Get { key: str, revision: u64 },
+    Put { key: str, source: str, create: bool },
+    Update { key: str, source: str, revision: u64 },
+    Delete { key: str, options: nats.DeleteOptions },
+    History(str),
+    Watch { key: str, count: u64 },
+}
+
+priv fn parse_kv(args: Vec<str>) -> KvCommand fails { nats.Error } {
+    let n = args.len()
+    let cmd = args[1]
+    if cmd == "list" && n == 2 { return .List }
+    if n < 3 { fail invalid(KV_HELP) }
+    let name = args[2].clone()
+    if cmd == "create" && n <= 4 { return .Create { bucket: name, history: number(args.get(3) ?? "1")? } }
+    if cmd == "config" && n == 4 && (name == "create" || name == "update") {
+        return .Configure { create: name == "create", source: args[3].clone() }
+    }
+    if cmd == "drop" && n == 3 { return .Drop(name) }
+    let key = args.get(3) ?? ">"
+    let operation: KeyOperation = match cmd {
+        "info" if n == 3 => .Info,
+        "keys" if n <= 4 => .Keys(key),
+        "get" if n == 4 || n == 5 => .Get { key, revision: number(args.get(4) ?? "0")? },
+        "put" | "add" if n == 5 => .Put { key, source: args[4].clone(), create: cmd == "add" },
+        "update" if n == 6 => .Update { key, source: args[5].clone(), revision: number(args[4])? },
+        "delete" | "purge" if n == 4 || n == 5 => {
+            let options = nats.DeleteOptions { purge: cmd == "purge" }
+            if n == 5 { options.revision = .Some(number(args[4])?) }
+            .Delete { key, options }
+        },
+        "history" if n == 4 => .History(key),
+        "watch" if n == 4 || n == 5 => .Watch { key, count: number(args.get(4) ?? "0")? },
+        _ => fail invalid(KV_HELP),
+    }
+    .Bucket { name, operation }
+}
+
+priv fn cli_kv(js: nats.JetStream, mut c: nats.Client, cmd: KvCommand, out: Output, leader: bool)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    match cmd {
+        .List => output_line(std.json.encode(js.key_value_names(mut c)?))?,
+        .Create { bucket, history } => {
+            let _ = js.create_key_value(mut c, nats.KeyValueConfig { bucket: bucket.clone(), history })?
+        },
+        .Configure { create, source } => {
+            let raw = json_text(source)?
+            let cfg: nats.KeyValueConfig = std.json.decode(raw) catch { _ => fail invalid("invalid bucket config") }
+            if create { let _ = js.create_key_value(mut c, cfg)? }
+            else { let _ = js.update_key_value(mut c, cfg)? }
+        },
+        .Drop(name) => js.delete_key_value(mut c, name)?,
+        .Bucket { name, operation } => {
+            let bucket = js.key_value(mut c, name)?
+            if leader { bucket = bucket.leader_reads() }
+            cli_key(bucket, mut c, operation, out)?
+        },
+    }
+}
+
+priv fn cli_key(kv: nats.KeyValue, mut c: nats.Client, operation: KeyOperation, out: Output)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    match operation {
+        .Info => output_line(std.json.encode(kv.status(mut c)?.info))?,
+        .Keys(pattern) => output_line(std.json.encode(kv.keys_filtered(mut c, [pattern.clone()])?))?,
+        .Get { key, revision } => print_entry(out, kv.get_revision(mut c, key, revision)?)?,
+        .Put { key, source, create } => {
+            let opts = nats.PublishOptions { expected_last_subject_seq: if create { .Some(0) } else { .None } }
+            let data = payload(source, opts.max_body_size(nats.max_payload(c))?)?
+            let rev = if create { kv.create(mut c, key, data.view_of())? }
+                      else { kv.put(mut c, key, data.view_of())? }
+            output_line("$rev")?
+        },
+        .Update { key, source, revision } => {
+            let opts = nats.PublishOptions { expected_last_subject_seq: .Some(revision) }
+            let data = payload(source, opts.max_body_size(nats.max_payload(c))?)?
+            output_line("${kv.update(mut c, key, data.view_of(), revision)?}")?
+        },
+        .Delete { key, options } => output_line("${kv.delete_with(mut c, key, options)?}")?,
+        .History(key) => { for e in kv.history(mut c, key)? { print_entry(out, e)? } },
+        .Watch { key, count } => cli_kv_watch(kv, mut c, key, count, out)?,
+    }
+}

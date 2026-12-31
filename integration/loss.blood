@@ -1,0 +1,135 @@
+namespace verify
+
+// The relay drops either the command or its response. A delayed response
+// is withheld until a second request is in flight on the original socket.
+@derive(Copy, Eq)
+priv enum Loss { Before, After, Late }
+
+priv fn Loss.failure(point: Loss) -> nats.ErrorKind {
+    if point == .Late { .Timeout } else { .Disconnected }
+}
+
+priv fn Loss.wait_ms(point: Loss) -> u64 { if point == .Late { 200 } else { 2000 } }
+
+priv fn check_loss_stats(stats: nats.Stats, publish: bool, point: Loss) fails { nats.Error } {
+    let sent = if publish || point == .After { 2u64 } else if point == .Late { 3u64 } else { 4u64 }
+    let reconnects = if point == .Late { 0u64 } else { 1u64 }
+    expect(stats.reconnects == reconnects && stats.out_msgs == sent, "unexpected reconnect or automatic replay")?
+}
+
+priv fn ambiguous_publish(point: Loss, result: Result<nats.PubAck, nats.Error>) fails { nats.Error } {
+    if result is .Err(e) && e.kind != point.failure() { fail e.clone() }
+    expect(result.is_err(), "lost receipt reported as a successful publish")?
+}
+
+priv fn ambiguous_ack(point: Loss, result: Result<(), nats.Error>, msg: nats.Message) fails { nats.Error } {
+    if result is .Err(e) && e.kind != point.failure() { fail e.clone() }
+    expect(result.is_err() && !msg.acknowledged(), "lost reply reported as a confirmed ACK")?
+}
+
+priv fn replay_receipt(ack: nats.PubAck, point: Loss) fails { nats.Error } {
+    expect(ack.seq == 1 && ack.duplicate == (point != .Before) && ack.stream == "LOSS", "wrong deduplication result")?
+}
+
+priv fn check_attempt(m: nats.Message, attempt: u64) fails { nats.Error } {
+    let meta = m.metadata_view()?
+    expect(meta.stream_seq == 1 && meta.consumer_seq == attempt && meta.num_delivered == attempt &&
+           m.text()? == "one", "unexpected durable delivery after lost ACK")?
+}
+
+priv fn loss_direct(mut c: nats.Client, key: nats.Consumer, publish: bool, point: Loss)
+    needs { nats.Network } fails { nats.Error } {
+    let js = nats.JetStream { timeout_ms: point.wait_ms() }
+    let options = nats.PublishOptions { msg_id: "job-42" }
+    if publish {
+        ambiguous_publish(point, try js.publish_with(mut c, "jobs.loss", "one", options))?
+    } else {
+        let m = js.next_msg(mut c, key, 2000)?
+        check_attempt(m, 1)?
+        let result = try m.double_ack(mut c, point.wait_ms())
+        ambiguous_ack(point, result, m)?
+    }
+    if point != .Late { nats.reconnect(mut c, 2000)? }
+    if publish {
+        replay_receipt(js.publish_with(mut c, "jobs.loss", "one", options)?, point)?
+    } else if point == .Late {
+        expect(js.consumer_info(mut c, key)?.ack_floor.stream_seq == 1, "late ACK crossed replies")?
+    } else if point == .Before {
+        let retry = js.next_msg(mut c, key, 3000)?
+        check_attempt(retry, 2)?
+        retry.double_ack(mut c, 1000)?
+    }
+    check_loss_stats(nats.stats(c), publish, point)?
+}
+
+priv fn loss_shared(bus: nats.SharedClient, key: nats.Consumer, publish: bool, point: Loss)
+    needs { std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.JetStream { timeout_ms: point.wait_ms() }.shared()
+        let options = nats.PublishOptions { msg_id: "job-42" }
+        if publish {
+            ambiguous_publish(point, try js.publish_with("jobs.loss", "one", options))?
+        } else {
+            let m = js.next_msg(key, 2000)?
+            check_attempt(m, 1)?
+            let result = try m.double_ack_shared(point.wait_ms())
+            ambiguous_ack(point, result, m)?
+        }
+        let start = std.sys.Clock.now()
+        while point != .Late && bus.stats()?.reconnects == 0 {
+            expect(std.sys.Clock.now() - start < 2000000000, "shared client failed to recover")?
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        if publish {
+            replay_receipt(js.publish_with("jobs.loss", "one", options)?, point)?
+        } else if point == .Late {
+            expect(js.consumer_info(key)?.ack_floor.stream_seq == 1, "late shared ACK crossed replies")?
+        } else if point == .Before {
+            let retry = js.next_msg(key, 3000)?
+            check_attempt(retry, 2)?
+            retry.double_ack_shared(1000)?
+        }
+        check_loss_stats(bus.stats()?, publish, point)?
+        let state = bus.snapshot()?
+        expect(state.waiting_pulls == 0 && state.waiting_calls == 0, "lost reply retained a waiter")?
+    }
+}
+
+priv fn lost_receipt(mode: str) needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let broker = std.sys.Env.var("NATS_NEXT") ?? ""
+    let relay = std.sys.Env.var("NATS_ADDR") ?? ""
+    expect(!broker.is_empty() && !relay.is_empty(), "missing loss fixture")?
+    let control = nats.connect_url(broker)?
+    defer nats.close(move control)
+    let js = nats.JetStream {}
+    let publish = mode.contains("-pub-")
+    let point = if mode.ends_with("-late") { Loss.Late }
+                else if mode.ends_with("-after") { Loss.After } else { Loss.Before }
+    let _ = js.create_stream(mut control, nats.StreamConfig {
+        name: "LOSS", subjects: ["jobs.loss"], storage: .Memory,
+    })?
+    let key = nats.Consumer { stream: "LOSS", name: "worker" }
+    if !publish {
+        let _ = js.create_consumer(mut control, key.stream, nats.ConsumerConfig {
+            durable_name: key.name.clone(), ack_wait: 500000000, max_deliver: 3,
+        })?
+        let _ = js.publish(mut control, "jobs.loss", "one")?
+    }
+    let opts = nats.Options {
+        servers: [relay, broker], randomize: false, reconnect_wait_ms: 20, reconnect_jitter_ms: 0,
+    }
+    if mode.starts_with("loss-shared-") {
+        nats.with_shared(opts, nats.SharedOptions {}) { bus => loss_shared(bus, key, publish, point)? }?
+    } else {
+        nats.with_client(opts) { c => loss_direct(mut c, key, publish, point)? }?
+    }
+    let stream = js.stream_info(mut control, "LOSS")?
+    expect(stream.state.messages == 1 && stream.state.last_seq == 1, "duplicate stored after reconnect")?
+    if !publish {
+        let info = js.consumer_info(mut control, key)?
+        let attempts = if point == .Before { 2u64 } else { 1u64 }
+        expect(info.ack_floor.stream_seq == 1 && info.ack_floor.consumer_seq == attempts &&
+               info.num_pending == 0 && info.num_ack_pending == 0 && info.num_waiting == 0,
+               "unsettled delivery after lost ACK")?
+    }
+}

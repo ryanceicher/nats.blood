@@ -1,0 +1,43 @@
+namespace nats
+
+/// Read a file in bounded chunks. The object name comes from meta, never
+/// from an implicit conversion of a local path.
+pub fn ObjectStore.put_file(store: ObjectStore, mut c: Client, meta: ObjectMeta, path: str) -> ObjectInfo
+    needs { Network, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    store.put_from(mut c, meta) { buffer, limit =>
+        std.sys.Fs.read_some_max(fd, mut buffer, limit)?
+    }?
+}
+
+priv fn remove_partial(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(path)) is .Err(_) { return }
+}
+
+/// Download into a uniquely created sibling file, then replace the target
+/// only after digest verification, sync and close all succeed.
+pub fn ObjectStore.get_file(store: ObjectStore, mut c: Client, name: str, path: str) -> ObjectInfo
+    needs { Network, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let reader = store.open_reader(mut c, name)?
+    defer release_reader(mut c, move reader)
+    save_file(path) { reader.next_chunk(mut c)? }?
+    reader.info.clone()
+}
+
+priv fn save_file(path: str, next_chunk: () -> Option<std.bytes.Bytes> fails E)
+    needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError, E } {
+    let tmp = "$path.${random_id()?}.part"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(tmp), .CreateNew, 384)?
+    errdefer remove_partial(tmp)
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        while next_chunk()? is .Some(chunk) {
+            std.sys.Fs.write_all(fd, chunk.view_of())?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.rename(tmp, path)?
+}
+

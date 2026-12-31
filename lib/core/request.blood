@@ -1,0 +1,186 @@
+namespace nats
+
+/// A single response, routed by SID. A unique inbox prevents late replies
+/// from completing another request. Finish or cancel it on the same Client.
+pub struct Request {
+    sid: u64,
+    reply: str,
+    priv deadline: u64,
+    priv buffered: bool = false,
+}
+
+priv fn internal_sub(mut c: Client, reply: str, limit: u64) -> u64 fails { Error } {
+    let sid = start_subscription(mut c, reply, "", limit)?
+    let i = subscription_index(c, sid)?
+    let subs = c.subs.values_view_mut()
+    subs[i].internal = true
+    sid
+}
+
+priv fn retire(mut c: Client, sid: u64) {
+    let .Some(sub) = c.subs.get_view(sid) else { return }
+    let mux = sub.multiplexed
+    forget(mut c, sid)
+    if mux { return }
+    if c.status == .Connected || c.status == .Draining { c.tx.push_str("UNSUB $sid\r\n") }
+}
+
+// A single wildcard SUB per session, with one logical SID per outstanding
+// request. The request branch is distinct from inbox() and push/pull inboxes.
+priv fn mux_token(subject: str) -> Option<u64> {
+    let raw: [u8] = subject
+    let .Some(dot) = std.bytes.rfind_byte(raw, '.') else { return .None }
+    let token = raw[dot + 1..raw.len()]
+    let bytes = [0u8; 8]
+    if token.len() == 8 {
+        if (std.enc.base64_decode_into(token, .UrlNoPad, mut bytes[2..8]) ?? 0) != 6 { return .None }
+    } else if token.len() == 11 {
+        if (std.enc.base64_decode_into(token, .UrlNoPad, mut bytes) ?? 0) != 8 { return .None }
+    } else { return .None }
+    .Some(std.bytes.load_u64_be(bytes, 0))
+}
+
+// Keep the regular reply token eight bytes long. Include the entire SID
+// if a long-running connection ever exhausts its first 48 bits.
+priv fn mux_subject(base: str, sid: u64) -> str {
+    let bytes = [0u8; 8]
+    std.bytes.store_u64_be_slice(mut bytes, 0, sid)
+    let reply = std.text.with_capacity(base.len() + 13)
+    reply.push(base)
+    reply.push("r.")
+    if sid < 281474976710656 { std.enc.push_base64(mut reply, bytes[2..8], 6, .UrlNoPad) }
+    else { std.enc.push_base64(mut reply, bytes, 8, .UrlNoPad) }
+    reply
+}
+
+// Return the validated subscription index so routing does not look it up
+// again. Most replies match the requested inbox. Out-of-order replies
+// still need their own token, exact subject and first-delivery check.
+priv fn mux_index(c: Client, subject: str, wanted: u64) -> Option<u64> {
+    if wanted != 0 && wanted != std.u64.MAX && (try c.subs.index_of(wanted)) is .Ok(i) {
+        let sub = c.subs.values_view()[i]
+        if sub.multiplexed && sub.stats.received == 0 && sub.subject == subject { return .Some(i) }
+    }
+    let .Some(sid) = mux_token(subject) else { return .None }
+    let .Ok(i) = try c.subs.index_of(sid) else { return .None }
+    let sub = c.subs.values_view()[i]
+    if !sub.multiplexed || sub.stats.received != 0 || sub.subject != subject { return .None }
+    .Some(i)
+}
+
+@derive(Copy, Eq)
+priv enum RequestOwner { Client, Buffered, Driver, Control }
+
+priv fn request_inbox(mut c: Client, deadline: u64, owner: RequestOwner) -> Request fails { Error } {
+    if owner == .Control && c.status == .Draining {
+        if c.final_ping != 0 { fail driver_closed() }
+        // The request mux has already been unsubscribed. A single-use
+        // reply subject lets applications finish confirmations for work
+        // already delivered without reopening intake.
+        let reply = inbox(mut c)
+        let sid = track_subscription(mut c, reply, "", 1, false)
+        let index = subscription_index(c, sid)?
+        let subs = c.subs.values_view_mut()
+        subs[index].internal = true
+        sub_command(mut c.tx, reply, "", sid)
+        c.tx.push_str("UNSUB $sid 1\r\n")
+        return Request { sid, reply, deadline }
+    }
+    if c.options.legacy_requests {
+        check_open(c)?
+        let reply = inbox(mut c)
+        let sid = internal_sub(mut c, reply, 1)?
+        return Request { sid, reply, deadline, buffered: owner == .Buffered }
+    }
+    check_open(c)?
+    if c.status == .Draining { fail Error { kind: .Closed, reason: "connection is draining" } }
+    if c.mux_denied { fail denied_error() }
+    if c.mux_sid == 0 {
+        c.sid += 1
+        c.mux_sid = c.sid
+        sub_command(mut c.tx, "${c.inbox_base}r.*", "", c.mux_sid)
+    }
+    let reply = mux_subject(c.inbox_base, c.sid + 1)
+    // The shared driver's request table owns the reply slot. Only direct
+    // callers need a pending queue and a separately addressable subscription.
+    let sid = if owner == .Driver {
+        c.sid += 1
+        c.sid
+    } else { track_subscription(mut c, reply, "", 1, true) }
+    Request { sid, reply, deadline, buffered: owner == .Buffered }
+}
+
+priv fn start_request(mut c: Client, subject: str, headers: Headers, data: [u8], deadline: u64, owner: RequestOwner)
+    -> Request needs { Network } fails { Error } {
+    let mark = mark_output(c, deadline)?
+    errdefer rollback_output(mut c, mark)
+    let req = request_inbox(mut c, deadline, owner)?
+    let sid = req.sid
+    errdefer forget(mut c, sid)
+    let immediate = owner == .Client || owner == .Control
+    publish_to_inbox(mut c, subject, req.reply, headers, data, deadline, immediate)?
+    req
+}
+
+priv fn control_request(mut c: Client, subject: str, data: [u8], until: u64)
+    -> Message needs { Network } fails { Error } {
+    let req = start_request(mut c, subject, Headers {}, data, until, .Control)?
+    finish_request(mut c, req)?
+}
+
+pub fn request_async(mut c: Client, subject: str, headers: Headers, data: [u8], timeout_ms: u64) -> Request
+    needs { Network } fails { Error } {
+    start_request(mut c, subject, headers, data, deadline_ms(timeout_ms), .Client)?
+}
+
+/// Enqueue a pipelined request. The timeout starts here. A full write
+/// buffer, send_pending, flush, or a wait for input sends it to the server.
+/// Cancelling a pending reply does not retract a buffered publication.
+pub fn request_buffered(mut c: Client, subject: str, headers: Headers, data: [u8], timeout_ms: u64) -> Request
+    needs { Network } fails { Error } {
+    start_request(mut c, subject, headers, data, deadline_ms(timeout_ms), .Buffered)?
+}
+
+priv fn request_matches(c: Client, req: Request) -> bool {
+    let .Some(sub) = c.subs.get_view(req.sid) else { return false }
+    sub.internal && sub.subject == req.reply
+}
+
+pub fn cancel_request(mut c: Client, req: Request) needs { Network } fails { Error } {
+    if request_matches(c, req) {
+        retire(mut c, req.sid)
+        send_pending(mut c)?
+    }
+}
+
+pub fn finish_request(mut c: Client, req: Request) -> Message needs { Network } fails { Error } {
+    if !request_matches(c, req) { fail no_subscription() }
+    let sid = req.sid
+    defer retire(mut c, sid)
+    let m = if req.buffered { next_window_reply(mut c, sid, req.deadline)? }
+            else { next_before(mut c, sid, req.deadline)? }
+    check_responder(m)?
+    m
+}
+
+priv fn check_responder(m: Message) fails { Error } {
+    if m.headers.status == 503 && m.data.len() == 0 {
+        fail Error { kind: .NoResponders, code: 503, reason: "no responders available for request" }
+    }
+}
+
+pub fn request_headers(mut c: Client, subject: str, headers: Headers, data: [u8], timeout_ms: u64) -> Message
+    needs { Network } fails { Error } {
+    let req = request_async(mut c, subject, headers, data, timeout_ms)?
+    finish_request(mut c, req)?
+}
+
+pub fn request(mut c: Client, subject: str, data: [u8], timeout_ms: u64) -> Message
+    needs { Network } fails { Error } {
+    request_headers(mut c, subject, Headers {}, data, timeout_ms)?
+}
+
+pub fn request_msg(mut c: Client, m: Message, timeout_ms: u64) -> Message
+    needs { Network } fails { Error } {
+    request_headers(mut c, m.subject, m.headers, m.data.view_of(), timeout_ms)?
+}

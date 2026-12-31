@@ -1,0 +1,201 @@
+namespace verify
+
+priv fn payload_route(value: str) -> nats.Flow {
+    if value == "content" { .Stop } else { .Continue }
+}
+
+priv fn subject_route(subject: str, value: str) -> nats.Flow {
+    if subject != "route.src" { return .Continue }
+    payload_route(value)
+}
+
+priv fn reply_route(subject: str, reply: str, value: str) -> nats.Flow {
+    if reply != "route.dst" { return .Continue }
+    subject_route(subject, value)
+}
+
+priv fn raw_route(m: nats.Message) -> nats.Flow {
+    if !std.bytes.eq(m.data.view_of(), "content") || m.headers.get("Trace") != "preserve" { return .Continue }
+    reply_route(m.subject, m.reply, "content")
+}
+
+priv fn record_route(record: nats.ProtoMessage) -> nats.Flow {
+    if (record.uint(1) ?? 0) != 42 { return .Continue }
+    .Stop
+}
+
+priv fn encoded_routes(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    encoded_registry(bus)?
+    let client = nats.EncodedClient.new(.Some(bus), "default")?
+    let routes: Vec<nats.EncodedCallback<str>> = [
+        .Payload(payload_route), .Subject(subject_route), .Reply(reply_route), .Raw(raw_route),
+    ]
+    for cb in routes {
+        let entry = Option.Some(nats.Binding.callback(cb))
+        let sub = client.subscribe_callback("route.src", entry, "workers") catch {
+            nats.NotCallable {} => fail invalid("function rejected"),
+            e => fail e,
+        }
+        let headers = nats.Headers {}
+        headers.set("Trace", "preserve")?
+        bus.publish_headers("route.src", "route.dst", headers, "content")?
+        expect(sub.listen(500)? == 1, "wrong delivery count")?
+        expect(bus.snapshot()?.subscriptions == 0, "dispatch left a subscription open")?
+    }
+    let pb = nats.EncodedClient.new(.Some(bus), "protobuf")?
+    let item = Option.Some(nats.Binding.callback<nats.ProtoMessage>(.Payload(record_route)))
+    let sub = pb.subscribe_callback("proto", item) catch {
+        nats.NotCallable {} => fail invalid("typed function rejected"),
+        e => fail e,
+    }
+    let msg = nats.ProtoMessage {}
+    msg.add_uint(1, 42)
+    pb.publish("proto", nats.Binding.single(move msg))?
+    expect(sub.listen(500)? == 1, "protobuf callback")?
+    expect(bus.snapshot()?.subscriptions == 0, "leaked proto subscription")?
+}
+
+priv fn tag_body(subject: str, data: [u8], mut out: std.bytes.Bytes) -> Option<nats.Error> {
+    if subject == "denied" { return .Some(invalid("encoder rejected subject")) }
+    out.push_str(subject)
+    out.push_str("|")
+    out.push_bytes(data)
+    .None
+}
+
+priv fn untag_body(subject: str, data: [u8], mut out: std.bytes.Bytes) -> Option<nats.Error> {
+    let n = subject.len()
+    if data.len() <= n || !std.bytes.eq(data[0..n], subject) || data[n] != '|' {
+        return .Some(nats.Error { kind: .Decode, reason: "subject tag mismatch" })
+    }
+    out.push_bytes(data[n + 1..data.len()])
+    .None
+}
+
+priv fn tagged_registry() -> nats.EncoderRegistry fails { nats.Error } {
+    let registry = nats.EncoderRegistry.new()
+    let tag = nats.Encoder { format: .Json, wrap: .Some(tag_body), unwrap: .Some(untag_body) }
+    registry.register("tagged", move tag)?
+    registry
+}
+
+priv fn encoded_registry(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    let registry = tagged_registry()?
+    let missing = try registry.lookup("absent")
+    expect(missing is .Err(nats.Error { kind: .Invalid, .. }), "missing encoder resolved")?
+    expect((try registry.register("", nats.Encoder {})).is_err(), "empty name allowed")?
+    expect(registry.lookup("json")?.format == .Json, "builtin encoder missing")?
+    registry.register("json", nats.Encoder { format: .Gob })?
+    expect(registry.lookup("json")?.format == .Gob, "local encoder override ignored")?
+    expect(nats.EncodedClient.new(.Some(bus), "json")?.encoding() == .Json, "override escaped registry")?
+    let ec = registry.client(.Some(bus), "tagged")?
+    let sid = ec.queue_subscribe("examples", "queue")?
+    let before = bus.stats()?.out_msgs
+    let failure = try ec.publish("denied", nats.Binding.single("invalid"))
+    expect(failure is .Err(nats.Error { kind: .Invalid, .. }) && bus.stats()?.out_msgs == before, "failed wrap published")?
+    bus.publish("examples", "bad-tag")?
+    ec.publish_request("examples", "reply", nats.Binding.single("hello"))?
+    let got = ec.listen<str>(sid, 500) { m, move data =>
+        expect(data == "hello" && m.reply == "reply", "missing decoded data")?
+        expect(m.text()? == "examples|\"hello\"", "wire data")?
+        nats.Flow.Stop
+    }?
+    expect(got == 1 && bus.snapshot()?.subscriptions == 0, "tagged listener delivery")?
+    let error = false
+    while bus.next_event() is .Some(event) {
+        if event.sid == sid && event.error() is .Some(nats.Error { kind: .Decode, .. }) { error = true }
+    }
+    expect(error, "missing subject tag error event")?
+    let ch = std.sync.Channel.new<str>(2)
+    defer std.sync.Channel.release(move ch)
+    let target = ec.subscribe("stream")?
+    expect(ch.try_send("a").is_ok() && ch.try_send("b").is_ok(), "enqueue encoded data")?
+    ch.close()
+    let count = ec.bind_send("stream", nats.Binding.channel(ch)) { _ => {} }?
+    expect(count == 2, "channel dispatch count")?
+    for name in ["a", "b"] {
+        expect(bus.next_for(target, 500)?.text()? == "stream|\"$name\"", "channel bypassed encoder")?
+    }
+    bus.unsubscribe(target)?
+    expect((try ec.bind_receive(nats.SubscriptionOptions { subject: "unused" }, nats.Binding.channel(ch), 10)).is_err(),
+           "accepted closed channel")?
+}
+
+
+priv fn encoded_requests(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let registry = tagged_registry()?
+    let ec = registry.client(.Some(bus), "tagged")?
+    let request = nats.Binding.single("echo")
+    let sid = ec.subscribe("ask")?
+    let bad = try ec.request_raw_with_context(.None, "denied", request)
+    expect(bad is .Err(nats.Error { kind: .Invalid, reason: "invalid context", .. }),
+           "invoked encoder without a context")?
+    let late = try ec.request_raw_with_context(.Some(.Until(0)), "ask", request)
+    expect(late is .Err(nats.Error { kind: .DeadlineExceeded, .. }), "expired request sent")?
+    scope {
+        let worker = fork {
+            let message = bus.next_for(sid, 1000)?
+            expect(message.text()? == "ask|\"echo\"", "request skipped custom encoder")?
+            let headers = nats.Headers {}
+            headers.set("Trace", "preserve")?
+            bus.publish_headers(message.reply, "", headers, "unencoded response")?
+        }
+        let result = try ec.request_raw_with_context(.Some(nats.RequestContext.after_ms(1000)), "ask", request)
+        result_ok(std.tasks.Task.join(move worker))?
+        let msg = match move result { .Ok(m) => m, .Err(e) => fail e }
+        expect(msg.headers.get("Trace") == "preserve" && msg.text()? == "unencoded response",
+               "raw response lost headers or passed through a decoder")?
+    }
+    expect(bus.subscription_stats(sid)?.delivered == 1, "unexpected request")?
+    bus.unsubscribe(sid)?
+}
+
+priv fn encoded_idle(bus: nats.SharedClient, ch: std.sync.Channel<str>, cancel: bool)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    scope {
+        let receiver = fork {
+            let ec = nats.EncodedClient.new(.Some(bus), "default")?
+            let opts = nats.SubscriptionOptions { subject: "idle" }
+            let n = ec.bind_receive(opts, nats.Binding.channel(ch), 2000)?
+            expect(n == 0, "received a phantom message")?
+        }
+        let ready = try await_active(bus, 1, 0)
+        if cancel { std.tasks.Task.cancel(move receiver) } else {
+            ch.close()
+            result_ok(std.tasks.Task.join(move receiver))?
+        }
+        result_ok(ready)?
+    }
+    await_active(bus, 0, 0)?
+    expect(bus.snapshot()?.subscriptions == 0, "idle receiver leaked a subscription")?
+}
+
+priv fn encoded_channels(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let registry = tagged_registry()?
+    let ec = registry.client(.Some(bus), "tagged")?
+    let ch = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move ch)
+    let sid = ec.subscribe("receive")?
+    bus.auto_unsubscribe(sid, 3)?
+    bus.publish("receive", "wrong tag")?
+    ec.publish("receive", nats.Binding.single("first"))?
+    ec.publish("receive", nats.Binding.single("second"))?
+    let n = ec.receive_channel(sid, nats.Binding.channel(ch), 500)?
+    expect(n == 1 && ch.len() == 1, "full output channel counted a dropped value")?
+    let .Ok(s) = ch.try_recv() else { fail invalid("missing channel payload") }
+    expect(s == "first", "channel receiver bypassed the codec")?
+    let failures = 0u64
+    let drops = 0u64
+    while bus.next_event() is .Some(e) {
+        if e.sid != sid { continue }
+        if e.error() is .Some(nats.Error { kind: .Decode, .. }) { failures += 1 }
+        if e.kind == .SlowConsumer && e.error() is .Some(nats.Error { kind: .SlowConsumer, .. }) { drops += 1 }
+    }
+    expect(failures == 1 && drops == 1, "incorrect channel events")?
+    let expired = try ec.bind_receive(nats.SubscriptionOptions { subject: "timeout" }, nats.Binding.channel(ch), 10)
+    expect(expired is .Err(nats.Error { kind: .Timeout, .. }), "channel ignored idle deadline")?
+    bus.flush()?
+    expect(bus.snapshot()?.subscriptions == 0 && !ch.is_closed(), "timeout leaked a subscription or closed the channel")?
+    encoded_idle(bus, ch, true)?
+    encoded_idle(bus, ch, false)?
+}

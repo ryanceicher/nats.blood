@@ -1,0 +1,163 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn push_five(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    for i in 1..=5 { let _ = js.publish(mut c, "FOO.123", "m$i")? }
+}
+
+priv fn receive_push_five(mut c: Client, mut sub: PushSubscription) needs { Network } fails { Error } {
+    let index = 0u64
+    let got = sub.consume(mut c, 3000) { conn, msg =>
+        msg.ack(mut conn)?
+        index += 1
+        check(msg.text()? == "m$index", "push delivery order")?
+        if index == 5 { .Stop } else { .Continue }
+    }?
+    check(got == 5, "received $got of 5")?
+}
+
+priv fn receive_push_with_drain(mut c: Client, mut sub: PushSubscription, stop: bool) needs { Network } fails { Error } {
+    let count = 0u64
+    let received = sub.consume(mut c, 2000) { conn, msg =>
+        wait_ms(50)?
+        msg.ack(mut conn)?
+        count += 1
+        if count == 2 { if stop { .Stop } else { .Drain } } else { .Continue }
+    }?
+    check(received == (if stop { 2 } else { 5 }), "delivered $received after drain/stop")?
+    if stop { wait_ms(100)? }
+    check(sub.is_closed(c), "expected closed push iterator")?
+}
+
+priv fn push_restart(bus: SharedClient) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let _ = js.create_stream(stream_spec("foo", "FOO.*"))?
+        let p = js.create_push_consumer("foo", ConsumerConfig { deliver_subject: bus.inbox()?, idle_heartbeat: 1000000000 })?
+        for i in 1..=5 { let _ = js.publish("FOO.123", "m$i")? }
+        let sub = p.subscribe_shared()?
+        defer release_shared_push(move sub)
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        for _ in 0..5 { let _ = sub.next(2000)? }
+        wait_ms(10)?
+        control("restart 0")?
+        let _ = await_kind(events, .Reconnected, 5000)?
+        let _ = js.stream_info("foo")?
+        for i in 1..=5 { let _ = js.publish("FOO.123", "m$i")? }
+        for _ in 0..5 { let _ = sub.next(2000)? }
+    }
+}
+
+priv layer ReceivePortPush: PushHandler needs { Messaging } {
+    fn installed() -> bool { true }
+    fn handle(mut message: Message) -> Flow fails { Error } {
+        check(message.text()? == "m1", "wrong handler delivery")?
+        message.ack_shared()?
+        .Stop
+    }
+}
+
+priv fn push_background(bus: SharedClient, p: PushConsumer, i: u64) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus), PushHandler.Missing } {
+        let consumer = p.clone()
+        if i == 8 {
+            let before = bus.snapshot()?.subscriptions
+            let .Err(e) = try consumer.serve_shared(2000) else { fail invalid("accepted missing handler") }
+            check(e.kind == .Invalid && e.reason == "message handler required" &&
+                bus.snapshot()?.subscriptions == before, "expected handler required without subscribing")?
+            provide { ReceivePortPush } {
+                check(consumer.serve_shared(2000)? == 1, "did not deliver to installed handler")?
+            }
+        } else {
+            let sub = consumer.subscribe_shared()?
+            let row = if i == 4 { "drain" } else if i == 5 { "closed after drain" } else { "already closed" }
+            with_receiver(sub.receiver(128)) { r => parallel_control(r, row, true)? }?
+        }
+    }
+}
+
+priv fn push_port_case(i: u64, background: bool) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    let cfg = ConsumerConfig { deliver_subject: inbox(mut c) }
+    if i == 2 { cfg.idle_heartbeat = 100000000 }
+    if i == 4 { cfg.idle_heartbeat = 1000000000 }
+    let p = s.create_push_consumer(mut c, cfg)?
+    if (i >= 3 && i <= 6) || i == 8 { push_five(mut c, s.js)? }
+    if background {
+        with_shared(opts()?, SharedOptions {}) { bus => push_background(bus, p, i)? }?
+        return
+    }
+    let sub = p.subscribe(mut c)?
+    defer release_push(mut c, move sub)
+    if i == 0 {
+        push_five(mut c, s.js)?
+        receive_push_five(mut c, mut sub)?
+    } else if i == 1 {
+        want_error(try p.consume(mut c, 500) { _conn, _msg => .Stop }, .Conflict)?
+    } else if i == 2 {
+        want_error(try sub.next(mut c, 300), .Timeout)?
+        s.delete_consumer(mut c, p.key.name)?
+        want_error(try sub.consume(mut c, 2000) { _conn, _msg => .Continue }, .MissedHeartbeat)?
+    } else if i == 3 {
+        receive_push_five(mut c, mut sub)?
+        push_five(mut c, s.js)?
+        wait_ms(100)?
+        check(sub.is_closed(c) && sub.next_optional(mut c, 100)?.is_none(), "stopped reader received new messages")?
+        let fresh = p.subscribe(mut c)?
+        defer release_push(mut c, move fresh)
+        receive_push_five(mut c, mut fresh)?
+    } else if i <= 6 {
+        receive_push_with_drain(mut c, mut sub, i == 6)?
+    } else {
+        sub.stop(mut c)
+        sub.stop(mut c)
+        sub.drain(mut c)?
+        sub.drain(mut c)?
+        check(sub.is_closed(c), "stop/drain not idempotent")?
+    }
+}
+
+// @go jetstream/test/push.TestPushConsumerConsume reject-js-control
+priv fn js_push_consume() needs { TestHost } fails { Error } {
+    let errors = ""
+    for i in 0..4 { go_row(mut errors, i, try push_port_case(i, false)) }
+    for i in 4..7 {
+        go_row(mut errors, i + 1, try {
+            push_port_case(i, false)?
+            push_port_case(i, true)?
+        })
+    }
+    go_row(mut errors, 8, try {
+        type_rejected("empty_push_handler", "argument_arity_mismatch")?
+        push_port_case(8, true)?
+    })
+    go_row(mut errors, 9, try push_port_case(7, false))
+    // Exercise restart last because this row replaces the server.
+    go_row(mut errors, 4, try with_shared(quick_options()?, SharedOptions {}) { bus => push_restart(bus)? })
+    check(errors.is_empty(), errors)?
+}
+
+// @go jetstream/test/push.TestPushConsumerConsume_WithQueue js
+priv fn js_push_queue() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let cfg = ConsumerConfig { deliver_subject: inbox(mut c), deliver_group: "workers" }
+    let one = s.create_push_consumer(mut c, cfg)?
+    let two = s.push_consumer(mut c, one.key.name)?
+    let first = one.subscribe(mut c)?
+    defer release_push(mut c, move first)
+    let second = two.subscribe(mut c)?
+    defer release_push(mut c, move second)
+    push_five(mut c, s.js)?
+    first.drain(mut c)?
+    second.drain(mut c)?
+    let seen: Vec<str> = []
+    let _ = first.consume(mut c, 2000) { conn, m => m.ack(mut conn)?; seen.push(m.text()?); .Continue }?
+    let _ = second.consume(mut c, 2000) { conn, m => m.ack(mut conn)?; seen.push(m.text()?); .Continue }?
+    exact_members(seen, ["m1", "m2", "m3", "m4", "m5"])?
+}

@@ -1,0 +1,181 @@
+namespace nats
+
+priv fn check_ws_close(data: [u8]) fails { Error } {
+    if data.len() == 0 { return }
+    if data.len() == 1 { fail Error { reason: "close frame payload cannot be 1 byte" } }
+    let code = std.bytes.load_u16_be(data, 0)
+    if code < 1000 || code == 1004 || code == 1005 || code == 1006 ||
+       (code >= 1015 && code < 3000) || code >= 5000 {
+        fail Error { reason: "invalid close status code $code" }
+    }
+    if (try std.text.from_utf8_slice(data[2..data.len()])).is_err() {
+        fail Error { kind: .Disconnected, reason: "invalid WebSocket close reason" }
+    }
+}
+
+priv fn ws_control(mut w: Wire, f: WsFrame, deadline: u64) needs { Network } fails { Error } {
+    let stop = f.start + f.size
+    let payload = w.ws.rx.view_range(f.start, stop)
+    if f.opcode == 9 {
+        queue_ws_control(mut w.ws.tx, mut w.ws.controls_pending, 10, payload)?
+    } else if f.opcode == 8 {
+        check_ws_close(payload) catch {
+            e => {
+                if e.kind == .Disconnected { reject_ws(mut w, 1007, e.reason) }
+                fail e
+            },
+        }
+        w.ws.closing = true
+        queue_ws_control(mut w.ws.tx, mut w.ws.controls_pending, 8, payload)?
+        fail Error { kind: .Disconnected, reason: "WebSocket peer closed the connection" }
+    }
+    w.ws.pos = stop
+    if w.ws.controls_pending && w.ws.tx.len() >= 4096 { flush_ws_controls(mut w, deadline)? }
+}
+
+priv fn ws_inflate(mut ws: WebSocket, mut out: std.bytes.Bytes) fails { Error } {
+    // Restore the omitted SYNC_FLUSH suffix and add a final empty block.
+    // Some RFC-compliant senders already emitted BFINAL before that suffix.
+    let size = ws.encoded.len()
+    ws.encoded.push_bytes([0u8, 0u8, 255u8, 255u8, 1u8, 0u8, 0u8, 255u8, 255u8])
+    let opts = std.compress.deflate.Options { max_out: ws.limit }
+    let result = std.compress.deflate.inflate_consumed(ws.encoded.view_of(), opts, 32768) catch {
+        std.compress.deflate.Error.OutputTooLarge => fail Error { kind: .MaxPayload, reason: "WebSocket expansion exceeds limit" },
+        _ => fail Error { reason: "invalid compressed WebSocket data" },
+    }
+    if result.consumed != ws.encoded.len() &&
+       (result.consumed + 1 != size || ws.encoded.view_of()[result.consumed] != 0) {
+        fail Error { reason: "trailing data in compressed WebSocket message" }
+    }
+    if out.len() == 0 && result.bytes.len() > 262144 {
+        out = std.bytes.Bytes.from_vec(move result.bytes)
+    } else { out.push_bytes(result.bytes) }
+    if ws.encoded.cap() > 524288 { ws.encoded = std.bytes.Bytes.new() }
+    else { ws.encoded.clear() }
+}
+
+priv fn ws_begin(mut ws: WebSocket, f: WsFrame) fails { Error } {
+    if f.deflate && !ws.compress {
+        fail Error { reason: "compressed frame received without negotiated permessage-deflate" }
+    }
+    if (f.opcode == 0) != ws.fragmented || (f.deflate && ws.fragmented) {
+        fail Error { reason: "invalid WebSocket continuation or compression" }
+    }
+    if !ws.fragmented {
+        ws.compressed = f.deflate
+        ws.total = 0
+    }
+    if f.size > ws.limit - ws.total {
+        fail Error { kind: .MaxPayload, reason: "WebSocket message too large" }
+    }
+    ws.total += f.size
+    ws.fragmented = !f.fin
+    ws.left = f.size
+    ws.pos = f.start
+}
+
+priv fn ws_receive(mut w: Wire, deadline: u64) needs { Network } fails { Error } {
+    flush_ws_controls(mut w, deadline)?
+    let left = w.ws.rx.len() - w.ws.pos
+    if w.ws.pos > 0 && w.ws.pos >= left {
+        if left > 0 { w.ws.rx.copy_within(0, w.ws.pos, left) }
+        w.ws.rx.truncate(left)
+        w.ws.pos = 0
+    }
+    read_stream(mut w.stream, mut w.ws.rx, w.read_size, deadline)?
+}
+
+// A WebSocket frame can straddle a NATS message boundary. Keep the rest
+// in rx for the next decoder call, including when a read is interrupted.
+priv fn append_ws_fragment(mut w: Wire, needed: u64, deadline: u64) needs { Network } fails { Error } {
+    if w.rx.len() == w.pos {
+        compact_input(mut w)
+        read_ws(mut w, deadline)?
+    }
+    let stop = w.pos + std.num.min(w.rx.len() - w.pos, needed)
+    w.partial.message.data.push_bytes(w.rx.view_range(w.pos, stop))
+    w.pos = stop
+}
+
+// Include a bounded diagnostic in a masked close frame. Failure to write
+// it must not replace the original protocol error with a socket error.
+priv fn reject_ws(mut w: Wire, code: u16, reason: str) needs { std.sys.Random } {
+    if w.ws.closing { return }
+    w.ws.closing = true
+    let data = std.bytes.Bytes.new()
+    data.push_u16_be(code)
+    if reason.len() <= 123 { data.push_str(reason) }
+    if (try queue_ws_control(mut w.ws.tx, mut w.ws.controls_pending, 8, data.view_of())) is .Err(_) { return }
+}
+
+priv fn read_ws(mut w: Wire, deadline: u64) needs { Network } fails { Error } {
+    // A previous deadline may have expired with complete replies queued.
+    flush_ws_controls(mut w, deadline)?
+    let result = try read_ws_buffered(mut w, deadline)
+    let flushed = try flush_ws_controls(mut w, deadline)
+    if result is .Err(e) {
+        // A control write can retire the socket even when a read timeout
+        // alone would have allowed the caller to resume.
+        if (e.kind == .Timeout || e.kind == .Cancelled) && flushed is .Err(io) && io.kind != .Timeout { fail io }
+        fail e
+    }
+    if flushed is .Err(e) { fail e }
+}
+
+priv fn read_ws_buffered(mut w: Wire, deadline: u64) needs { Network } fails { Error } {
+    if w.ws.closing { fail Error { kind: .Disconnected, reason: "WebSocket closed" } }
+    read_ws_message(mut w, deadline) catch {
+        e => {
+            if e.kind == .Protocol { reject_ws(mut w, 1002, e.reason) }
+            else if e.kind == .MaxPayload { reject_ws(mut w, 1009, e.reason) }
+            fail e
+        },
+    }
+}
+
+// Keep partial frames private across interruptions. A message spanning
+// frames can contain control frames, including PINGs requiring a response.
+// A contiguous uncompressed message needs no extra assembly buffer.
+priv fn read_ws_message(mut w: Wire, deadline: u64) needs { Network } fails { Error } {
+    let initial = w.rx.len()
+    while w.rx.len() == initial {
+        let _ = remaining(deadline)?
+        if w.ws.left == 0 {
+            let frame = ws_header(w.ws.rx.view_of(), w.ws.pos, w.ws.limit)?
+            let .Some(f) = frame else { ws_receive(mut w, deadline)?; continue }
+            if f.opcode >= 8 {
+                if w.ws.rx.len() - f.start < f.size { ws_receive(mut w, deadline)?; continue }
+                ws_control(mut w, f, deadline)?
+                continue
+            }
+            ws_begin(mut w.ws, f)?
+        }
+        let n = std.num.min(w.ws.rx.len() - w.ws.pos, w.ws.left)
+        if n == 0 && w.ws.left > 0 { ws_receive(mut w, deadline)?; continue }
+        let stop = w.ws.pos + n
+        let body = w.ws.rx.view_range(w.ws.pos, stop)
+        w.ws.pos = stop
+        w.ws.left -= n
+        if w.ws.left != 0 || w.ws.fragmented {
+            w.ws.encoded.push_bytes(body)
+            continue
+        }
+        if w.ws.rx.len() - stop >= 2 && (w.ws.rx.view_of()[stop] & 15) == 0 {
+            fail Error { reason: "unexpected WebSocket continuation after final frame" }
+        }
+        if w.ws.compressed {
+            w.ws.encoded.push_bytes(body)
+            ws_inflate(mut w.ws, mut w.rx)?
+        } else if w.ws.encoded.len() == 0 {
+            w.rx.push_bytes(body)
+        } else if initial == 0 && w.ws.encoded.len() >= 262144 {
+            w.ws.encoded.push_bytes(body)
+            w.rx = std.mem.replace(mut w.ws.encoded, std.bytes.Bytes.new())
+        } else {
+            w.rx.push_bytes(w.ws.encoded.view_of())
+            w.rx.push_bytes(body)
+            if w.ws.encoded.cap() > 524288 { w.ws.encoded = std.bytes.Bytes.new() }
+            else { w.ws.encoded.clear() }
+        }
+    }
+}

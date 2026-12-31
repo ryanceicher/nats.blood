@@ -1,0 +1,82 @@
+namespace nats
+
+test "an object tombstone cannot point a reader at remaining chunks" {
+    let info = ObjectInfo { bucket: "test", nuid: "marker", meta: ObjectMeta { name: "gone" }, deleted: true }
+    check_tombstone(info)?
+    info.size = 1
+    assert (try check_tombstone(info)) is .Err(Error { kind: .DigestMismatch, .. })
+    info.size = 0
+    info.chunks = 1
+    assert (try check_tombstone(info)) is .Err(Error { kind: .DigestMismatch, .. })
+    info.chunks = 0
+    let hash = std.crypto.Sha256.new()
+    info.digest = object_digest(mut hash)
+    assert info.digest == "SHA-256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU="
+    assert (try check_tombstone(info)) is .Err(Error { kind: .DigestMismatch, .. })
+    info.deleted = false
+    check_tombstone(info)?
+}
+
+test "object buffers hand off a partial chunk without moving each unread tail" {
+    let source = std.bytes.Bytes.new()
+    for i in 0..511 { source.push_byte((i % 251).to_u8()) }
+    for n in 1..65 {
+        let buf = ReadBuffer { chunk: source.clone(), last: true }
+        let delivered: u64 = 0
+        let verified = false
+        let out = [255u8; 65]
+        for _ in 0..7 {
+            let start = delivered
+            assert copy_chunk(mut buf, mut delivered, mut verified, mut out[0..n]) == n
+            assert delivered == start + n && !verified && out[n] == 255
+            assert std.bytes.eq(out[0..n], source.view_range(start, delivered))
+        }
+        let before = delivered
+        let tail = take_chunk(mut buf, mut delivered, mut verified)
+        assert std.bytes.eq(tail, source.view_range(before, source.len()))
+        assert verified && delivered == 511 && buf.offset == 0 && buf.chunk.is_empty()
+    }
+}
+
+test "a corrupt last object chunk is never exposed" {
+    let info = ObjectInfo {
+        bucket: "test", nuid: "word", size: 4, chunks: 1, meta: ObjectMeta { name: "bad" },
+        digest: "SHA-256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    }
+    let buf = ReadBuffer {}
+    let check = check_manifest(info)?
+    let count: u64 = 0
+    let m = Message.new(check.subject, "oops")
+    let outcome = try load_chunk(mut buf, mut check, info, mut count, .Ok(m))
+    assert outcome is .Err(Error { kind: .DigestMismatch, .. })
+    assert buf.failure is .Some(Error { kind: .DigestMismatch, .. })
+    assert buf.chunk.is_empty() && !buf.last
+}
+
+test "object source must honor the byte limit even on a zero return" {
+    let sent: u64 = 0
+    for bad in 0..3 {
+        let result = try transfer_chunks(3, |buffer, limit| {
+            buffer.push_str("abc")
+            if bad == 0 { 0u64 } else if bad == 1 { limit + 1 } else { 2u64 }
+        }) { _ => sent += 1 }
+        assert result is .Err(Error { kind: .Invalid, .. })
+    }
+    assert sent == 0
+}
+
+test "an ambiguous rename never purges the destination" {
+    let store = ObjectStore { bucket: "MOVE", stream: "OBJ_MOVE", js: JetStream {}, allow_direct: false, mirror_origin: "" }
+    let calls: u64 = 0
+    let result = try finish_rename(store, "source", 101, "target", 105) { opts =>
+        calls += 1
+        if opts.seq == 102 && opts.filter == meta_subject("MOVE", "source")? { fail timed_out() }
+        1u64
+    }
+    assert result is .Err(Error { kind: .Timeout, .. }) && calls == 1
+    finish_rename(store, "source", 101, "source", 106) { _opts =>
+        calls += 1
+        1u64
+    }?
+    assert calls == 1
+}

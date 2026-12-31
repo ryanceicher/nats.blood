@@ -1,0 +1,299 @@
+namespace nats
+
+/// Fetch durations are milliseconds. Omit heartbeat_ms for the default
+/// (five seconds for waits of ten seconds or more). Some(0) disables it.
+pub struct FetchOptions {
+    batch: u64 = 1,
+    max_bytes: u64 = 0,
+    wait_ms: u64 = 5000,
+    /// Optional absolute monotonic cutoff for the complete local operation.
+    deadline_ns: u64 = std.u64.MAX,
+    no_wait: bool = false,
+    heartbeat_ms: Option<u64> = .None,
+    min_pending: u64 = 0,
+    min_ack_pending: u64 = 0,
+    pin_id: str = "",
+    group: str = "",
+    priority: u8 = 0,
+}
+
+pub linear struct Fetch {
+    priv owner: u64,
+    priv sid: u64,
+    priv reply: str,
+    // Nonempty only when borrowing a wildcard pull subscription.
+    priv control_reply: str = "",
+    priv epoch: u64,
+    priv progress: FetchProgress,
+    priv draining: bool = false,
+}
+
+priv struct FetchProgress {
+    priv deadline: u64,
+    priv heartbeat_ms: u64,
+    priv heartbeat_deadline: u64,
+    priv batch: u64,
+    priv max_bytes: u64,
+    priv done: bool = false,
+    received: u64 = 0,
+    bytes: u64 = 0,
+    pin_id: str = "",
+}
+
+pub struct MessageBatch {
+    messages: Vec<Message> = [],
+    bytes: u64 = 0,
+    pin_id: str = "",
+    error: Option<Error> = .None,
+}
+
+/// Reports a mid-batch failure. Messages received before a failure are
+/// available even when check() fails.
+pub fn MessageBatch.check(b: MessageBatch) fails { Error } {
+    if b.error is .Some(e) { fail e.clone() }
+}
+
+priv fn fetch_heartbeat(opts: FetchOptions) -> u64 fails { Error } {
+    validate_pull_priority(opts)?
+    if opts.batch == 0 || opts.batch > 1000000 || opts.max_bytes > 9223372036854775807 {
+        fail invalid("invalid fetch limits")
+    }
+    if opts.no_wait {
+        if (opts.heartbeat_ms ?? 0) > 0 { fail invalid("no-wait fetch cannot have a heartbeat") }
+        return 0
+    }
+    if opts.wait_ms == 0 || opts.wait_ms > 86400000 { fail invalid("invalid fetch wait") }
+    let heartbeat = opts.heartbeat_ms ?? (if opts.wait_ms >= 10000 { 5000 } else { 0 })
+    if heartbeat > opts.wait_ms / 2 { fail invalid("fetch wait must allow two heartbeats") }
+    heartbeat
+}
+
+priv fn fetch_wire(opts: FetchOptions, heartbeat_ms: u64) -> str {
+    fetch_batch_wire(opts, heartbeat_ms, opts.batch)
+}
+
+priv fn fetch_batch_wire(opts: FetchOptions, heartbeat_ms: u64, batch: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("batch", batch)
+    if opts.no_wait { w.field_bool("no_wait", true) }
+    else { w.field_u64("expires", opts.wait_ms * 1000000) }
+    if opts.max_bytes > 0 { w.field_u64("max_bytes", opts.max_bytes) }
+    if heartbeat_ms > 0 { w.field_u64("idle_heartbeat", heartbeat_ms * 1000000) }
+    if opts.min_pending > 0 { w.field_u64("min_pending", opts.min_pending) }
+    if opts.min_ack_pending > 0 { w.field_u64("min_ack_pending", opts.min_ack_pending) }
+    if !opts.group.is_empty() { w.field_str("group", opts.group) }
+    if !opts.pin_id.is_empty() { w.field_str("id", opts.pin_id) }
+    if opts.priority > 0 { w.field_u64("priority", opts.priority.to_u64()) }
+    w.end_object()
+    w.finish()
+}
+
+/// Start a pull without waiting for a delivery. A unique inbox prevents a
+/// late status message from terminating a newer pull on the same consumer.
+pub fn JetStream.start_fetch(js: JetStream, mut c: Client, key: Consumer, opts: FetchOptions) -> Fetch
+    needs { Network } fails { Error } {
+    start_fetch_before(js, mut c, key, opts, std.u64.MAX)?
+}
+
+// A shared driver may have less time to send the request than the
+// consumer has to deliver data. Limit setup without shortening the pull.
+priv fn start_fetch_before(js: JetStream, mut c: Client, key: Consumer, opts: FetchOptions, submit_by: u64)
+    -> Fetch needs { Network } fails { Error } {
+    validate_consumer(key)?
+    let subject = js_subject(js, "CONSUMER.MSG.NEXT.${key.stream}.${key.name}")?
+    let hb = fetch_heartbeat(opts)?
+    let json = fetch_wire(opts, hb)
+    let until = std.num.min(opts.deadline_ns, deadline_ms(if opts.no_wait { js.timeout_ms } else { opts.wait_ms + 1000 }))
+    let write_by = std.num.min(until, submit_by)
+    let mark = mark_output(c, write_by)?
+    errdefer rollback_output(mut c, mark)
+    let reply = inbox(mut c)
+    let sid = internal_sub(mut c, reply, 0)?
+    errdefer forget(mut c, sid)
+    enqueue_publish(mut c, subject, reply, json)?
+    send_pending_before(mut c, write_by)?
+    track_consumer(mut c, sid, js, key)
+    Fetch {
+        owner: c.inbox_id, sid, reply, epoch: c.stats.reconnects,
+        progress: FetchProgress {
+            deadline: until, heartbeat_ms: hb, heartbeat_deadline: heartbeat_deadline(hb),
+            batch: opts.batch, max_bytes: opts.max_bytes, pin_id: opts.pin_id.clone(),
+        },
+    }
+}
+
+priv fn check_fetch_owner(f: Fetch, c: Client) fails { Error } {
+    if f.owner != c.inbox_id { fail invalid("fetch belongs to another connection") }
+}
+
+// The parent of a wildcard pull may be drained or stopped independently.
+// The last queued item (even a stale status frame) can retire the SID.
+priv fn finished_delivery(f: Fetch, c: Client) -> bool {
+    f.progress.done || ((f.draining || !f.control_reply.is_empty()) && !is_subscribed(c, f.sid))
+}
+
+pub fn Fetch.received(f: Fetch) -> u64 { f.progress.received }
+pub fn Fetch.bytes(f: Fetch) -> u64 { f.progress.bytes }
+pub fn Fetch.pin_id(f: Fetch) -> str { f.progress.pin_id.clone() }
+pub fn Fetch.finished(f: Fetch) -> bool { f.progress.done }
+
+priv fn disarm_progress(mut progress: FetchProgress) {
+    disarm_heartbeat(mut progress.heartbeat_ms, mut progress.heartbeat_deadline)
+}
+
+priv fn end_fetch(mut f: Fetch) {
+    f.progress.done = true
+    disarm_progress(mut f.progress)
+}
+
+pub fn Fetch.next(mut f: Fetch, mut c: Client) -> Option<Message> needs { Network } fails { Error } {
+    let m = Message.empty()
+    if !f.next_into(mut c, mut m)? { return .None }
+    .Some(m)
+}
+
+/// Reuse the previous delivery's payload capacity. A false return means
+/// this fetch is finished. Both errors and end-of-batch clear m.
+pub fn Fetch.next_into(mut f: Fetch, mut c: Client, mut m: Message) -> bool needs { Network } fails { Error } {
+    if f.owner != c.inbox_id { m = Message.empty(); fail invalid("fetch belongs to another connection") }
+    errdefer end_fetch(mut f)
+    fetch_into(mut f, mut c, mut m, std.u64.MAX)?
+}
+
+/// A caller timeout leaves the server pull running. The same fetch can
+/// be read again until its own expiry.
+pub fn Fetch.next_timeout(mut f: Fetch, mut c: Client, timeout_ms: u64)
+    -> Option<Message> needs { Network } fails { Error } {
+    let m = Message.empty()
+    if !f.next_timeout_into(mut c, mut m, timeout_ms)? { return .None }
+    .Some(m)
+}
+
+pub fn Fetch.next_timeout_into(mut f: Fetch, mut c: Client, mut m: Message, timeout_ms: u64)
+    -> bool needs { Network } fails { Error } {
+    fetch_into(mut f, mut c, mut m, deadline_ms(timeout_ms))?
+}
+
+priv fn fetch_into(mut f: Fetch, mut c: Client, mut m: Message, deadline: u64) -> bool
+    needs { Network } fails { Error } {
+    errdefer { m = Message.empty() }
+    let delivered = fetch_until(mut f, mut c, mut m, deadline)?
+    if !delivered { m = Message.empty() }
+    delivered
+}
+
+priv fn fetch_until(mut f: Fetch, mut c: Client, mut m: Message, deadline: u64)
+    -> bool needs { Network } fails { Error } {
+    check_fetch_owner(f, c)?
+    if f.progress.done { return false }
+    if c.stats.reconnects != f.epoch {
+        fail Error { kind: .Disconnected, reason: "pull lost its connection" }
+    }
+    loop {
+        if finished_delivery(f, c) { end_fetch(mut f); return false }
+        check_delivery(c, f.sid, f.reply)?
+        if !f.control_reply.is_empty() && !f.draining && c.subs.get_view(f.sid) is .Some(sub) &&
+           (sub.stats.draining || sub.drain_target != 0) {
+            f.draining = true
+            disarm_progress(mut f.progress)
+        }
+        let until = if f.draining { deadline } else {
+            std.num.min(deadline, std.num.min(f.progress.deadline, f.progress.heartbeat_deadline))
+        }
+        receive_into(mut c, f.sid, until, mut m) catch {
+            Error { kind: .NoSubscription, .. } if f.draining => { end_fetch(mut f); return false },
+            Error { kind: .Timeout, .. } if until == f.progress.heartbeat_deadline && until < f.progress.deadline => fail missed_heartbeat(),
+            e => fail e,
+        }
+        // An older request may finish after a new read starts. Status
+        // frames carry the exact reply token. Data keeps its stream subject.
+        if !f.control_reply.is_empty() && !is_delivery_data(m) && m.subject != f.control_reply { continue }
+        if accept_delivery(mut f, mut c, m)? { return true }
+        if f.progress.done { return false }
+    }
+}
+
+priv fn track_delivery(mut f: FetchProgress, m: Message) -> DeliveryKind needs { std.sys.Clock } fails { Error } {
+    renew_heartbeat(f.heartbeat_ms, mut f.heartbeat_deadline)
+    match delivery_kind(m)? {
+        .Control => return .Control,
+        .End => { f.done = true; return .End },
+        .Data => {},
+    }
+    let pin = m.headers.get("Nats-Pin-Id")
+    if !pin.is_empty() { f.pin_id = pin }
+    f.received += 1
+    f.bytes += m.size()
+    f.done = f.received >= f.batch || (f.max_bytes > 0 && f.bytes >= f.max_bytes)
+    .Data
+}
+
+
+priv fn accept_delivery(mut f: Fetch, mut c: Client, m: Message) -> bool needs { Network } fails { Error } {
+    let kind = track_delivery(mut f.progress, m)?
+    if kind == .Control { flow_control(mut c, m)? }
+    kind == .Data
+}
+
+/// Retire the delivery inbox, including on partial reads and error paths.
+pub fn release_fetch(mut c: Client, move f: Fetch) {
+    let Fetch { owner, sid, reply, control_reply, .. } = f
+    if owner != c.inbox_id { return }
+    if !control_reply.is_empty() {
+        if (try c.consumer_routes.index_of(sid)) is .Ok(i) {
+            let routes = c.consumer_routes.values_view_mut()
+            if routes[i].active == control_reply { routes[i].active = "" }
+        }
+        return
+    }
+    if c.subs.get_view(sid) is .Some(sub) && sub.internal && sub.subject == reply {
+        retire(mut c, sid)
+    }
+}
+
+pub fn JetStream.fetch(js: JetStream, mut c: Client, key: Consumer, opts: FetchOptions) -> MessageBatch
+    needs { Network } fails { Error } {
+    let f = js.start_fetch(mut c, key, opts)?
+    collect_fetch(mut c, move f)?
+}
+
+priv fn collect_fetch(mut c: Client, move f: Fetch) -> MessageBatch needs { Network } fails { Error } {
+    defer release_fetch(mut c, move f)
+    let out = MessageBatch {}
+    loop {
+        let result = try f.next(mut c)
+        match result {
+            .Ok(.Some(m)) => out.messages.push(move m),
+            .Ok(.None) => break,
+            .Err(e) => {
+                if out.messages.is_empty() { fail e }
+                out.error = .Some(e)
+                break
+            },
+        }
+    }
+    out.bytes = f.progress.bytes
+    out.pin_id = f.progress.pin_id.clone()
+    out
+}
+
+pub fn JetStream.fetch_no_wait(js: JetStream, mut c: Client, key: Consumer, batch: u64)
+    -> MessageBatch needs { Network } fails { Error } {
+    js.fetch(mut c, key, FetchOptions { batch, no_wait: true })?
+}
+
+pub fn JetStream.fetch_bytes(js: JetStream, mut c: Client, key: Consumer, max_bytes: u64, wait_ms: u64)
+    -> MessageBatch needs { Network } fails { Error } {
+    if max_bytes == 0 { fail invalid("fetch_bytes needs a positive byte limit") }
+    js.fetch(mut c, key, FetchOptions { batch: 1000000, max_bytes, wait_ms })?
+}
+
+pub fn JetStream.next_msg(js: JetStream, mut c: Client, key: Consumer, wait_ms: u64)
+    -> Message needs { Network } fails { Error } {
+    let f = js.start_fetch(mut c, key, FetchOptions { wait_ms })?
+    defer release_fetch(mut c, move f)
+    let .Some(m) = f.next(mut c)? else { fail timed_out() }
+    m
+}
+

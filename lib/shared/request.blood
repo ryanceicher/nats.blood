@@ -1,0 +1,99 @@
+namespace nats
+
+/// An independent one-shot response slot. Submitting it does not start a
+/// task. Bound the number of handles the application keeps, since a ready
+/// handle owns its response until it is consumed or released.
+pub linear struct SharedRequest {
+    priv port: ReplyPort,
+    priv deadline: u64,
+    priv queue_id: u64,
+    priv finished: bool = false,
+}
+
+/// Enqueue without blocking on the broker. Queue limits apply immediately.
+/// Connection, protocol and driver errors arrive through the response slot.
+pub fn SharedClient.request_async_msg(bus: SharedClient, move m: Message, timeout_ms: u64)
+    -> SharedRequest needs { std.sys.Clock } fails { Error } {
+    if timeout_ms == 0 { fail timed_out() }
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    validate_subject(m.subject, false)?
+    let deadline = deadline_ms(timeout_ms)
+    let port = begin_call(bus, .Request(m), deadline, .None)?
+    SharedRequest { port, deadline, queue_id: bus.queue_id }
+}
+
+pub fn SharedClient.request_async(bus: SharedClient, subject: str, headers: Headers, data: [u8], timeout_ms: u64)
+    -> SharedRequest needs { std.sys.Clock } fails { Error } {
+    let m = Message.new(subject, data)
+    m.headers = headers.clone()
+    bus.request_async_msg(move m, timeout_ms)?
+}
+
+pub fn SharedRequest.ready(req: SharedRequest) -> bool { req.finished || abandoned(req.port) }
+pub fn SharedRequest.finished(req: SharedRequest) -> bool { req.finished }
+
+priv fn check_request_owner(req: SharedRequest, bus: SharedClient) fails { Error } {
+    if req.finished { fail Error { kind: .Closed, reason: "request already finished" } }
+    if req.queue_id != bus.queue_id {
+        fail invalid("request belongs to another shared connection")
+    }
+}
+
+pub fn SharedRequest.wait(mut req: SharedRequest, bus: SharedClient) -> Message
+    needs { std.sys.Clock } fails { Error } {
+    check_request_owner(req, bus)?
+    req.finished = true
+    let .Message(m) = finish_call(bus, req.port, req.deadline)? else { fail driver_closed() }
+    m
+}
+
+/// None means only this wait expired. A zero wait polls the slot. A real
+/// operation timeout, task cancellation or server rejection is terminal.
+pub fn SharedRequest.wait_timeout(mut req: SharedRequest, bus: SharedClient, timeout_ms: u64)
+    -> Option<Message> needs { std.sys.Clock } fails { Error } {
+    check_request_owner(req, bus)?
+    let wait = deadline_ms(timeout_ms)
+    if wait < req.deadline && !req.ready() {
+        if timeout_ms != 0 {
+            let ns = remaining(wait) ?? 0
+            let _ = req.port.cell.with { cell => cell.ready.wait_cancel(.Some(ns)) }
+        }
+        if !req.ready() && !std.tasks.scope_cancelled() && std.sys.Clock.now() < req.deadline {
+            return .None
+        }
+    }
+    .Some(req.wait(bus)?)
+}
+
+priv fn abandon_cell(cell: ReplyCell) -> bool {
+    cell.slot.with { mut slot =>
+        let was_pending = !cell.ready.is_set()
+        if was_pending { cell.ready.notify_all() }
+        slot = .None
+        was_pending
+    }
+}
+
+priv fn abandon_request(bus: SharedClient, port: ReplyPort, wake_owner: bool = true) {
+    let pending = port.cell.with { cell => abandon_cell(cell) }
+    if pending && wake_owner {
+        bus.cancelled.store(true, .Release)
+        notify_driver(bus)
+    }
+}
+
+/// Cancel only the response wait. The responder may already have the request.
+pub fn SharedRequest.cancel(mut req: SharedRequest, bus: SharedClient) fails { Error } {
+    if req.finished { return }
+    check_request_owner(req, bus)?
+    abandon_request(bus, req.port)
+    req.finished = true
+}
+
+/// Releasing an unfinished request cancels the wait, even in a cancelled
+/// task or with a full command queue. Use the client that created it.
+pub fn release_shared_request(bus: SharedClient, move req: SharedRequest) {
+    let SharedRequest { port, finished, queue_id, .. } = req
+    if !finished { abandon_request(bus, port, queue_id == bus.queue_id) }
+    release_port(move port)
+}

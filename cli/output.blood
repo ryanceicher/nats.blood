@@ -1,0 +1,111 @@
+namespace natscli
+
+@derive(Copy, Eq)
+priv enum Format { Text, Raw, Json }
+
+// Capture formatting once, before opening the connection or consuming a message.
+@derive(Copy)
+priv struct Output {
+    format: Format,
+    show_headers: bool,
+    display: bool,
+}
+
+priv fn output_options() -> Output needs { std.sys.Env, std.sys.Stdio } fails { nats.Error } {
+    let raw = enabled("NATS_RAW")?
+    let json = enabled("NATS_JSON")?
+    if raw && json { fail invalid("choose either NATS_JSON or NATS_RAW") }
+    let format: Format = if raw { .Raw } else if json { .Json } else { .Text }
+    Output { format, show_headers: enabled("NATS_SHOW_HEADERS")?, display: !raw && std.sys.Stdio.is_tty(1) }
+}
+
+priv fn print_message(out: Output, m: nats.Message) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_data(out, m.subject, m.headers, m.data.view_of(), m.reply)?
+}
+
+priv fn print_stored(out: Output, m: nats.StoredMessage) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_data(out, m.subject, m.headers, m.data.view_of(), "", m.seq, m.time)?
+}
+
+priv fn print_data(out: Output, subject: str, headers: nats.Headers, data: [u8], reply: str,
+                   seq: u64 = 0, time: str = "") needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.show_headers {
+        if headers.status > 0 { std.sys.Stdio.eprintln("${headers.status} ${single_line(headers.description)}") }
+        for field in headers.fields { std.sys.Stdio.eprintln("${single_line(field.name)}: ${single_line(field.value)}") }
+    }
+    if out.format == .Raw { return std.sys.Stdio.write_out(data)? }
+    if out.format == .Text {
+        std.sys.Stdio.write_out("${single_line(subject)}: ")?
+        write_body(out, data)?
+        return std.sys.Stdio.write_out("\n")?
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("subject", subject)
+    w.field_str("reply", reply)
+    w.field_u64("status", headers.status.to_u64())
+    w.field_str("description", headers.description)
+    w.key("headers")
+    w.begin_array()
+    for field in headers.fields {
+        w.begin_object()
+        w.field_str("name", field.name)
+        w.field_str("value", field.value)
+        w.end_object()
+    }
+    w.end_array()
+    if seq != 0 {
+        w.field_u64("seq", seq)
+        w.field_str("time", time)
+    }
+    write_message_body(move w, data)?
+}
+
+// The base64 alphabet needs no escaping inside a JSON string. For large
+// messages, insert complete groups of three input bytes between the two
+// quotes and reuse 64 KiB of scratch space regardless of the payload size.
+priv fn write_message_body(move w: std.json.Writer, data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let block = 48u64 * 1024
+    w.key("data_base64")
+    if data.len() <= block {
+        w.str(std.enc.base64_str(data, .Standard))
+        w.end_object()
+        w.newline()
+        return std.sys.Stdio.write_out(w.view_of())?
+    }
+    let split = w.len() + 1
+    w.str("")
+    w.end_object()
+    w.newline()
+    let line = w.view_of()
+    std.sys.Stdio.write_out(line[0..split])?
+    let size = std.enc.base64_encoded_len(block, .Standard)
+    let buf = std.bytes.Bytes.zeroed(size)
+    let start = 0u64
+    while start < data.len() {
+        let end = std.num.min(start + block, data.len())
+        let used = std.enc.base64_encode_into(data[start..end], .Standard, mut buf.slice_mut(0, size))
+        std.sys.Stdio.write_out(buf.view_range(0, used))?
+        start = end
+    }
+    std.sys.Stdio.write_out(line[split..line.len()])?
+}
+
+priv fn print_entry(out: Output, e: nats.KeyValueEntry) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.format == .Raw { std.sys.Stdio.write_out(e.value.view_of())?; return }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("bucket", e.bucket)
+    w.field_str("key", e.key)
+    w.field_str("operation", match e.operation { .Put => "PUT", .Delete => "DEL", .Purge => "PURGE" })
+    w.field_u64("revision", e.revision)
+    w.field_str("created", std.time.format_rfc3339(e.created))
+    w.field_u64("delta", e.delta)
+    let text = try e.value.to_str()
+    match text {
+        .Ok(s) => w.field_str("value", s),
+        .Err(_) => w.field_str("value_base64", std.enc.base64_str(e.value.view_of(), .Standard)),
+    }
+    w.end_object()
+    output_line(w.finish())?
+}

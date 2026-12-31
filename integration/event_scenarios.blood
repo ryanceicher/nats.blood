@@ -1,0 +1,190 @@
+namespace verify
+
+priv fn expect_event(stream: nats.EventListener, kind: nats.EventKind, sid: u64)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let .Some(event) = stream.next(1000)? else { fail invalid("missing event $kind") }
+    if event.kind == .SlowConsumer {
+        let .Some(e) = event.error() else { fail invalid("lost slow consumer error") }
+        expect(e.kind == .SlowConsumer && e.sid == sid && !e.reason.is_empty(), "unscoped slow consumer")?
+    } else if event.kind == .Disconnected {
+        expect(event.error() is .Some(nats.Error { kind: .Disconnected, .. }), "lost disconnect error")?
+    } else {
+        expect(event.error().is_none(), "spurious error")?
+    }
+    expect(event.kind == kind && event.sid == sid, "expected $kind for $sid, got ${event.kind} for ${event.sid}")?
+}
+
+priv fn expect_manual_close(stream: nats.EventListener)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let .Some(e) = stream.next(1000)? else { fail invalid("missing manual disconnect") }
+    expect(e.kind == .Disconnected && e.sid == 0 && e.error().is_none(), "unclean manual disconnect")?
+    expect_event(stream, .Closed, 0)?
+}
+
+priv fn direct_events(opts: nats.Options) needs { nats.Network } fails { nats.Error } {
+    let c = nats.connect_with(opts)?
+    let all = nats.watch_events(c, nats.EventFilter {}) catch {
+        e => { nats.close(move c); fail e },
+    }
+    defer nats.release_listener(move all)
+    direct_watch(move c, all)?
+    expect_manual_close(all)?
+    expect(all.is_closed() && all.next(10)?.is_none(), "direct listener remained open")?
+}
+
+priv fn direct_watch(move c: nats.Client, all: nats.EventListener)
+    needs { nats.Network } fails { nats.Error } {
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "items")?
+    expect_event(all, .SubscriptionActive, sid)?
+    let drain = nats.watch_events(c, nats.EventFilter {})?
+    defer nats.release_listener(move drain)
+    let stop = nats.watch_events(c, nats.EventFilter {})?
+    defer nats.release_listener(move stop)
+    let scoped = nats.watch_events(c, nats.EventFilter { sid })?
+    defer nats.release_listener(move scoped)
+    let slow = nats.watch_events(c, nats.EventFilter { capacity: 1 })?
+    defer nats.release_listener(move slow)
+    nats.set_pending_limits(mut c, sid, nats.PendingLimits { messages: 1 })?
+    nats.publish(mut c, "items", "queued")?
+    nats.publish(mut c, "items", "dropped")?
+    nats.flush(mut c)?
+    expect(nats.subscription_status(c, sid) == .SlowConsumer, "slow subscription status")?
+    nats.drain_subscription(mut c, sid)?
+    expect(nats.subscription_status(c, sid) == .Draining, "drain status")?
+    expect(nats.next_for(mut c, sid, 200)?.text()? == "queued", "drain lost delivery")?
+    for kind in [nats.EventKind.SlowConsumer, nats.EventKind.SubscriptionDraining, nats.EventKind.SubscriptionClosed] {
+        expect_event(all, kind, sid)?
+        expect_event(scoped, kind, sid)?
+    }
+    expect(nats.subscription_status(c, sid) == .Closed, "direct subscription remained active")?
+    expect(scoped.is_closed() && scoped.next(100)?.is_none(), "subscription listener not closed")?
+    expect(slow.pending() == 1 && slow.dropped() == 2 && all.dropped() == 0, "event queue capacity")?
+    slow.stop()
+    slow.stop()
+    expect_event(slow, .SlowConsumer, sid)?
+    expect(slow.is_closed() && slow.next(50)?.is_none(), "stopped listener")?
+    let total = drain.listen(100) { e =>
+        expect(e.sid == sid, "unexpected event SID")?
+        nats.Flow.Drain
+    }?
+    expect(total == 3 && drain.is_closed(), "drain listener dropped events")?
+    let first = stop.listen(100) { e =>
+        expect(e.kind == .SlowConsumer, "event handler order")?
+        nats.Flow.Stop
+    }?
+    expect(first == 1 && stop.is_closed() && stop.pending() == 2, "stop continued callbacks")?
+}
+
+priv fn race_unsubscribe(bus: nats.SharedClient, sid: u64)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    scope {
+        let sub = fork { bus.unsubscribe(sid)? }
+        let watch = try bus.watch_events(nats.EventFilter { sid })
+        let done = std.tasks.Task.join(move sub)
+        match move watch {
+            .Ok(listener) => {
+                defer nats.release_listener(move listener)
+                expect_event(listener, .SubscriptionClosed, sid)?
+                expect(listener.is_closed(), "listener stayed open after unsubscribe")?
+            },
+            .Err(e) => expect(e.kind == .NoSubscription, "listener registration error")?,
+        }
+        result_ok(done)?
+    }
+}
+
+priv fn notify_reconnect(bus: nats.SharedClient, e: nats.Event) -> nats.Flow {
+    if e.kind != .Reconnected { return .Continue }
+    if (try bus.post("events.probe", "online")).is_err() { return .Continue }
+    .Stop
+}
+
+priv fn dispatch_reconnect(bus: nats.SharedClient, all: nats.EventListener) needs { std.sys.Clock } fails { nats.Error } {
+    let routes = nats.EventHandlers.new<nats.SharedClient>()
+    let _ = routes.set(.Reconnected, .Some(notify_reconnect))
+    let source = bus.watch_events(nats.EventFilter { kinds: [.Disconnected, .Reconnected] })?
+    defer nats.release_listener(move source)
+    let sid = bus.subscribe("events.probe")?
+    bus.flush()?
+    bus.force_reconnect(1000)?
+    let n = routes.listen(source, bus, 1000)?
+    expect(n == 1 && source.is_closed(), "registered handler did not stop its listener")?
+    expect(bus.next_for(sid, 1000)?.text()? == "online", "handler could not post on its connection")?
+    bus.unsubscribe(sid)?
+    expect_event(all, .SubscriptionActive, sid)?
+    expect_event(all, .Disconnected, 0)?
+    expect_event(all, .Reconnecting, 0)?
+    expect_event(all, .Reconnected, 0)?
+    expect_event(all, .SubscriptionClosed, sid)?
+    expect(routes.set(.Reconnected, .None) && routes.get(.Reconnected).is_none(), "could not remove handler")?
+}
+
+priv fn observe_shared(bus: nats.SharedClient, all: nats.EventListener)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    expect_event(all, .Connected, 0)?
+    expect(bus.status() == .Connected, "incorrect driver status")?
+    let none = try bus.listen_events(nats.EventFilter { kinds: [.LameDuck] }, 5) { _ =>
+        expect(false, "unexpected event")?
+        nats.Flow.Stop
+    }
+    expect(none is .Err(nats.Error { kind: .Timeout, .. }), "idle callback should time out")?
+    let filtered = bus.watch_events(nats.EventFilter { kinds: [.Reconnected] })?
+    defer nats.release_listener(move filtered)
+    expect((try filtered.next(10)) is .Err(nats.Error { kind: .Timeout, .. }), "listener timeout")?
+    let sid = bus.subscribe("jobs")?
+    expect(bus.subscription_status(sid) == .Active, "incorrect shared subscription status")?
+    let scoped = bus.watch_events(nats.EventFilter { sid })?
+    defer nats.release_listener(move scoped)
+    bus.force_reconnect(1000)?
+    bus.unsubscribe(sid)?
+    expect_event(all, .SubscriptionActive, sid)?
+    expect_event(all, .Disconnected, 0)?
+    expect_event(all, .Reconnecting, 0)?
+    expect_event(all, .Reconnected, 0)?
+    expect_event(all, .SubscriptionClosed, sid)?
+    expect_event(scoped, .SubscriptionClosed, sid)?
+    expect_event(filtered, .Reconnected, 0)?
+    expect(filtered.try_next().is_none() && scoped.next(100)?.is_none(), "listener filter")?
+    expect(bus.subscription_status(sid) == .Closed, "shared subscription remained active")?
+    let stale = try bus.watch_events(nats.EventFilter { sid })
+    match move stale {
+        .Ok(listener) => { nats.release_listener(move listener); fail invalid("watched a closed subscription") },
+        .Err(e) => expect(e.kind == .NoSubscription, "expected NoSubscription")?,
+    }
+    for _ in 0..32 {
+        let next = bus.subscribe("jobs")?
+        race_unsubscribe(bus, next)?
+        expect_event(all, .SubscriptionActive, next)?
+        expect_event(all, .SubscriptionClosed, next)?
+    }
+}
+
+priv fn event_scenarios() needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let opts = nats.Options { servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL] }
+    direct_events(opts)?
+    let bus = nats.SharedClient.new(32, 1500)?
+    defer nats.release_shared(move bus)
+    expect(bus.status() == .Disconnected, "driver not started")?
+    let all = bus.watch_events(nats.EventFilter {})?
+    defer nats.release_listener(move all)
+    let observer = bus.watch_events(nats.EventFilter { kinds: [.Closed] })?
+    defer nats.release_listener(move observer)
+    scope {
+        let waiting = fork { expect_event(observer, .Closed, 0)? }
+        let driver = fork { bus.run(opts)? }
+        let outcome = try {
+            observe_shared(bus, all)?
+            dispatch_reconnect(bus, all)?
+        }
+        bus.stop()
+        let a = std.tasks.Task.join(move driver)
+        let b = std.tasks.Task.join(move waiting)
+        result_ok(outcome)?
+        result_ok(a)?
+        result_ok(b)?
+    }
+    expect_manual_close(all)?
+    expect(bus.status() == .Closed, "stopped driver remained active")?
+    expect(all.next(20)?.is_none() && observer.is_closed(), "shared listeners remained open")?
+}

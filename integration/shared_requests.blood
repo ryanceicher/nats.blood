@@ -1,0 +1,61 @@
+namespace verify
+
+priv fn indexed_request(bus: nats.SharedClient, value: str) needs { std.sys.Clock } fails { nats.Error } {
+    let msg = bus.request("rpc", value, 2500)?
+    expect(msg.text()? == value && msg.sid > 1, "reply addressed to the wrong task")?
+}
+
+priv fn shared_requests(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let bad = try bus.request("invalid.*", "", 1000)
+    expect(bad is .Err(nats.Error { kind: .Invalid, .. }), "bad request reached the wire")?
+    scope {
+        let stale = fork { bus.request("rpc", "late", 120)? }
+        let a = fork { indexed_request(bus, "A")? }
+        let b = fork { indexed_request(bus, "B")? }
+        let c = fork { indexed_request(bus, "C")? }
+        let expired = std.tasks.Task.join(move stale)
+        let next = try indexed_request(bus, "last")
+        let r1 = std.tasks.Task.join(move a)
+        let r2 = std.tasks.Task.join(move b)
+        let r3 = std.tasks.Task.join(move c)
+        expect(expired is .Err(nats.Error { kind: .Timeout, .. }), "expected a request timeout")?
+        result_ok(r1)?
+        result_ok(r2)?
+        result_ok(r3)?
+        result_ok(next)?
+    }
+    bus.flush()?
+    let state = bus.snapshot()?
+    let stats = bus.stats()?
+    expect(state.waiting_calls == 0 && state.subscriptions == 0, "leaked request after fan-in")?
+    expect(stats.in_msgs == 9 && stats.pending_msgs == 0 && stats.dropped == 0, "unexpected reply stats")?
+}
+
+priv fn interrupted_requests(bus: nats.SharedClient, drain: bool)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("pending")?
+    scope {
+        let task = fork { bus.request("pending", "first", 3000)? }
+        let action = try {
+            let _ = bus.next_for(sid, 1000)?
+            if drain { bus.start_drain()? }
+            else { bus.force_reconnect(1500)? }
+        }
+        let request = std.tasks.Task.join(move task)
+        result_ok(action)?
+        if drain {
+            expect(request is .Err(nats.Error { kind: .NoSubscription, .. }), "drain stranded the request")?
+        } else {
+            expect(request is .Err(nats.Error { kind: .Disconnected, .. }), "reconnect replayed the request")?
+            bus.unsubscribe(sid)?
+            // The broker can still route "pending" to the previous socket until it sees EOF.
+            // Probe the new reply inbox on a subject neither connection subscribed to.
+            let missing = try bus.request("no.responders", "", 1000)
+            match move missing {
+                .Err(e) => { if e.kind != .NoResponders { fail e } },
+                .Ok(_) => fail nats.Error { reason: "unexpected reply on an empty subject" },
+            }
+        }
+    }
+    expect(bus.snapshot()?.subscriptions == 0, "interrupted request left a subscription")?
+}

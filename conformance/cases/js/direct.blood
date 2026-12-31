@@ -1,0 +1,119 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn expect_direct_rejection(m: Message, expected: str) fails { Error } {
+    let .Err(e) = try decode_direct(m.clone()) else { fail invalid("accepted direct GET without $expected") }
+    if expected == "message not found" {
+        check(e.is_not_found(), "missing message status")?
+    } else {
+        check(e.reason.contains(expected), "expected '$expected', got '${e.reason}'")?
+    }
+}
+
+// @go js.TestJetStreamConvertDirectMsgResponseToMsg
+priv fn js_direct_response() needs { TestHost } fails { Error } {
+    let errors = ""
+    let m = Message.new("inbox", "")
+    test_issues(mut errors, "empty", try expect_direct_rejection(m, "should have headers"))
+    m.headers.status = 404
+    test_issues(mut errors, "404", try expect_direct_rejection(m, "message not found"))
+    m.headers.status = 408
+    test_issues(mut errors, "408", try expect_direct_rejection(m, "unable to get message"))
+    m.headers.description = "some error text"
+    test_issues(mut errors, "error", try expect_direct_rejection(m, "some error text"))
+    m.headers = Headers {}
+    m.headers.set("some", "header")?
+    test_issues(mut errors, "stream", try expect_direct_rejection(m, "missing stream"))
+    m.headers.set("Nats-Stream", "test")?
+    test_issues(mut errors, "sequence", try expect_direct_rejection(m, "missing sequence"))
+    m.headers.set("Nats-Sequence", "abc")?
+    test_issues(mut errors, "sequence", try expect_direct_rejection(m, "invalid sequence"))
+    m.headers.set("Nats-Sequence", "1")?
+    test_issues(mut errors, "timestamp", try expect_direct_rejection(m, "missing timestamp"))
+    m.headers.set("Nats-Time-Stamp", "aaaaaaaaa bbbbbbbbbbbb cccccccccc ddddddddddd eeeeeeeeee ffffff")?
+    test_issues(mut errors, "timestamp", try expect_direct_rejection(m, "invalid timestamp"))
+    let when = "2006-01-02 15:04:05.999999999 +0000 UTC"
+    m.headers.set("Nats-Time-Stamp", when)?
+    test_issues(mut errors, "subject", try expect_direct_rejection(m, "missing subject"))
+    m.headers.set("Nats-Subject", "foo")?
+    let result = decode_direct(move m)?
+    check(result.subject == "foo" && result.seq == 1 && result.time == when &&
+          result.headers.get("some") == "header", "valid direct metadata")?
+    check(errors.is_empty(), errors)?
+}
+
+// Exercise the two production steps separately. Simulate a removal at
+// the map boundary and again in the interval before staging the wire data.
+priv fn rekey_commands(row: u64, wire: bool) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let old = subscribe_push_inbox(mut c, "_INBOX.old", "", 0)?
+    check(old == 1, "unexpected initial SID")?
+    c.tx.clear()
+    if !wire && row != 0 {
+        forget(mut c, old)
+        if row == 3 { c.status = .Closed }
+        let swap = try move_push_sid(mut c, old, "_INBOX.new", 0)
+        check(swap.is_err() && c.sid == old && c.subs.is_empty(), "re-keyed an inactive subscription")?
+        return
+    }
+    let sid = move_push_sid(mut c, old, "_INBOX.new", 5)?
+    check(sid == 2 && c.subs.len() == 1 && is_subscribed(c, sid) && !is_subscribed(c, old), "incorrect SID map")?
+    if !wire { return }
+    if row == 1 || row == 3 { forget(mut c, sid) }
+    if row == 2 {
+        let subs = c.subs.values_view_mut()
+        subs[0].stats.draining = true
+    }
+    if row == 3 { c.status = .Closed }
+    check(rewire_push(mut c, old, sid) == (row == 0), "wrong rewire decision")?
+    let expected = if row == 0 { "UNSUB 1\r\nSUB _INBOX.new 2\r\nUNSUB 2 5\r\n" } else { "UNSUB 1\r\n" }
+    let got = std.text.from_utf8_slice(c.tx.view_of()) ?? ""
+    check(got == expected, "unexpected protocol '$got'")?
+    c.tx.clear()
+}
+
+priv fn rekey_case(row: u64, check_limit: bool) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    rekey_commands(row, check_limit)?
+    let s = test_stream(mut c, "REKEY", "item")?
+    defer { let _ = try s.js.delete_stream(mut c, "REKEY") }
+    let p = s.ordered_push(mut c, OrderedConfig {}, OrderedPushOptions {})?
+    defer release_ordered_push(mut c, move p)
+    let old = p.sid()
+    if check_limit { auto_unsubscribe(mut c, old, 5)? }
+    if row == 1 { forget(mut c, old) }
+    if row == 2 { p.drain(mut c)? }
+    if row == 3 { forget(mut c, old); c.status = .Closed }
+    // Simulate the reset decision having been made before a concurrent
+    // removal, drain or close. Enter through the actual recovery path.
+    p.order.reset = true
+    let before = num_subscriptions(c)
+    let result = try p.next(mut c, 200)
+    if row == 0 {
+        want_error(result, .Timeout)?
+        check(p.sid() > old && !is_subscribed(c, old) && is_subscribed(c, p.sid()) &&
+              num_subscriptions(c) == before, "ordered push was not re-keyed")?
+        if check_limit {
+            check(subscription_stats(c, p.sid())?.auto_limit == 5, "replacement lost the unsubscribe limit")?
+        }
+    } else {
+        check(p.sid() == old && num_subscriptions(c) == before && !is_subscribed(c, old),
+              "registered a replacement for an inactive subscription")?
+    }
+}
+
+// @go js.TestApplyNewSIDUnregisteredSub js
+// @go js.TestRewireOrderedSub js
+priv fn js_rekey_subscription() needs { TestHost } fails { Error } {
+    let limit = port_id().ends_with("RewireOrderedSub")
+    let failures = ""
+    for row in 0..4 {
+        if row != 2 || limit {
+            let index = if row == 3 && !limit { 2 } else { row }
+            go_row(mut failures, index, try rekey_case(row, limit))
+        }
+    }
+    check(failures.is_empty(), failures)?
+}

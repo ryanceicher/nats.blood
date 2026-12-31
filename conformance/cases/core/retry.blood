@@ -1,0 +1,200 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn wait_pool(bus: SharedClient, n: u64) needs { std.sys.Clock } fails { Error } {
+    let end = deadline_ms(5000)
+    loop {
+        if bus.server_pool()?.len() == n { return }
+        let _ = remaining(end)?
+        wait_ms(10)?
+    }
+}
+
+priv fn wait_evicted(a: EventListener, b: EventListener) needs { std.sys.Clock } fails { Error } {
+    let until = deadline_ms(2000)
+    while a.pending() == 0 && b.pending() == 0 { let _ = remaining(until)?; wait_ms(2)? }
+}
+
+priv fn check_eviction(bus: SharedClient, listener: EventListener, target: str) needs { std.sys.Clock } fails { Error } {
+    let e = await_kind(listener, .Disconnected, 2000)?
+    check(e.cause == .Some(.MaxConnections), "unexpected disconnect - ${e.detail}")?
+    let _ = await_kind(listener, .Reconnected, 2000)?
+    check(bus.snapshot()?.address == target, "evicted connection did not reach second server")?
+}
+
+priv fn evict_client(o: Options, first: SharedClient, target: str) needs { TestHost } fails { Error } {
+    with_test_driver(o) { second =>
+        wait_pool(first, 2)?
+        wait_pool(second, 2)?
+        let kinds = EventFilter { kinds: [.Disconnected, .Reconnected] }
+        let a = first.watch_events(kinds)?
+        defer release_listener(move a)
+        let b = second.watch_events(kinds)?
+        defer release_listener(move b)
+        control("lower")?
+        wait_evicted(a, b)?
+        if a.pending() > 0 { check_eviction(first, a, target)? }
+        else { check_eviction(second, b, target)? }
+    }?
+}
+
+// @go test/nats.TestMaxConnectionsReconnect max-cluster
+priv fn reduced_connection_limit() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = 2
+    o.reconnect_wait_ms = 10
+    o.connect_timeout_ms = 200
+    let target = setting("PORT_ADDR_1")?
+    with_test_driver(o) { first => evict_client(o, first, target)? }?
+}
+
+// @go test/nats.TestAuthErrorOnReconnect open-auth
+priv fn repeated_auth_errors() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.servers.push(setting("PORT_ADDR_1")?)
+    o.max_reconnect = std.u64.MAX
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("stop 0")?
+        let _ = await_kind(events, .Disconnected, 5000)?
+        let end = deadline_ms(5000)
+        let errors = 0u64
+        loop {
+            if std.sys.Clock.now() >= end { fail invalid("still reconnecting after $errors authentication errors") }
+            let next = try events.next(100)
+            if next is .Ok(.Some(e)) {
+                if e.kind == .ReconnectFailed && e.cause == .Some(.Authentication) { errors += 1 }
+                if e.kind == .Closed { break }
+            }
+        }
+        check(errors >= 2 && errors <= 4 && bus.is_closed(), "expected 2–4 attempts before closure, got $errors and closed=${bus.is_closed()}")?
+    }?
+}
+
+// @go test/nats.TestReconnectWaitJitter restart
+priv fn reconnect_jitter() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.reconnect_wait_ms = 100
+    o.reconnect_jitter_ms = 500
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("stop 0")?
+        let start = std.sys.Clock.now()
+        let _ = await_kind(events, .ReconnectFailed, 1000)?
+        wait_ms(50)?
+        control("start 0")?
+        let _ = await_kind(events, .Reconnected, 5000)?
+        let elapsed = (std.sys.Clock.now() - start) / 1000000
+        check(elapsed >= 90 && elapsed <= 800, "wrong wait $elapsed ms")?
+    }?
+    o.reconnect_wait_ms = 600000
+    let start = std.sys.Clock.now()
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("stop 0")?
+        let _ = await_kind(events, .ReconnectFailed, 1000)?
+        wait_ms(50)?
+        control("start 0")?
+        start = std.sys.Clock.now()
+        bus.stop()
+    }?
+    check(std.sys.Clock.now() - start < 2000000000, "driver remained in backoff after close")?
+}
+
+priv layer CountDelay(calls: std.sync.Atomic<u64>, delay: u64): ReconnectPolicy {
+    fn choose(_pool: Vec<Server>, _info: ServerInfo, attempt: u64, suggested: ReconnectChoice)
+        -> ReconnectChoice fails { Error } {
+        let expected = calls.fetch_add(1, .AcqRel) + 1
+        check(attempt == expected, "non-sequential reconnect attempts")?
+        ReconnectChoice { index: suggested.index, delay_ms: delay }
+    }
+}
+
+priv fn custom_retry(o: Options) needs { TestHost } fails { Error } {
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("stop 0")?
+        let start = std.sys.Clock.now()
+        let _ = await_kind(events, .Closed, 2000)?
+        let elapsed = std.sys.Clock.now() - start
+        check(elapsed < 500000000, "custom reconnect policy took ${elapsed} ns, expected under 500000000 ns")?
+        if bus.failure() is .Some(e) && e.kind == .Invalid { fail e }
+    }?
+}
+
+// @go test/nats.TestCustomReconnectDelay restart
+priv fn custom_delay() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = 4
+    o.connect_timeout_ms = 100
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    run_custom_delay(o, calls)?
+    check(calls.load(.Acquire) == 4, "expected four calls to the delay policy")?
+}
+
+priv fn run_custom_delay(o: Options, calls: std.sync.Atomic<u64>) needs { TestHost } fails { Error } {
+    provide { CountDelay(calls, 100) } { custom_retry(o)? }
+}
+
+priv layer CountFailedDials(dials: std.sync.Atomic<u64>): Dialer {
+    fn connect(_host: str, _port: u16, _deadline: u64) -> Dialed fails { Error } {
+        let _ = dials.fetch_add(1, .AcqRel)
+        fail Error { kind: .Disconnected, reason: "dial fixture offline" }
+    }
+}
+
+priv fn interrupt_failed_dial(dials: std.sync.Atomic<u64>) needs { Network, std.tasks.Tasks } fails { Error } {
+    let o = Options {
+        retry_on_failed_connect: true, max_reconnect: std.u64.MAX,
+        reconnect_wait_ms: 3600000, reconnect_jitter_ms: 0,
+    }
+    let bus = SharedClient.new(16, 2000)?
+    defer release_shared(move bus)
+    scope {
+        let task = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move task) }
+        let end = deadline_ms(3000)
+        while dials.load(.Acquire) == 0 { let _ = remaining(end)?; wait_ms(1)? }
+        for i in 1..=2 {
+            let until = deadline_ms(3000)
+            bus.force_reconnect(3000) catch {
+                e => fail js_diagnostic(move e, "force $i after ${dials.load(.Acquire)} dials"),
+            }
+            while dials.load(.Acquire) < i + 1 && std.sys.Clock.now() < until { wait_ms(1)? }
+            check(dials.load(.Acquire) == i + 1, "force did not interrupt initial wait")?
+            wait_ms(100)?
+            check(dials.load(.Acquire) == i + 1, "forced attempt skipped backoff")?
+        }
+        bus.stop()
+        want_error(try bus.force_reconnect(1000), .Closed)?
+    }
+}
+
+// @go nats.TestForceReconnectRestoresBackoff unit
+priv fn force_reset_delay() needs { TestHost } fails { Error } {
+    let errors = ""
+    for mode in 0..3 {
+        let dials = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move dials) }
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        go_row(mut errors, mode, try run_forced_retry(dials, calls, mode))
+    }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn run_forced_retry(dials: std.sync.Atomic<u64>, calls: std.sync.Atomic<u64>, mode: u64)
+    needs { TestHost } fails { Error } {
+    provide { CountFailedDials(dials) } {
+        if mode == 0 { interrupt_failed_dial(dials)? }
+        else {
+            // Both custom delay and server choice are supplied by one policy.
+            provide { CountDelay(calls, 3600000) } { interrupt_failed_dial(dials)? }
+        }
+    }
+}

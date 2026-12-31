@@ -1,0 +1,179 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv struct PublishRow {
+    subject: str = "FOO.1",
+    options: PublishOptions = PublishOptions {},
+    seq: u64 = 1,
+    duplicate: bool = false,
+    headers: Headers = Headers {},
+    code: u64 = 0,
+}
+
+priv fn id_row(id: str, seq: u64, duplicate: bool, subject: str) -> PublishRow {
+    PublishRow {
+        subject: subject.clone(), options: PublishOptions { msg_id: id.clone() }, seq, duplicate,
+        headers: raw_header("Nats-Msg-Id", id),
+    }
+}
+
+priv fn basic_publish_group() -> Vec<PublishRow> {
+    [PublishRow {}, PublishRow { seq: 2 }, PublishRow { subject: "FOO.2", seq: 3 }]
+}
+
+priv fn publish_groups() -> Vec<Vec<PublishRow>> fails { Error } {
+    let first = id_row("1", 1, false, "FOO.1")
+    let basic = PublishRow {}
+    let second = PublishRow { subject: "FOO.2", seq: 2 }
+    let subject_sequence = raw_header("Nats-Expected-Last-Subject-Sequence", "2")
+    subject_sequence.add("Nats-Expected-Last-Subject-Sequence-Subject", "FOO.2")?
+    [
+        basic_publish_group(),
+        [first.clone(), id_row("1", 1, true, "FOO.1"), id_row("2", 2, false, "FOO.2")],
+        [first.clone(), id_row("2", 2, false, "FOO.1"), PublishRow {
+            subject: "FOO.2", options: PublishOptions { expected_last_msg_id: "2" }, seq: 3,
+            headers: raw_header("Nats-Expected-Last-Msg-Id", "2"),
+        }],
+        [first, PublishRow { subject: "FOO.2", options: PublishOptions { expected_last_msg_id: "abc" }, code: 10070 }],
+        [basic.clone(), PublishRow { seq: 2 }, PublishRow {
+            subject: "FOO.2", options: PublishOptions { expected_last_seq: .Some(2) }, seq: 3,
+            headers: raw_header("Nats-Expected-Last-Sequence", "2"),
+        }],
+        [basic.clone(), PublishRow { subject: "FOO.2", options: PublishOptions { expected_last_seq: .Some(123) }, code: 10071 }],
+        [basic.clone(), second.clone(), PublishRow {
+            options: PublishOptions { expected_last_subject_seq: .Some(1) }, seq: 3,
+            headers: raw_header("Nats-Expected-Last-Subject-Sequence", "1"),
+        }],
+        [basic.clone(), second.clone(), PublishRow {
+            options: PublishOptions { expected_last_subject_seq: .Some(123) }, code: 10071,
+        }],
+        [basic.clone(), second.clone(), PublishRow {
+            options: PublishOptions { expected_last_subject_seq: .Some(2), expected_subject: "FOO.2" }, seq: 3,
+            headers: subject_sequence,
+        }],
+        [basic, second, PublishRow {
+            options: PublishOptions { expected_last_subject_seq: .Some(123), expected_subject: "FOO.2" }, code: 10071,
+        }],
+        [PublishRow { options: PublishOptions { expected_stream: "foo" }, headers: raw_header("Nats-Expected-Stream", "foo") }],
+        [PublishRow { options: PublishOptions { expected_stream: "abc" }, code: 10060 }],
+        basic_publish_group(),
+        basic_publish_group(),
+    ]
+}
+
+priv fn check_pub_ack(r: Result<PubAck, Error>, row: PublishRow, domain: str) fails { Error } {
+    if row.code != 0 { api_failure(r, .Conflict, row.code)?; return }
+    let .Ok(a) = r else {
+        let .Err(e) = r else { fail invalid("missing publish result") }
+        fail e.clone()
+    }
+    let expected = PubAck { stream: "foo", domain: domain.clone(), seq: row.seq, duplicate: row.duplicate }
+    check(std.json.encode(a) == std.json.encode(expected), "unexpected ack ${std.json.encode(a)}")?
+}
+
+priv fn publish_msg_group(mut c: Client, rows: Vec<PublishRow>, asynchronous: bool, index: u64)
+    needs { Network } fails { Error } {
+    let js = JetStream { retain_published: true, timeout_ms: 60000 }
+    if index == 13 { js.ack_timeout_ms = .Some(1000) }
+    let domain = if index == 12 { "test-domain" } else { "" }
+    let _ = js.create_stream(mut c, StreamConfig { name: "foo", subjects: ["FOO.*"], max_msg_size: 128 })?
+    defer { let _ = try js.delete_stream(mut c, "foo") }
+    if asynchronous {
+        let pipe = js.publisher(mut c)?
+        defer release_publisher(mut c, move pipe)
+        for i in 0..rows.len() {
+            let row = rows[i]
+            let msg = Message.new(row.subject, "msg ${i + 1}")
+            let params = PublishParameters { options: row.options.clone() }
+            let ticket = pipe.publish_msg_with(mut c, mut msg, params) { move _ => fail invalid("unexpected receipt") }?
+            let result = pipe.wait_result(mut c, ticket)?
+            check_pub_ack(result.result, row, domain)?
+            if row.code == 0 {
+                let .Some(sent) = result.take_message() else { fail invalid("publish future lost its message") }
+                check(equivalent_headers(sent.headers, row.headers) && sent.text()? == msg.text()?, "retained message")?
+            }
+        }
+        let end = deadline_ms(5000)
+        check(pipe.complete(mut c)?.is_empty() && pipe.pending() == 0 && std.sys.Clock.now() < end,
+              "incomplete publishes")?
+    } else {
+        for i in 0..rows.len() {
+            let row = rows[i]
+            let msg = Message.new(row.subject, "msg ${i + 1}")
+            let params = PublishParameters { options: row.options.clone(), context: .Some(RequestContext.after_ms(60000)) }
+            check_pub_ack(try js.publish_msg_with(mut c, mut msg, params), row, domain)?
+            if row.code == 0 { check(equivalent_headers(msg.headers, row.headers), "publish header mismatch")? }
+        }
+    }
+}
+
+priv fn invalid_publish_parameter(mut p: AsyncPublisher, mut c: Client, mut message: Message, name: str,
+                                  params: PublishParameters) needs { TestHost } fails { Error } {
+    type_rejected(name, "type_mismatch")?
+    let result = try p.publish_msg_with(mut c, mut message, params) { move _ => fail invalid("unexpected receipt") }
+    want_error(result, .Invalid)?
+    check(p.pending() == 0, "invalid option retained a pending slot")?
+}
+
+priv fn invalid_publications(mut c: Client, asynchronous: bool) needs { TestHost } fails { Error } {
+    let js = JetStream {}
+    let _ = js.create_stream(mut c, StreamConfig { name: "foo", subjects: ["FOO.*"], max_msg_size: 128 })?
+    let msg = Message.new("FOO.1", "msg 1")
+    let bad = Message.new("ABC", "msg 1")
+    if asynchronous {
+        let p = js.publisher(mut c)?
+        defer release_publisher(mut c, move p)
+        let errors = ""
+        go_row(mut errors, 14, try {
+            let id = p.publish_msg(mut c, bad)?
+            want_error(try p.wait_ack(mut c, id), .NoResponders)?
+        })
+        go_row(mut errors, 15, try invalid_publish_parameter(mut p, mut c, mut msg, "negative_retries",
+               PublishParameters { retry_attempts: .Some(-1) }))
+        go_row(mut errors, 16, try invalid_publish_parameter(mut p, mut c, mut msg, "negative_retry_interval",
+               PublishParameters { retry_wait_ms: .Some(-1) }))
+        go_row(mut errors, 17, try invalid_publish_parameter(mut p, mut c, mut msg, "negative_stall",
+               PublishParameters { stall_ms: .Some(-1) }))
+        msg.reply = "BAR"
+        go_row(mut errors, 18, try want_error(try p.publish_msg(mut c, msg), .Invalid))
+        check(p.pending() == 0 && p.complete(mut c)?.is_empty(), "invalid option left pending ticket")?
+        check(errors.is_empty(), errors)?
+    } else {
+        let errors = ""
+        go_row(mut errors, 13, try {
+            js_timeout() { short => try short.publish_msg(mut c, msg) }?
+            let params = PublishParameters { context: .Some(RequestContext.after_ns(1)) }
+            want_error(try js.publish_msg_with(mut c, mut msg, params), .DeadlineExceeded)?
+        })
+        go_row(mut errors, 14, try {
+            type_rejected("sync_stall", "argument_arity_mismatch")?
+            let params = PublishParameters { stall_ms: .Some(1000) }
+            want_error(try js.publish_msg_with(mut c, mut msg, params), .Invalid)?
+        })
+        go_row(mut errors, 15, try want_error(try js.publish_msg(mut c, Message.new("", "msg 1")), .Invalid))
+        go_row(mut errors, 16, try want_error(try js.publish_msg(mut c, bad), .NoResponders))
+        check(errors.is_empty(), errors)?
+    }
+}
+
+// @go jetstream/test/publish.TestPublishMsg reject-js-publish
+// @go jetstream/test/publish.TestPublishMsgAsync reject-js-publish
+priv fn js_publish_messages() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let remote = connect_with(Options { servers: [setting("PORT_PUB_DOMAIN")?] })?
+    defer close(move remote)
+    let asynchronous = port_id().ends_with("Async")
+    let groups = publish_groups()?
+    let errors = ""
+    for i in 0..groups.len() {
+        // The async table adds its timeout example immediately after "no opts".
+        let row = if !asynchronous || i == 0 { i } else if i == 13 { 1 } else { i + 1 }
+        if i == 12 { go_row(mut errors, row, try publish_msg_group(mut remote, groups[i], asynchronous, i)) }
+        else if i != 13 || asynchronous {
+            go_row(mut errors, row, try publish_msg_group(mut c, groups[i], asynchronous, i))
+        }
+    }
+    test_issues(mut errors, "invalid", try invalid_publications(mut c, asynchronous))
+    check(errors.is_empty(), errors)?
+}

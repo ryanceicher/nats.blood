@@ -1,0 +1,129 @@
+namespace natscli
+
+priv const OBJECT_HELP: str = """
+Usage: nats obj COMMAND [ARGS]
+  list                                   List buckets
+  create|info|drop BUCKET
+  config create|update JSON
+  ls BUCKET [--deleted]                  List object metadata
+  stat|delete BUCKET NAME
+  put BUCKET NAME PATH                   Stream from a file or '-' for stdin
+  get BUCKET NAME PATH                   Replace a file after digest verification
+  rename BUCKET NAME NEW_NAME
+  link BUCKET ALIAS TARGET_BUCKET TARGET_NAME
+Use '-' for PATH on get to stream to stdout. Redirect for exact bytes.
+Terminal display escapes controls unless NATS_RAW=1.
+Set NATS_LEADER_READS=1 to read metadata from each bucket's stream leader.
+"""
+
+priv fn put_stdin(store: nats.ObjectStore, mut c: nats.Client, name: str) -> nats.ObjectInfo
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    // A 64 KiB chunk matches the common Linux pipe capacity while still
+    // packing short reads from fragmented or slower producers.
+    let options = nats.ObjectMetaOptions { max_chunk_size: std.num.min(nats.max_payload(c), 65536) }
+    store.put_from(mut c, nats.ObjectMeta { name: name.clone(), options }) { buffer, limit =>
+        std.sys.Stdio.read_in_max(mut buffer, limit)?
+    }?
+}
+
+priv enum ObjectCommand {
+    List,
+    Create(str),
+    Configure { create: bool, source: str },
+    Drop(str),
+    Bucket { name: str, operation: ObjectOperation },
+}
+
+priv enum ObjectOperation {
+    List(bool),
+    Info,
+    Stat(str),
+    Put { name: str, path: str },
+    Get { name: str, path: str },
+    Rename { name: str, target: str },
+    Link { alias: str, bucket: str, target: str },
+    Delete(str),
+}
+
+priv fn parse_object(args: Vec<str>) -> ObjectCommand fails { nats.Error } {
+    let n = args.len()
+    let cmd = args[1]
+    if cmd == "list" && n == 2 { return .List }
+    if n < 3 { fail invalid(OBJECT_HELP) }
+    let bucket = args[2].clone()
+    if cmd == "create" && n == 3 { return .Create(bucket) }
+    if cmd == "config" && n == 4 && (bucket == "create" || bucket == "update") {
+        return .Configure { create: bucket == "create", source: args[3].clone() }
+    }
+    if cmd == "drop" && n == 3 { return .Drop(bucket) }
+    let name = args.get(3) ?? ""
+    let operation: ObjectOperation = match cmd {
+        "ls" if n == 3 || (n == 4 && name == "--deleted") => .List(n == 4),
+        "info" if n == 3 => .Info,
+        "stat" if n == 4 => .Stat(name),
+        "put" if n == 5 => .Put { name, path: args[4].clone() },
+        "get" if n == 5 => .Get { name, path: args[4].clone() },
+        "rename" if n == 5 => .Rename { name, target: args[4].clone() },
+        "link" if n == 6 => .Link { alias: name, bucket: args[4].clone(), target: args[5].clone() },
+        "delete" if n == 4 => .Delete(name),
+        _ => fail invalid(OBJECT_HELP),
+    }
+    .Bucket { name: bucket, operation }
+}
+
+priv fn cli_object(js: nats.JetStream, mut c: nats.Client, cmd: ObjectCommand, out: Output, leader: bool)
+    needs { nats.Network, std.sys.Stdio, std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    match cmd {
+        .List => output_line(std.json.encode(js.object_store_names(mut c)?))?,
+        .Create(bucket) => { let _ = js.create_object_store(mut c, nats.ObjectStoreConfig { bucket: bucket.clone() })? },
+        .Configure { create, source } => {
+            let raw = json_text(source)?
+            let cfg: nats.ObjectStoreConfig = std.json.decode(raw) catch { _ => fail invalid("invalid object store config") }
+            if create { let _ = js.create_object_store(mut c, cfg)? }
+            else { let _ = js.update_object_store(mut c, cfg)? }
+        },
+        .Drop(bucket) => js.delete_object_store(mut c, bucket)?,
+        .Bucket { name, operation } => {
+            let store = js.object_store(mut c, name)?
+            if leader { store = store.leader_reads() }
+            cli_item(js, store, mut c, operation, out, leader)?
+        },
+    }
+}
+
+priv fn cli_item(js: nats.JetStream, store: nats.ObjectStore, mut c: nats.Client, operation: ObjectOperation, out: Output, leader: bool)
+    needs { nats.Network, std.sys.Stdio, std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    match operation {
+        .List(deleted) => output_line(std.json.encode(store.list(mut c, deleted)?))?,
+        .Info => output_line(std.json.encode(store.status(mut c)?.info))?,
+        .Stat(name) => output_line(std.json.encode(store.info(mut c, name)?))?,
+        .Put { name, path } => {
+            let info = if path == "-" { put_stdin(store, mut c, name)? }
+                       else { store.put_file(mut c, nats.ObjectMeta { name: name.clone() }, path)? }
+            output_line(std.json.encode(info))?
+        },
+        .Get { name, path } => {
+            if path == "-" && out.display {
+                let d = Display {}
+                let _ = store.get_to(mut c, name) { bytes => display_write(mut d, bytes)? }?
+                finish_display(mut d)?
+            } else if path == "-" {
+                let _ = store.get_to(mut c, name) { bytes => std.sys.Stdio.write_out(bytes)? }?
+            } else {
+                output_line(std.json.encode(store.get_file(mut c, name, path)?))?
+            }
+        },
+        .Rename { name, target } => {
+            let meta = store.info(mut c, name)?.meta
+            meta.name = target.clone()
+            output_line(std.json.encode(store.update_meta(mut c, name, meta)?))?
+        },
+        .Link { alias, bucket, target } => {
+            let to = js.object_store(mut c, bucket)?
+            if leader { to = to.leader_reads() }
+            let info = to.info(mut c, target)?
+            output_line(std.json.encode(store.add_link(mut c, alias, info)?))?
+        },
+        .Delete(name) => store.delete(mut c, name)?,
+    }
+}

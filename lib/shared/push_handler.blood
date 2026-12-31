@@ -1,0 +1,22 @@
+namespace nats
+
+/// Install one handler for the scope of serve_shared. Layers can carry
+/// service dependencies and state without exposing a connection to callers.
+/// A missing handler is rejected before opening a delivery subscription.
+pub shareable service PushHandler default PushHandler.Missing {
+    fn installed() -> bool;
+    fn handle(mut message: Message) -> Flow fails { Error };
+}
+
+pub layer PushHandler.Missing: PushHandler {
+    fn installed() -> bool { false }
+    fn handle(mut _message: Message) -> Flow fails { Error } { fail handler_required() }
+}
+
+priv fn handler_required() -> Error { invalid("message handler required") }
+
+pub fn PushConsumer.serve_shared(mut p: PushConsumer, idle_ms: u64)
+    -> u64 needs { PushHandler, Messaging, Inboxes, std.sys.Clock } fails { Error } {
+    if !PushHandler.installed() { fail handler_required() }
+    p.consume_shared(idle_ms) { m => PushHandler.handle(mut m)? }?
+}

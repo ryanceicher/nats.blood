@@ -1,0 +1,27 @@
+namespace nats
+
+/// AddConsumer uses the server-generated name route for an anonymous
+/// consumer. For older servers, durable_api selects CONSUMER.DURABLE.CREATE.
+/// Named consumers with compatible options can be reused across calls.
+pub fn JetStream.add_consumer(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig, durable_api: bool)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    valid_name(stream)?
+    validate_consumer_config(cfg)?
+    let name = subscription_name(cfg)
+    if !name.is_empty() {
+        if lookup_subscription(js, mut c, stream, cfg)? is .Some(info) { return info }
+        if !durable_api || cfg.durable_name.is_empty() { return js.create_consumer(mut c, stream, cfg)? }
+    }
+    let suffix = if name.is_empty() { "CONSUMER.CREATE.$stream" }
+                 else { "CONSUMER.DURABLE.CREATE.$stream.$name" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("stream_name", stream)
+    w.field("config", cfg)
+    w.end_object()
+    let info: ConsumerInfo = js.call(mut c, suffix, w.finish())?
+    valid_name(info.name)?
+    verify_consumer_identity(info, stream, if name.is_empty() { info.name.clone() } else { name })?
+    verify_consumer_filters(cfg, info)?
+    info
+}

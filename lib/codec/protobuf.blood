@@ -1,0 +1,182 @@
+namespace nats
+
+/// Schema-independent proto3 records. Length-delimited values may be text,
+/// raw bytes, an embedded message or packed values, according to the schema.
+/// Field order and repetitions survive a decode and re-encode.
+pub struct ProtoMessage { fields: Vec<ProtoField> = [] }
+pub struct ProtoField { number: u32, value: ProtoValue }
+pub enum ProtoValue { Varint(u64), Fixed64(u64), Bytes(std.bytes.Bytes), Fixed32(u32) }
+
+priv fn proto_error(reason: str) -> Error {
+    Error { kind: .Decode, reason: "protobuf: $reason" }
+}
+
+priv fn write_varint(mut b: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 128 {
+        b.push_byte((128 | (v & 127)).to_u8())
+        v = v >> 7
+    }
+    b.push_byte(v.to_u8())
+}
+
+priv fn read_varint(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let n = 0u64
+    for i in 0..10 {
+        let .Some(x) = r.u8() else { fail proto_error("truncated varint") }
+        if i == 9 && x > 1 { fail proto_error("varint overflow") }
+        n |= (x.to_u64() & 127) << (i * 7)
+        if x < 128 { return n }
+    }
+    fail proto_error("overlong varint")
+}
+
+priv fn zigzag_encode(n: i64) -> u64 {
+    if n >= 0 { return n.to_u64() * 2 }
+    (-(n + 1)).to_u64() * 2 + 1
+}
+
+priv fn zigzag_decode(x: u64) -> i64 {
+    let n = (x >> 1).to_i64()
+    if x & 1 == 0 { return n }
+    -n - 1
+}
+
+pub fn ProtoMessage.add_uint(mut msg: ProtoMessage, number: u32, n: u64) {
+    msg.fields.push(ProtoField { number, value: .Varint(n) })
+}
+
+/// int32 and int64 use sign-extended two's complement varints.
+pub fn ProtoMessage.add_int(mut msg: ProtoMessage, number: u32, n: i64) {
+    let bits = if n >= 0 { n.to_u64() } else { std.u64.MAX - (-(n + 1)).to_u64() }
+    msg.add_uint(number, bits)
+}
+
+/// sint32 and sint64 use zigzag encoding.
+pub fn ProtoMessage.add_sint(mut msg: ProtoMessage, number: u32, n: i64) {
+    msg.add_uint(number, zigzag_encode(n))
+}
+
+pub fn ProtoMessage.add_bytes(mut msg: ProtoMessage, number: u32, data: [u8]) {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    msg.fields.push(ProtoField { number, value: .Bytes(b) })
+}
+
+pub fn ProtoMessage.add_message(mut msg: ProtoMessage, number: u32, child: ProtoMessage) fails { Error } {
+    msg.fields.push(ProtoField { number, value: .Bytes(child.encode()?) })
+}
+
+pub fn ProtoMessage.encode(msg: ProtoMessage) -> std.bytes.Bytes fails { Error } {
+    let b = std.bytes.Bytes.new()
+    for field in msg.fields {
+        if field.number == 0 || field.number > 536870911 { fail invalid("invalid protobuf field number") }
+        let tag = field.number.to_u64() << 3
+        match field.value {
+            .Varint(x) => { write_varint(mut b, tag); write_varint(mut b, x) },
+            .Fixed64(x) => { write_varint(mut b, tag | 1); b.push_u64_le(x) },
+            .Bytes(x) => {
+                write_varint(mut b, tag | 2)
+                write_varint(mut b, x.len())
+                b.push_bytes(x.view_of())
+            },
+            .Fixed32(x) => { write_varint(mut b, tag | 5); b.push_u32_le(x) },
+        }
+    }
+    b
+}
+
+priv fn proto_bytes(mut r: std.bytes.Reader) -> std.bytes.Bytes fails { Error } {
+    let n = read_varint(mut r)?
+    if n > r.remaining() { fail proto_error("truncated bytes") }
+    let .Some(data) = r.take(n) else { fail proto_error("missing payload") }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    b
+}
+
+/// Read one field at a time from a caller-owned cursor for large records.
+pub fn ProtoField.next(mut r: std.bytes.Reader) -> Option<ProtoField> fails { Error } {
+    if r.is_empty() { return .None }
+    let tag = read_varint(mut r)?
+    let n = tag >> 3
+    if n == 0 || n > 536870911 { fail proto_error("invalid field number") }
+    let value: ProtoValue = match tag & 7 {
+        0 => .Varint(read_varint(mut r)?),
+        1 => {
+            let .Some(x) = r.u64_le() else { fail proto_error("truncated fixed64") }
+            .Fixed64(x)
+        },
+        2 => .Bytes(proto_bytes(mut r)?),
+        5 => {
+            let .Some(x) = r.u32_le() else { fail proto_error("truncated fixed32") }
+            .Fixed32(x)
+        },
+        _ => fail proto_error("unsupported wire type"),
+    }
+    .Some(ProtoField { number: n.to_u32(), value })
+}
+
+pub fn ProtoMessage.decode(data: [u8]) -> ProtoMessage fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let msg = ProtoMessage {}
+    while ProtoField.next(mut r)? is .Some(field) {
+        if msg.fields.len() >= 65536 { fail proto_error("too many fields") }
+        msg.fields.push(move field)
+    }
+    msg
+}
+
+/// Return the last occurrence, matching proto3 scalar overwrite semantics.
+pub fn ProtoMessage.get(msg: ProtoMessage, number: u32) -> Option<view ProtoValue> from { msg } {
+    let i = msg.fields.len()
+    while i > 0 {
+        i -= 1
+        if msg.fields[i].number == number { return .Some(msg.fields[i].value) }
+    }
+    .None
+}
+
+pub fn ProtoMessage.uint(msg: ProtoMessage, number: u32) -> u64 fails { Error } {
+    let .Some(value) = msg.get(number) else { return 0 }
+    let .Varint(x) = value else { fail proto_error("expected varint") }
+    x
+}
+
+pub fn ProtoMessage.int(msg: ProtoMessage, number: u32) -> i64 fails { Error } {
+    let x = msg.uint(number)?
+    if x <= std.i64.MAX.to_u64() { return x.to_i64() }
+    -(std.u64.MAX - x).to_i64() - 1
+}
+
+pub fn ProtoMessage.sint(msg: ProtoMessage, number: u32) -> i64 fails { Error } {
+    zigzag_decode(msg.uint(number)?)
+}
+
+pub fn ProtoValue.bytes(v: ProtoValue) -> view std.bytes.Bytes from { v } fails { Error } {
+    match v {
+        .Bytes(b) => b,
+        _ => fail proto_error("expected length-delimited data"),
+    }
+}
+
+pub fn ProtoMessage.text(msg: ProtoMessage, number: u32) -> str fails { Error } {
+    let .Some(value) = msg.get(number) else { return "" }
+    std.text.from_utf8_slice(value.bytes()?.view_of()) catch { _ => fail proto_error("invalid UTF-8") }
+}
+
+pub fn ProtoMessage.child(msg: ProtoMessage, number: u32) -> ProtoMessage fails { Error } {
+    let .Some(value) = msg.get(number) else { return ProtoMessage {} }
+    ProtoMessage.decode(value.bytes()?.view_of())?
+}
+
+impl WireValue for ProtoMessage {
+    fn encode(value: ProtoMessage, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec != .Protobuf { fail unsupported_value(codec) }
+        value.encode()?
+    }
+    fn decode(data: [u8], codec: Encoding) -> ProtoMessage fails { Error } {
+        if codec != .Protobuf { fail unsupported_target(codec) }
+        ProtoMessage.decode(data)?
+    }
+}

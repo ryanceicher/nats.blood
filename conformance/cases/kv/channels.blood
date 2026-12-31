@@ -1,0 +1,102 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Exercise the two independent receivers with Blood's channel select.
+priv fn select_key_updates<T: std.Portable>(data: std.sync.Receiver<T>, errors: std.sync.Receiver<Error>,
+                                           done: T -> bool) -> Vec<T> needs { std.sys.Poll } fails { Error } {
+    let slot = std.sync.IoSlot.new()
+    defer { let _ = try std.sync.IoSlot.close(move slot) }
+    let values = slot.chan(data)
+    defer { let _ = slot.remove_chan(move values) }
+    let failures = slot.chan(errors)
+    defer { let _ = slot.remove_chan(move failures) }
+    let sources = [values.source(), failures.source()]
+    let seen: Vec<T> = []
+    loop {
+        let deadline = std.sync.wait_clock_ns() + 2000000000
+        let ready = std.sync.wait_any(mut slot, sources, .Some(deadline)) catch {
+            std.tasks.Cancelled {} => fail caller_cancelled(),
+            _ => fail invalid("select on key channels failed"),
+        }
+        let .Some(index) = ready else { fail timed_out() }
+        if index == 0 {
+            let item = slot.chan_recv(values)
+            if item is .Err(.Closed) {
+                if slot.chan_recv(failures) is .Ok(e) { fail e }
+                return seen
+            }
+            let .Ok(value) = move item else { continue }
+            if done(value) { return seen }
+            seen.push(move value)
+        } else if slot.chan_recv(failures) is .Ok(e) { fail e }
+    }
+}
+
+priv fn read_key_channels<T: std.Portable>(values: std.sync.Channel<T>, errors: std.sync.Channel<Error>,
+                                          done: T -> bool) -> Vec<T> needs { std.sys.Poll } fails { Error } {
+    let data = values.with_receiver { rx => rx.share() }
+    defer std.sync.Receiver.release(move data)
+    let errs = errors.with_receiver { rx => rx.share() }
+    defer std.sync.Receiver.release(move errs)
+    select_key_updates(data, errs, done)?
+}
+
+priv fn channel_keys(keys: std.sync.Channel<str>, errors: std.sync.Channel<Error>, select: bool)
+    -> Vec<str> needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    if select { return read_key_channels(keys, errors) { _key => false }? }
+    let result: Vec<str> = []
+    loop {
+        let next = keys.recv_timeout(2000000000)
+        if next is .Err(.Closed) { break }
+        let .Ok(name) = move next else { fail timed_out() }
+        result.push(move name)
+    }
+    let end = deadline_ms(100)
+    check(errors.try_recv() is .Err(.Closed) && std.sys.Clock.now() < end, "error channel did not close")?
+    result
+}
+
+priv fn list_key_channels(bus: SharedClient, kv: KeyValue, select: bool) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let names = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move names)
+        let errors = std.sync.Channel.new<Error>(1)
+        defer std.sync.Channel.release(move errors)
+        let store = kv.shared()
+        scope {
+            let sender = fork {
+                let keys = store.list_keys()?
+                defer { let _ = release_shared_key_lister(move keys) }
+                keys.forward_to(names, errors, 2000)?
+            }
+            let received = try channel_keys(names, errors, select)
+            names.close()
+            joined(std.tasks.Task.join(move sender))?
+            exact_members(joined(move received)?, ["age"])?
+        }
+    }
+}
+
+priv fn watch_channels(bus: SharedClient, kv: KeyValue) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let updates = std.sync.Channel.new<KeyUpdate>(2)
+        defer std.sync.Channel.release(move updates)
+        let errors = std.sync.Channel.new<Error>(1)
+        defer std.sync.Channel.release(move errors)
+        let store = kv.shared()
+        scope {
+            let sender = fork {
+                let w = store.watch_all(WatchOptions {})?
+                defer { let _ = release_shared_watcher(move w) }
+                w.forward_to(updates, errors)?
+            }
+            let received = try read_key_channels(updates, errors) { value => value is .Ready }
+            updates.close()
+            joined(std.tasks.Task.join(move sender))?
+            let values = joined(move received)?
+            let keys: Vec<str> = []
+            for update in values { if update is .Entry(entry) { keys.push(entry.key.clone()) } }
+            exact_members(keys, ["test1", "test2"])?
+        }
+    }
+}

@@ -1,0 +1,117 @@
+namespace nats
+
+/// Settings for the subscription-oriented API. Unlike a raw bind, a
+/// managed push subscribes before creation, acknowledges successful
+/// callbacks, and owns the consumer it created until unsubscribe or drain.
+@derive(Copy)
+pub struct PushOptions {
+    manual_ack: bool = false,
+    /// Require a pre-existing consumer. Never delete a borrowed consumer.
+    bind_only: bool = false,
+    /// With bind_only, use the supplied delivery subject without INFO.
+    /// Otherwise send a create-or-update request without a preceding lookup.
+    skip_lookup: bool = false,
+}
+
+priv struct ConsumerLease {
+    js: JetStream,
+    key: Consumer,
+    created: str,
+}
+
+priv fn subscription_name(cfg: ConsumerConfig) -> str {
+    if !cfg.durable_name.is_empty() { cfg.durable_name.clone() } else { cfg.name.clone() }
+}
+
+priv fn subscription_stream(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig)
+    -> str needs { Network } fails { Error } {
+    if !stream.is_empty() { valid_name(stream)?; return stream.clone() }
+    if cfg.filter_subject.is_empty() { fail invalid("stream or subject is required") }
+    js.stream_name_by_subject(mut c, cfg.filter_subject)?
+}
+
+priv fn subscription_ack_cap(options: Options) -> u64 {
+    let limit = std.num.min(options.subscription_ack_limit, 9223372036854775807u64)
+    if options.pending_messages > 0 { limit = std.num.min(limit, options.pending_messages) }
+    limit
+}
+
+priv fn subscription_defaults(c: Client, cfg: ConsumerConfig) -> ConsumerConfig needs { std.sys.Random } fails { Error } {
+    subscription_config(cfg, subscription_ack_cap(c.options))?
+}
+
+priv fn subscription_config(cfg: ConsumerConfig, limit: u64) -> ConsumerConfig needs { std.sys.Random } fails { Error } {
+    let chosen = cfg.clone()
+    if !chosen.durable_name.is_empty() { chosen.name = chosen.durable_name.clone() }
+    if chosen.name.is_empty() {
+        let .Ok(bytes) = try std.sys.Random.bytes(6) else { fail invalid("system randomness unavailable") }
+        chosen.name = std.enc.base64_str(bytes, .UrlNoPad)
+    }
+    if cfg.ack_policy != .None && cfg.max_ack_pending == 0 && limit > 0 {
+        chosen.max_ack_pending = std.num.min(limit, 9223372036854775807u64).to_i64()
+    }
+    chosen
+}
+
+priv fn verify_group(cfg: ConsumerConfig, actual: ConsumerConfig) fails { Error } {
+    if cfg.deliver_group == actual.deliver_group { return }
+    if actual.deliver_group.is_empty() { fail invalid("cannot create a queue subscription without a deliver group") }
+    if cfg.deliver_group.is_empty() { fail invalid("individual subscription to consumer with a deliver group") }
+    fail invalid("cannot create a queue subscription with a different deliver group")
+}
+
+priv fn changed_option(field: str) -> Error {
+    Error { kind: .Conflict, reason: "consumer $field does not match the subscription" }
+}
+
+// A fully specified ConsumerConfig makes all three policies explicit.
+// A subscription assembled from individual options can omit each one.
+@derive(Copy)
+priv struct RequestedPolicies {
+    delivery: bool = true,
+    ack: bool = true,
+    replay: bool = true,
+    allow_unfiltered: bool = false,
+}
+
+// Only compare settings requested by the caller. A server fills unset
+// numeric limits, so comparing an entire JSON document would reject a
+// second subscription to the very same consumer.
+priv fn verify_subscription(want: ConsumerConfig, actual: ConsumerConfig, requested: RequestedPolicies = RequestedPolicies {}) fails { Error } {
+    verify_group(want, actual)?
+    let all_subjects = requested.allow_unfiltered && actual.filter_subject.is_empty() && actual.filter_subjects.is_empty()
+    if !all_subjects && !want.filter_subject.is_empty() && want.filter_subject != actual.filter_subject {
+        fail changed_option("filter subject")
+    }
+    if !want.filter_subjects.is_empty() && want.filter_subjects != actual.filter_subjects { fail changed_option("filter subjects") }
+    if !want.deliver_subject.is_empty() && want.deliver_subject != actual.deliver_subject { fail changed_option("deliver subject") }
+    if !want.description.is_empty() && want.description != actual.description { fail changed_option("description") }
+    if requested.delivery && want.deliver_policy != actual.deliver_policy { fail changed_option("deliver policy") }
+    if want.opt_start_seq != 0 && want.opt_start_seq != actual.opt_start_seq { fail changed_option("optional start sequence") }
+    if want.opt_start_time.is_some() && want.opt_start_time != actual.opt_start_time { fail changed_option("optional start time") }
+    if requested.ack && want.ack_policy != actual.ack_policy { fail changed_option("ack policy") }
+    if want.ack_wait != 0 && want.ack_wait != actual.ack_wait { fail changed_option("ack wait") }
+    if want.max_deliver != 0 && want.max_deliver != actual.max_deliver { fail changed_option("max deliver") }
+    if requested.replay && want.replay_policy != actual.replay_policy { fail changed_option("replay policy") }
+    if want.max_waiting != 0 && want.max_waiting != actual.max_waiting { fail changed_option("max waiting") }
+    if want.max_ack_pending != 0 && want.max_ack_pending != actual.max_ack_pending { fail changed_option("max ack pending") }
+    if want.rate_limit_bps != 0 && want.rate_limit_bps != actual.rate_limit_bps { fail changed_option("rate limit") }
+    if want.flow_control && !actual.flow_control { fail changed_option("flow control") }
+    if want.idle_heartbeat > 0 && want.idle_heartbeat != actual.idle_heartbeat { fail changed_option("heartbeat") }
+    if want.num_replicas > 0 && want.num_replicas != actual.num_replicas { fail changed_option("replicas") }
+    if want.mem_storage && !actual.mem_storage { fail changed_option("memory storage") }
+}
+
+priv fn lookup_subscription(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig,
+                            requested: RequestedPolicies = RequestedPolicies {})
+    -> Option<ConsumerInfo> needs { Network } fails { Error } {
+    let name = subscription_name(cfg)
+    if name.is_empty() { return .None }
+    let info = js.consumer_info(mut c, Consumer { stream: stream.clone(), name }) catch {
+        Error { err_code: 10014, .. } => return .None,
+        e => fail e,
+    }
+    verify_subscription(cfg, info.config, requested)?
+    .Some(info)
+}
+

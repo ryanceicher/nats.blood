@@ -1,0 +1,131 @@
+namespace nats
+
+// Channel producers are linear, unlike subscription bookkeeping in the
+// SID map. Each subscription stores a one-based index into this dense list.
+priv struct ChannelTarget {
+    sid: u64,
+    output: std.sync.Sink<Message>,
+    ack_disabled: bool,
+}
+
+priv fn release_target(move target: ChannelTarget) {
+    let ChannelTarget { output, .. } = target
+    std.sync.Sink.release(move output)
+}
+
+priv fn attach_channel(mut c: Client, sid: u64, move output: std.sync.Sink<Message>, ack_disabled: bool = false) {
+    let .Ok(i) = try c.subs.index_of(sid) else {
+        std.sync.Sink.release(move output)
+        return
+    }
+    c.outputs.push(ChannelTarget { sid, output, ack_disabled })
+    let subs = c.subs.values_view_mut()
+    subs[i].output = c.outputs.len()
+    subs[i].stats.channel = true
+}
+
+priv fn detach_channel(mut c: Client, slot: u64) {
+    let i = slot - 1
+    let target = try c.outputs.swap_remove(i)
+    if move target is .Ok(old) { release_target(move old) }
+    if i < c.outputs.len() && (try c.subs.index_of(c.outputs[i].sid)) is .Ok(j) {
+        let subs = c.subs.values_view_mut()
+        subs[j].output = slot
+    }
+}
+
+priv fn full_channel(mut c: Client, i: u64, sid: u64) {
+    let subs = c.subs.values_view_mut()
+    c.stats.dropped += 1
+    subs[i].stats.dropped += 1
+    if !subs[i].slow {
+        subs[i].slow = true
+        slow_event(mut c, sid, "subscription channel full")
+    }
+    if finished(c.subs.values_view()[i].stats) { forget(mut c, sid) }
+}
+
+// A stalled consumer must never block unrelated subscriptions or PONGs.
+// A closed receiver is retired on its next delivery.
+priv fn route_channel(mut c: Client, i: u64, sid: u64, slot: u64, move m: Message) {
+    let target = c.subs.values_view()[i]
+    if target.rendezvous && !target.receiving {
+        full_channel(mut c, i, sid)
+        return
+    }
+    if c.outputs[slot - 1].ack_disabled { m.ack_disabled = true }
+    let result = c.outputs[slot - 1].output.try_send(move m)
+    let subs = c.subs.values_view_mut()
+    match move result {
+        .Ok(_) => {
+            subs[i].stats.delivered += 1
+            if subs[i].slow {
+                subs[i].slow = false
+                // Internal push inboxes never announce a public lifecycle.
+                // Registering one here would leave a phantom active SID
+                // after forget() retires it without a public close event.
+                if !subs[i].internal && !subs[i].stats.draining {
+                    event(mut c, Event { kind: .SubscriptionActive, sid })
+                }
+            }
+        },
+        .Err(.Full { .. }) => { full_channel(mut c, i, sid); return },
+        .Err(.Closed { .. }) => {
+            c.stats.dropped += 1
+            retire(mut c, sid)
+            return
+        },
+    }
+    if finished(c.subs.values_view()[i].stats) { forget(mut c, sid) }
+}
+
+/// Forward deliveries without a second queue. The application controls the
+/// channel capacity and owns its receiver. Unsubscribe releases our Sink.
+/// Blood closes the queue when its last Sink is released.
+pub fn channel_subscribe(mut c: Client, subject: str, output: std.sync.Channel<Message>)
+    -> u64 needs { Network } fails { Error } {
+    channel_queue_subscribe(mut c, subject, "", output)?
+}
+
+pub fn channel_queue_subscribe(mut c: Client, subject: str, queue: str, output: std.sync.Channel<Message>)
+    -> u64 needs { Network } fails { Error } {
+    if output.is_closed() { fail invalid("cannot subscribe a closed channel") }
+    let sid = queue_subscribe(mut c, subject, queue)?
+    attach_channel(mut c, sid, output.sink())
+    sid
+}
+
+pub fn SharedClient.channel_subscribe(bus: SharedClient, subject: str, output: std.sync.Channel<Message>)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    bus.channel_queue_subscribe(subject, "", output)?
+}
+
+pub fn SharedClient.channel_queue_subscribe(bus: SharedClient, subject: str, queue: str, output: std.sync.Channel<Message>)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    if output.is_closed() { fail invalid("cannot subscribe a closed channel") }
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    let job = Job.Subscribe(SubscriptionOptions { subject: subject.clone(), queue: queue.clone() })
+    let until = deadline_ms(bus.timeout_ms)
+    let .Sid(sid) = submit_call(bus, move job, until, .Some(output.sink()))? else { fail driver_closed() }
+    sid
+}
+
+/// An application-owned message channel. Its sender keeps the queue
+/// writable after the last subscription or its connection goes away.
+/// Pass channel.queue to either channel_subscribe variant.
+pub struct MessageChannel {
+    queue: std.sync.Channel<Message>,
+    priv sender: std.sync.Sink<Message>,
+}
+
+pub fn MessageChannel.new(capacity: u64) -> MessageChannel {
+    let queue = std.sync.Channel.new<Message>(capacity)
+    let sender = queue.sink()
+    MessageChannel { queue, sender }
+}
+
+pub fn release_message_channel(move channel: MessageChannel) {
+    let MessageChannel { queue, sender } = channel
+    std.sync.Sink.release(move sender)
+    std.sync.Channel.release(move queue)
+}

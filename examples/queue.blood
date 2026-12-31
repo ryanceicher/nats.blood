@@ -1,0 +1,24 @@
+namespace sample
+
+priv fn queue(opts: nats.Options) -> str needs { nats.Network } fails { nats.Error } {
+    nats.with_client(opts) { c =>
+        let subject = nats.inbox(mut c)
+        let a = nats.queue_subscribe(mut c, subject, "workers")?
+        let b = nats.queue_subscribe(mut c, subject, "workers")?
+        nats.flush(mut c)?
+
+        // The server selects one group member per job. Never depend on an
+        // even split or on a particular order between the two subscribers.
+        let seen = [false; 24]
+        for id in 0..seen.len() { nats.publish_json(mut c, subject, id)? }
+        let count = nats.drain_with(mut c, 2000) { _, msg =>
+            let id: u64 = msg.decode_json()?
+            if (msg.sid != a && msg.sid != b) || id >= seen.len() || seen[id] {
+                fail nats.Error { kind: .Invalid, reason: "unexpected job" }
+            }
+            seen[id] = true
+        }?
+        if count != seen.len() { fail nats.Error { kind: .Invalid, reason: "missing job" } }
+        "Drained $count jobs from one queue group"
+    }?
+}

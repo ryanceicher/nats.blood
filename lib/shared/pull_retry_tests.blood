@@ -1,0 +1,168 @@
+namespace nats
+
+priv fn simulated_pull(sid: u64) -> RemotePull {
+    RemotePull {
+        inbox: DeliveryInbox.detached(sid),
+        progress: FetchProgress {
+            batch: 10, max_bytes: 0, deadline: 5000000000,
+            heartbeat_ms: 0, heartbeat_deadline: std.u64.MAX,
+        },
+    }
+}
+
+// Model a terminal response arriving as next() runs out of time. The
+// waiting period is simulated, including the point after the 503 was read.
+priv layer Pulls.LateStatus: Pulls, Messaging needs { std.sys.Clock.TestControl } {
+    fn publish(_subject: str, _reply: str, _headers: Headers, _data: [u8]) fails { Error } {
+        fail invalid("unexpected publish")
+    }
+    fn request(subject: str, _headers: Headers, _data: [u8], timeout: u64) -> Message fails { Error } {
+        if subject.ends_with("CONSUMER.CREATE.JOBS.order_2") {
+            if timeout == 1 { fail timed_out() }
+            if timeout == 2 { std.sys.Clock.Test.advance(std.time.millis(2)) }
+            let info = ConsumerInfo {
+                stream_name: "JOBS", name: "order_2", config: ConsumerConfig {}, created: "test",
+            }
+            return Message.new("reply", std.json.encode(info))
+        }
+        if subject.ends_with("CONSUMER.DELETE.JOBS.stalled") {
+            std.sys.Clock.Test.advance(std.time.millis(timeout.to_i64()))
+            fail timed_out()
+        }
+        if subject.contains("CONSUMER.DELETE.JOBS.order_") {
+            return Message.new("reply", "{\"success\":true}")
+        }
+        fail invalid("unexpected request")
+    }
+    fn flush(_timeout: u64) fails { Error } { fail invalid("unexpected flush") }
+    fn await_connection(_deadline_ns: u64) fails { Error } {}
+    fn fetch(_js: JetStream, _key: Consumer, _opts: FetchOptions) -> MessageBatch fails { Error } {
+        fail invalid("expected a streaming pull")
+    }
+    fn start_pull(_js: JetStream, _key: Consumer, _opts: FetchOptions) -> SharedFetch fails { Error } {
+        SharedFetch { pull: simulated_pull(2) }
+    }
+    fn read_pull(box: DeliveryInbox, _deadline_ns: u64) -> Message fails { Error } {
+        if box.sid() == 2 {
+            let m = Message.new("work", "ok")
+            m.reply = r"$JS.ACK.JOBS.order_2.1.2.1.1000000.0"
+            return m
+        }
+        std.sys.Clock.Test.advance(std.time.millis(11))
+        let m = Message.empty()
+        m.headers.status = if box.sid() == 3 { 423 } else { 503 }
+        m
+    }
+    fn pending_pull(_box: DeliveryInbox) -> u64 fails { Error } { 0 }
+    fn drain_pull(_box: DeliveryInbox, _other: Option<DeliveryInbox>) fails { Error } {}
+    fn release_pull(_box: DeliveryInbox) {}
+}
+
+test "a late 503 retires its streaming pull even at the caller deadline" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Pulls.LateStatus } {
+            for count in 1..3 {
+                let js = SharedJetStream {}
+                let key = Consumer { stream: "JOBS", name: "worker" }
+                let feed = js.messages(key, ConsumeOptions { prefetch: 1 })?
+                defer { let _ = release_shared_messages(move feed) }
+                feed.remote.push(simulated_pull(1))
+                if count == 2 { feed.remote.push(simulated_pull(2)) }
+                assert (try feed.next(10)) is .Err(Error { kind: .Timeout, .. })
+                assert feed.recoveries == 1 && feed.outstanding_pulls() == count - 1
+                if count == 1 {
+                    assert feed.retry_at > std.sys.Clock.now()
+                    std.sys.Clock.Test.advance(std.time.millis(100))
+                } else { assert feed.retry_at == 0 }
+                let .Some(m) = feed.next(500)? else { fail invalid("reader closed after retry") }
+                assert m.text()? == "ok" && feed.recoveries == 1
+            }
+        }
+    }
+}
+
+test "shared ordered replacement waits for a fresh budget after a late pull error" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Pulls.LateStatus } {
+            let js = SharedJetStream {}
+            let key = Consumer { stream: "JOBS", name: "order_1" }
+            let feed = js.messages(key, ConsumeOptions { prefetch: 1 })?
+            defer { let _ = release_shared_messages(move feed) }
+            feed.ordered = .Some(OrderedState { config: OrderedConfig {}, prefix: "order", stream_seq: 1 })
+            feed.remote.push(simulated_pull(1))
+            assert (try feed.next(10)) is .Err(Error { kind: .Timeout, .. })
+            assert feed.consumer.name == "order_1" && feed.outstanding_pulls() == 0
+            // Lose the first CREATE response. Retrying must preserve its
+            // consumer name, so the fixture only accepts order_2.
+            assert (try feed.next(1)) is .Err(Error { kind: .Timeout, .. })
+            assert feed.consumer.name == "order_1" && feed.renew_ordered
+            assert (try feed.next(2)) is .Err(Error { kind: .Timeout, .. })
+            assert feed.consumer.name == "order_2" && !feed.renew_ordered
+            assert feed.previous_consumer is .Some(old) && old.name == "order_1"
+            let .Some(m) = feed.next(500)? else { fail invalid("ordered reader closed") }
+            assert m.text()? == "ok" && feed.consumer.name == "order_2"
+            assert feed.recoveries == 1 && feed.delivered == 1 && feed.previous_consumer.is_none()
+        }
+    }
+}
+
+test "unanswered cleanup after failover leaves time for the replacement pull" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Pulls.LateStatus } {
+            let js = SharedJetStream {}
+            let key = Consumer { stream: "JOBS", name: "order_2" }
+            let feed = js.messages(key, ConsumeOptions { prefetch: 1 })?
+            errdefer { let _ = release_shared_messages(move feed) }
+            feed.ordered = .Some(OrderedState { config: OrderedConfig {}, prefix: "order", serial: 2, stream_seq: 1 })
+            feed.previous_consumer = .Some(Consumer { stream: "JOBS", name: "stalled" })
+            let start = std.sys.Clock.now()
+            let .Some(m) = feed.next(500)? else { fail invalid("blocked by stale consumer") }
+            assert m.text()? == "ok" && feed.consumer.name == "order_2" && feed.recoveries == 0
+            assert std.sys.Clock.now() - start == 250000000
+            assert release_shared_messages(move feed) is .Some(Error { kind: .Timeout, .. })
+        }
+    }
+}
+
+test "shared pull clears a rejected pin even after a short read expires" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Pulls.LateStatus } {
+            let js = SharedJetStream {}
+            let key = Consumer { stream: "JOBS", name: "worker" }
+            let opts = FetchOptions { group: "workers", pin_id: "expired" }
+            let feed = js.messages(key, ConsumeOptions { fetch: opts })?
+            defer { let _ = release_shared_messages(move feed) }
+            feed.remote.push(simulated_pull(3))
+            assert (try feed.next(10)) is .Err(Error { kind: .Timeout, .. })
+            assert feed.pin_id().is_empty() && feed.outstanding_pulls() == 0
+            let .Some(m) = feed.next(500)? else { fail invalid("reader closed on pin mismatch") }
+            assert m.text()? == "ok" && feed.recoveries == 1
+        }
+    }
+}
+
+priv fn stalled_pull(bus: SharedClient) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let key = Consumer { stream: "JOBS", name: "worker" }
+        for priority in [false, true] {
+            let opts = ConsumeOptions { prefetch: 1 }
+            if priority { opts.fetch.group = "workers"; opts.prefetch = 0 }
+            let feed = js.messages(key, opts)?
+            feed.rolling_priority = priority
+            defer { let _ = release_shared_messages(move feed) }
+            let before = std.sys.Clock.now()
+            assert (try feed.next(20)) is .Err(Error { kind: .Timeout, .. })
+            assert std.sys.Clock.now() - before < 750000000
+            assert feed.outstanding_pulls() == 0
+        }
+    }
+}
+
+test "a streaming pull cannot wait past next for admission to a stalled driver" {
+    let bus = SharedClient.new(4, 1500)?
+    defer release_shared(move bus)
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        stalled_pull(bus)?
+    }
+}

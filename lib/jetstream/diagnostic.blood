@@ -1,0 +1,42 @@
+namespace nats
+
+/// API identity is the JetStream error code. The HTTP status and text
+/// can vary across servers. Local errors retain their kind and reason.
+pub fn Error.matches(e: Error, target: Error) -> bool {
+    if e.err_code != 0 || target.err_code != 0 { return e.err_code == target.err_code }
+    e.kind == target.kind && e.code == target.code && e.reason == target.reason
+}
+
+/// Return the structured JetStream API details. Status-only protocol
+/// frames and validation failures have no JetStream error code.
+pub fn Error.api_error(e: Error) -> Option<ApiFailure> {
+    if e.err_code == 0 { return .None }
+    .Some(ApiFailure { code: e.code, err_code: e.err_code, description: e.reason.clone() })
+}
+
+pub fn ApiFailure.as_error(api: ApiFailure) -> Error { convert_failure(api.clone()) }
+
+pub fn ApiFailure.message(api: ApiFailure) -> str {
+    "nats: API error: code=${api.code} err_code=${api.err_code} description=${api.description}"
+}
+
+pub fn Error.message(e: Error) -> str {
+    if e.api_error() is .Some(api) { return api.message() }
+    e.legacy_message()
+}
+
+pub fn Error.legacy_message(e: Error) -> str { "nats: ${e.reason}" }
+
+/// Add diagnostic context without overwriting the cause or its code.
+pub struct Diagnostic {
+    context: str,
+    cause: Error,
+}
+
+pub fn Error.with_context(e: Error, context: str) -> Diagnostic {
+    Diagnostic { context: context.clone(), cause: e.clone() }
+}
+
+pub fn Diagnostic.matches(d: Diagnostic, target: Error) -> bool { d.cause.matches(target) }
+pub fn Diagnostic.api_error(d: Diagnostic) -> Option<ApiFailure> { d.cause.api_error() }
+pub fn Diagnostic.message(d: Diagnostic) -> str { "${d.context}: ${d.cause.message()}" }

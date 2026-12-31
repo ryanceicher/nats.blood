@@ -1,0 +1,47 @@
+namespace verify
+
+priv fn scenario_messages(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let stream = nats.StreamConfig { name: "FEED", subjects: ["feed.*"], storage: .Memory }
+    let _ = js.create_stream(mut c, stream)?
+    let key = js.create_consumer(mut c, "FEED", nats.ConsumerConfig { durable_name: "a" })?.consumer()
+    let opts = nats.ConsumeOptions {
+        fetch: nats.FetchOptions { wait_ms: 1000, batch: 5 }, prefetch: 2, stop_after: 23,
+    }
+    let feed = js.messages(mut c, key, opts)?
+    defer nats.release_messages(mut c, move feed)
+    let timeout = try feed.next(mut c, 20)
+    expect(timeout is .Err(nats.Error { kind: .Timeout, .. }), "caller deadline")?
+    for i in 0..30 { let _ = js.publish(mut c, "feed.live", "$i")? }
+    for i in 0..23 {
+        let .Some(m) = feed.next(mut c, 1000)? else { fail invalid("early end of feed") }
+        expect(m.text()? == "$i", "out of order prefetch")?
+        m.ack_buffered(mut c)?
+    }
+    expect(feed.next(mut c, 200)?.is_none() && feed.delivered == 23, "stop count")?
+    expect(js.consumer_info(mut c, key)?.num_pending == 7, "prefetch pulled past stop_after")?
+    feed.stop(mut c)
+    expect(nats.num_subscriptions(c) == 0, "stop leaked inbox")?
+}
+
+priv fn scenario_ordered(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "LOG", subjects: ["log.>"], storage: .Memory })?
+    for i in 0..10 {
+        let _ = js.publish(mut c, "log.ignore", "skip")?
+        let _ = js.publish(mut c, "log.keep", "$i")?
+    }
+    let cfg = nats.OrderedConfig { name_prefix: "cursor", filter_subjects: ["log.keep"] }
+    let opts = nats.ConsumeOptions {
+        fetch: nats.FetchOptions { batch: 2, wait_ms: 1000 }, stop_after: 10,
+    }
+    let feed = js.ordered_messages(mut c, "LOG", cfg, opts)?
+    defer nats.release_messages(mut c, move feed)
+    for i in 0..10 {
+        if i == 2 { js.delete_consumer(mut c, feed.consumer)? }
+        if i == 5 { nats.force_reconnect(mut c, 1500)? }
+        let .Some(m) = feed.next(mut c, 1500)? else { fail invalid("early end of ordered feed") }
+        expect(m.text()? == "$i" && m.metadata()?.stream_seq == i * 2 + 2, "ordered consumer gap")?
+    }
+    expect(feed.recoveries >= 2 && feed.delivered == 10, "ordered consumer not reset")?
+    expect(js.consumer_names(mut c, "LOG")?.len() == 1, "reset leaked ephemeral consumers")?
+}
+

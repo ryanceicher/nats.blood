@@ -1,0 +1,122 @@
+namespace nats
+
+/// A streaming upload. Write as many byte slices as needed, finish once,
+/// and always release_upload. Releasing without finishing discards the
+/// private chunks and leaves the previous object visible.
+pub linear struct ObjectWriter {
+    priv upload: Upload,
+    priv publisher: AsyncPublisher,
+}
+
+pub fn ObjectStore.begin_upload(store: ObjectStore, mut c: Client, meta: ObjectMeta) -> ObjectWriter
+    needs { Network } fails { Error } {
+    let upload = prepare_upload(store, mut c, meta)?
+    open_writer(mut c, move upload)?
+}
+
+priv fn prepare_upload(store: ObjectStore, mut c: Client, meta: ObjectMeta) -> Upload
+    needs { Network } fails { Error } {
+    new_upload(store, meta, max_payload(c)) { existing_object(store, mut c, meta.name)? }?
+}
+
+priv fn open_writer(mut c: Client, move upload: Upload) -> ObjectWriter needs { Network } fails { Error } {
+    let js = chunk_context(upload.store)
+    ObjectWriter { upload, publisher: js.publisher(mut c)? }
+}
+
+pub fn ObjectWriter.chunk_size(w: ObjectWriter) -> u64 { w.upload.info.meta.options.max_chunk_size }
+pub fn ObjectWriter.written(w: ObjectWriter) -> u64 { w.upload.info.size }
+
+pub fn ObjectWriter.write(mut w: ObjectWriter, mut c: Client, bytes: [u8]) needs { Network } fails { Error } {
+    publish_chunks(mut w.upload, mut w.publisher, mut c, bytes)?
+}
+
+priv fn publish_chunks(mut upload: Upload, mut publisher: AsyncPublisher, mut c: Client, bytes: [u8])
+    needs { Network } fails { Error } {
+    write_chunks(mut upload, bytes) { stream, subject, data =>
+        if publisher.pending() >= publisher.window.context.max_pending {
+            valid_chunk_ack(publisher.next_ack(mut c)?.ack()?, stream)?
+        }
+        let _ = publisher.publish(mut c, subject, data)?
+    }?
+}
+
+pub fn ObjectWriter.finish(mut w: ObjectWriter, mut c: Client) -> ObjectInfo
+    needs { Network } fails { Error } {
+    if w.upload.state != .Writing { fail invalid("upload already finished or aborted") }
+    errdefer abort_write(mut w.upload)
+    while w.publisher.pending() > 0 {
+        valid_chunk_ack(w.publisher.next_ack(mut c)?.ack()?, w.upload.store.stream)?
+    }
+    finish_upload(mut c, mut w.upload)?
+}
+
+priv fn finish_upload(mut c: Client, mut upload: Upload) -> ObjectInfo needs { Network } fails { Error } {
+    let info = commit_upload(mut upload) { store, manifest, revision =>
+        try publish_metadata(store, mut c, mut manifest, revision)
+    }?
+    if !upload.previous.is_empty() { best_effort_purge(upload.store, mut c, upload.previous) }
+    info
+}
+
+priv fn best_effort_purge(store: ObjectStore, mut c: Client, id: str) needs { Network } {
+    if (try purge_chunks(store, mut c, id)) is .Err(e) {
+        c.last_error = .Some(e.clone())
+        event(mut c, error_event(.ServerError, e))
+    }
+}
+
+pub fn release_upload(mut c: Client, move w: ObjectWriter) needs { Network } {
+    let ObjectWriter { publisher, upload } = w
+    let cleanup = clean_upload(upload)
+    // JetStream may process PURGE and chunk submissions on different workers.
+    // A Core PONG alone does not establish that all prior chunks are stored.
+    if cleanup {
+        while publisher.pending() > 0 {
+            let result = try publisher.next_ack(mut c)
+            if result.is_err() { break }
+        }
+    }
+    release_publisher(mut c, move publisher)
+    if cleanup { best_effort_purge(upload.store, mut c, upload.info.nuid) }
+}
+
+pub fn ObjectStore.put(store: ObjectStore, mut c: Client, meta: ObjectMeta, bytes: [u8]) -> ObjectInfo
+    needs { Network } fails { Error } {
+    let upload = prepare_upload(store, mut c, meta)?
+    if single_chunk(upload, bytes.len()) {
+        return put_single(mut c, move upload, bytes)?
+    }
+    let w = open_writer(mut c, move upload)?
+    defer release_upload(mut c, move w)
+    w.write(mut c, bytes)?
+    w.finish(mut c)?
+}
+
+// A single chunk needs only one reply. Reuse the connection's request
+// inbox and hash the data while the server processes the publication.
+// Commit and cleanup use the same rules as streaming uploads.
+priv fn put_single(mut c: Client, move upload: Upload, bytes: [u8])
+    -> ObjectInfo needs { Network } fails { Error } {
+    let js = chunk_context(upload.store)
+    validate_window(js)?
+    errdefer {
+        if clean_upload(upload) { best_effort_purge(upload.store, mut c, upload.info.nuid) }
+    }
+    let pending: Option<Request> = .None
+    write_chunks(mut upload, bytes) { _, subject, data =>
+        let req = start_request(mut c, subject, Headers {}, data, std.u64.MAX, .Client)?
+        req.deadline = deadline_ms(js.ack_timeout_ms ?? js.timeout_ms)
+        pending = .Some(req)
+    }?
+    if pending.take() is .Some(req) {
+        valid_chunk_ack(parse_ack(finish_request(mut c, req)?)?, upload.store.stream)?
+    }
+    finish_upload(mut c, mut upload)?
+}
+
+pub fn ObjectStore.put_bytes(store: ObjectStore, mut c: Client, name: str, data: [u8]) -> ObjectInfo
+    needs { Network } fails { Error } {
+    store.put(mut c, ObjectMeta { name: name.clone() }, data)?
+}
+

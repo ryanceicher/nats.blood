@@ -1,0 +1,69 @@
+namespace verify
+
+// The first peer keeps the socket open and accepts PINGs. A round of
+// application flushes must neither postpone nor count as heartbeats.
+priv fn heartbeat_scenario(mode: str) needs { nats.Network, std.tasks.Tasks, std.sys.Env } fails { nats.Error } {
+    let delayed = mode.ends_with("-delayed")
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? "", std.sys.Env.var("NATS_NEXT") ?? ""],
+        randomize: false, ping_interval_ms: 100, max_pings: 1, reconnect_wait_ms: 1, reconnect_jitter_ms: 0,
+    }
+    if mode.starts_with("heartbeat-direct-") {
+        nats.with_client(opts) { c => probe_direct(mut c, delayed)? }?
+    } else {
+        nats.with_shared(opts, nats.SharedOptions {}) { bus => probe_shared(bus, delayed)? }?
+    }
+}
+
+priv fn probe_direct(mut c: nats.Client, delayed: bool) needs { nats.Network } fails { nats.Error } {
+    let sid = nats.subscribe(mut c, "ready")?
+    if delayed {
+        for _ in 0..3 {
+            let result = try nats.flush_timeout(mut c, 15)
+            expect(result is .Err(nats.Error { kind: .Timeout, .. }), "flush was not delayed")?
+        }
+        nats.flush_timeout(mut c, 1000)?
+        expect(nats.stats(c).reconnects == 0, "flushing exhausted the heartbeat budget")?
+        return
+    }
+    let end = std.sys.Clock.now() + 1200000000
+    loop {
+        let result = try nats.flush_timeout(mut c, 15)
+        if result is .Err(nats.Error { kind: .StaleConnection, .. }) { break }
+        expect(result is .Err(nats.Error { kind: .Timeout, .. }), "unexpected dormant peer response")?
+        expect(std.sys.Clock.now() < end, "frequent flushes disabled heartbeat detection")?
+    }
+    nats.reconnect(mut c, 1500)?
+    nats.publish(mut c, "ready", "resumed")?
+    expect(nats.next_for(mut c, sid, 1000)?.text()? == "resumed", "original subscription failed to recover")?
+    expect(nats.stats(c).reconnects == 1, "expected one recovery")?
+}
+
+priv fn probe_shared(bus: nats.SharedClient, delayed: bool) needs { std.sys.Clock } fails { nats.Error } {
+    let sid = bus.subscribe("ready")?
+    if delayed {
+        for _ in 0..3 {
+            let result = try bus.flush_timeout(15)
+            expect(result is .Err(nats.Error { kind: .Timeout, .. }), "shared flush was not delayed")?
+        }
+        bus.flush_timeout(1000)?
+        expect(bus.stats()?.reconnects == 0, "flushing exhausted the shared heartbeat budget")?
+        return
+    }
+    let end = std.sys.Clock.now() + 1200000000
+    loop {
+        let result = try bus.flush_timeout(15)
+        if result is .Err(e) && e.kind != .Timeout && e.kind != .Disconnected { fail e }
+        if bus.stats()?.reconnects == 1 { break }
+        expect(std.sys.Clock.now() < end, "frequent flushes disabled shared heartbeat detection")?
+    }
+    let stale = false
+    while bus.next_event() is .Some(event) {
+        if event.kind == .Disconnected && event.error() is .Some(nats.Error { kind: .StaleConnection, .. }) {
+            stale = true
+        }
+    }
+    expect(stale, "shared driver lost stale connection cause")?
+    bus.publish("ready", "resumed")?
+    expect(bus.next_for(sid, 1000)?.text()? == "resumed", "shared subscription failed to recover")?
+}

@@ -1,0 +1,51 @@
+namespace nats
+
+/// Applications can wire a subject to one value, a stream of values or a handler.
+/// Channel references borrow the caller's storage for the duration of use.
+@derive(Copy)
+pub struct Binding<T: std.Portable> {
+    priv data: Option<T>,
+    priv handler: Option<EncodedCallback<T>> = .None,
+    priv stream: Option<view std.sync.Channel<T>>,
+}
+
+pub fn Binding.single<T: std.Portable>(move value: T) -> Binding<T> {
+    Binding { data: .Some(value), stream: .None }
+}
+
+pub fn Binding.channel<T: std.Portable>(ch: std.sync.Channel<T>) -> Binding<T> from { ch } {
+    Binding { data: .None, stream: .Some(ch) }
+}
+
+priv fn required_channel<T: std.Portable>(binding: Binding<T>)
+    -> view std.sync.Channel<T> from { binding } fails { Error } {
+    let .Some(ch) = binding.stream else { fail invalid("channel argument required") }
+    ch
+}
+
+pub fn Binding.value<T: std.Portable>(binding: Binding<T>) -> view T from { binding } fails { Error } {
+    if binding.handler.is_some() { fail invalid("expected one value, got a handler") }
+    let .Some(x) = binding.data else { fail invalid("expected one value, got a channel") }
+    x
+}
+
+pub fn Encoding.encode<T: WireValue + std.Portable>(codec: Encoding, source: Binding<T>)
+    -> std.bytes.Bytes fails { Error } {
+    if source.handler.is_some() { fail invalid("expected one value, got a handler") }
+    let .Some(x) = source.data else { fail invalid("expected one value, got a channel") }
+    WireValue.encode(x, codec)?
+}
+
+pub fn Encoding.decode_into<T: WireValue + std.Portable>(codec: Encoding, data: [u8], mut target: Binding<T>)
+    fails { Error } {
+    if target.stream.is_some() || target.handler.is_some() { fail unsupported_target(codec) }
+    target.data = .Some(WireValue.decode(data, codec)?)
+}
+
+pub fn ServiceReply.json_checked<T: std.Portable + std.Json>(source: Binding<T>) -> ServiceReply fails { Error } {
+    if source.handler.is_some() { fail Error { kind: .Service, reason: "failed to marshal response: cannot encode a function" } }
+    let .Some(value) = source.data else {
+        fail Error { kind: .Service, reason: "failed to marshal response: cannot encode a channel" }
+    }
+    ServiceReply.json(value)
+}

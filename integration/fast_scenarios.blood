@@ -1,0 +1,116 @@
+namespace verify
+
+priv fn fast_cfg() -> nats.StreamConfig {
+    nats.StreamConfig { name: "FAST", subjects: ["fast.*"], storage: .Memory, allow_batched: .Some(true) }
+}
+
+priv fn fast_messages() -> Vec<nats.Message> fails { nats.Error } {
+    let messages: Vec<nats.Message> = []
+    for i in 0..1031 {
+        let m = nats.Message.new("fast.$i", "value-$i")
+        if i == 1030 { m.headers.set("Index", "1030")? }
+        messages.push(m)
+    }
+    messages
+}
+
+priv fn fast_stages(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let b = js.begin_fast(mut c, "FAST", nats.FastOptions { max_flow: 3, outstanding: 1 })?
+    defer nats.release_fast(mut c, move b)
+    expect((try b.commit(mut c)).is_err(), "empty fast batch accepted")?
+    expect((try b.append(mut c, "other", "bad")).is_err(), "wrong stream accepted")?
+    b.append(mut c, "fast.a", "one")?
+    expect(b.status().flow == 3 && b.status().sent == 1, "initial flow negotiation")?
+    b.ping(mut c)?
+    expect(b.status().pings == 1 && b.status().sent == 1, "ping counted as data")?
+    for i in 0..30 { b.append(mut c, "fast.a", "$i")? }
+    expect(b.status().acknowledged >= 30, "flow did not advance")?
+    expect(js.stream_info(mut c, "FAST")?.state.messages >= 30, "missing acknowledged prefix")?
+    let last = b.commit(mut c)?
+    expect(last.ack.count == 31 && last.ack.batch == b.id() && last.ack.seq == 31, "unexpected final sequence")?
+    expect(last.status.closed && last.status.acknowledged == 31, "open batch after commit")?
+    expect((try b.commit(mut c)) is .Err(nats.Error { kind: .Closed, .. }), "double commit")?
+}
+
+priv fn fast_conflicts(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let b = js.begin_fast(mut c, "FAST", nats.FastOptions {})?
+    defer nats.release_fast(mut c, move b)
+    b.append(mut c, "fast.b", "partial")?
+    let stale = nats.PublishOptions { expected_last_seq: .Some(0) }
+    let rejected = try b.commit_with(mut c, "fast.c", "bad", stale)
+    expect(rejected is .Err(nats.Error { kind: .Conflict, .. }) && b.status().closed, "expected sequence conflict")?
+    expect(js.get_last_msg(mut c, "FAST", "fast.b")?.text()? == "partial", "fast batch rolled back its prefix")?
+    let ok = js.begin_fast(mut c, "FAST", nats.FastOptions { allow_gaps: true })?
+    defer nats.release_fast(mut c, move ok)
+    ok.append(mut c, "fast.b", "accepted")?
+    ok.append_with(mut c, "fast.b", "rejected", stale)?
+    let done = ok.commit_with(mut c, "fast.c", "accepted", nats.PublishOptions {})?
+    expect(done.status.rejected == 1 && done.status.last_error_seq == 2, "missing advisory error")?
+    expect(done.status.last_error is .Some(nats.Error { kind: .Conflict, .. }), "error classification")?
+    expect(js.get_last_msg(mut c, "FAST", "fast.b")?.text()? == "accepted", "rejected write persisted")?
+}
+
+priv fn scenario_fast(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let cfg = fast_cfg()
+    cfg.allow_batched = .None
+    let _ = js.create_stream(mut c, cfg)?
+    let one = [nats.Message.new("fast.one", "one")]
+    let rejected = try js.publish_fast(mut c, "FAST", one, nats.FastOptions {})
+    expect(rejected is .Err(nats.Error { kind: .Unsupported, .. }), "accepted disabled fast batches")?
+    let _ = js.update_stream(mut c, fast_cfg())?
+    expect((try js.publish_fast(mut c, "FAST", one, nats.FastOptions { outstanding: 4 })).is_err(), "unbounded flow")?
+    fast_stages(js, mut c)?
+    let single = js.publish_fast(mut c, "FAST", one, nats.FastOptions {})?
+    expect(single.ack.count == 1 && single.ack.seq == 32, "single-message fast batch")?
+    let many = js.publish_fast(mut c, "FAST", fast_messages()?, nats.FastOptions { max_flow: 23 })?
+    expect(many.ack.count == 1031 && many.ack.seq == 1063, "batch larger than atomic limit")?
+    let stored = js.get_msg(mut c, "FAST", 1063)?
+    expect(stored.text()? == "value-1030" && stored.headers.get("Index") == "1030", "final headers lost")?
+    fast_conflicts(js, mut c)?
+    expect(nats.num_subscriptions(c) == 0, "fast batch inbox leak")?
+}
+
+priv fn shared_fast(bus: nats.SharedClient) needs { std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let _ = js.create_stream(fast_cfg())?
+        let many = js.publish_fast("FAST", fast_messages()?, nats.FastOptions { max_flow: 127 })?
+        expect(many.ack.count == 1031 && many.ack.seq == 1031, "shared fast pipeline")?
+        let spot = js.get_msg("FAST", 257)?
+        expect(spot.subject == "fast.256" && spot.text()? == "value-256", "invalid shared batch entry")?
+        let b = js.begin_fast("FAST", nats.FastOptions { max_flow: 1 })?
+        defer nats.release_shared_fast(move b)
+        b.append("fast.b", "one")?
+        b.ping()?
+        b.append_with("fast.b", "two", nats.PublishOptions {})?
+        let committed = b.commit()?
+        expect(committed.ack.seq == 1033 && committed.ack.batch == b.id(), "shared fast commit")?
+        let interrupted = js.begin_fast("FAST", nats.FastOptions {})?
+        defer nats.release_shared_fast(move interrupted)
+        interrupted.append("fast.b", "start")?
+        bus.force_reconnect(1000)?
+        let result = try interrupted.commit_with("fast.b", "bad", nats.PublishOptions {})
+        expect(result is .Err(nats.Error { kind: .Disconnected, .. }), "fast batch crossed sessions")?
+    }
+    expect(bus.snapshot()?.subscriptions == 0, "shared fast batch leaked inbox")?
+}
+
+priv fn fast_wire(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let opts = nats.FastOptions { max_flow: 4, outstanding: 2, ping_ms: 80 }
+    let b = js.begin_fast(mut c, "FAST", opts)?
+    defer nats.release_fast(mut c, move b)
+    for i in 0..12 { b.append(mut c, "fast.t", "$i")? }
+    let result = b.commit(mut c)?
+    expect(result.ack.count == 12 && result.status.pings == 1, "lost ack recovery")?
+}
+
+priv fn shared_fast_wire(bus: nats.SharedClient) needs { std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let opts = nats.FastOptions { max_flow: 4, outstanding: 2, ping_ms: 80 }
+        let messages: Vec<nats.Message> = []
+        for i in 0..13 { messages.push(nats.Message.new("fast.t", "$i")) }
+        let result = js.publish_fast("FAST", messages, opts)?
+        expect(result.ack.count == 13 && result.status.pings == 1, "shared lost ack recovery")?
+    }
+}

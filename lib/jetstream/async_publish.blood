@@ -1,0 +1,169 @@
+namespace nats
+
+/// One wildcard inbox services all the publications in this pipeline. Tickets
+/// are local to this publisher. Always release it on the original connection.
+pub linear struct AsyncPublisher {
+    priv window: PublishWindow,
+    priv response: Message = Message.empty(),
+}
+
+pub fn JetStream.publisher(js: JetStream, mut c: Client) -> AsyncPublisher
+    needs { Network } fails { Error } {
+    validate_window(js)?
+    let base = inbox(mut c)
+    let box = open_publish_inbox(mut c, base, js.max_pending)?
+    errdefer retire(mut c, box.sid)
+    send_pending(mut c)?
+    AsyncPublisher { window: PublishWindow { inbox: box, base, context: js.clone() } }
+}
+
+pub fn AsyncPublisher.pending(p: AsyncPublisher) -> u64 { window_pending(p.window) }
+pub fn AsyncPublisher.retained_bytes(p: AsyncPublisher) -> u64 { p.window.held }
+pub fn AsyncPublisher.outstanding(p: AsyncPublisher) -> u64 { p.window.deadlines.len() }
+
+priv fn AsyncPublisher.enqueue(mut p: AsyncPublisher, mut c: Client, subject: str, data: [u8], headers: Headers, retry: PublishRetry)
+    -> u64 needs { Network } fails { Error } {
+    queue_publication(mut p.window, subject, data, headers, retry) { box, reply =>
+        check_inbox(c, box)?
+        publish_to_inbox(mut c, subject, reply, headers, data)?
+    }?
+}
+
+pub fn AsyncPublisher.publish(mut p: AsyncPublisher, mut c: Client, subject: str, data: [u8])
+    -> u64 needs { Network } fails { Error } {
+    let retry = default_retry(p.window.context)
+    p.enqueue(mut c, subject, data, Headers {}, retry)?
+}
+
+pub fn AsyncPublisher.publish_with(mut p: AsyncPublisher, mut c: Client, subject: str, data: [u8], opts: PublishOptions)
+    -> u64 needs { Network } fails { Error } {
+    let retry = publication_retry(p.window.context, opts)?
+    p.enqueue(mut c, subject, data, publication_headers(opts)?, retry)?
+}
+
+pub fn AsyncPublisher.publish_msg(mut p: AsyncPublisher, mut c: Client, msg: Message)
+    -> u64 needs { Network } fails { Error } {
+    if !msg.reply.is_empty() { fail invalid("JetStream publish owns the reply subject") }
+    let retry = default_retry(p.window.context)
+    p.enqueue(mut c, msg.subject, msg.data.view_of(), msg.headers, retry)?
+}
+
+priv fn AsyncPublisher.collect(mut p: AsyncPublisher, mut c: Client, ticket: u64, deadline: u64)
+    -> PublishResult needs { Network } fails { Error } {
+    // The parsed receipt owns its fields. Keep a small delivery buffer
+    // for the next ACK, but never pin a large or header-bearing response.
+    defer {
+        if p.response.data.cap() > 4096 || p.response.header_bytes != 0 || !p.response.reply.is_empty() {
+            p.response = Message.empty()
+        }
+    }
+    collect_ticket(mut p.window, ticket, deadline, mut p.response) { window, step, mut reply =>
+        try {
+            check_inbox(c, window.inbox)?
+            match step {
+                .Read(until) => receive_buffered(mut c, window.inbox.sid, until, mut reply)?,
+                .Retry(id) => {
+                    let .Some(item) = window.retries.get_view(id) else { fail invalid("missing retry") }
+                    let m = item.message
+                    publish_to_inbox(mut c, m.subject, "${window.base}.$id", m.headers, m.data.view_of())?
+                },
+            }
+        }
+    }?
+}
+
+/// Receive the next result. A rejected publication is returned with its
+/// ticket. A transport failure fails the operation itself.
+pub fn AsyncPublisher.next_ack(mut p: AsyncPublisher, mut c: Client) -> PublishResult
+    needs { Network } fails { Error } {
+    p.collect(mut c, 0, std.u64.MAX)?
+}
+
+pub fn AsyncPublisher.wait_ack(mut p: AsyncPublisher, mut c: Client, ticket: u64) -> PubAck
+    needs { Network } fails { Error } {
+    p.wait_result(mut c, ticket)?.ack()?
+}
+
+/// Wait for one ticket without discarding the original message on rejection.
+pub fn AsyncPublisher.wait_result(mut p: AsyncPublisher, mut c: Client, ticket: u64) -> PublishResult
+    needs { Network } fails { Error } {
+    if ticket == 0 { fail invalid("unknown publish ticket") }
+    p.collect(mut c, ticket, std.u64.MAX)?
+}
+
+/// On a transport error, cancel_pending still returns every uncollected
+/// ticket, including its actual result if the acknowledgment arrived.
+pub fn AsyncPublisher.complete(mut p: AsyncPublisher, mut c: Client) -> Vec<PublishResult>
+    needs { Network } fails { Error } {
+    let results: Vec<PublishResult> = Vec.with_capacity(p.pending())
+    errdefer restore_results(mut p.window, move results)
+    while p.pending() > 0 { results.push(p.next_ack(mut c)?) }
+    results
+}
+
+/// Retire locally. Call complete first to collect outstanding results.
+/// Already-buffered publications are still sent on the next flush.
+pub fn release_publisher(mut c: Client, move p: AsyncPublisher) {
+    let AsyncPublisher { window } = p
+    if window.inbox.owner == c.inbox_id { retire(mut c, window.inbox.sid) }
+}
+
+/// Wait for the next completion up to a caller deadline. A short wait never
+/// cancels a ticket. Expiry of a publication is a result with that ticket.
+pub fn AsyncPublisher.next_ack_timeout(mut p: AsyncPublisher, mut c: Client, timeout_ms: u64)
+    -> PublishResult needs { Network } fails { Error } {
+    p.collect(mut c, 0, deadline_ms(timeout_ms))?
+}
+
+/// Process completions as needed to stay within the configured count and
+/// retained-byte budgets. The callback owns each completed result. Failures
+/// from the callback prevent submission of the new publication.
+pub fn AsyncPublisher.publish_wait(mut p: AsyncPublisher, mut c: Client, subject: str, data: [u8],
+                                   opts: PublishOptions, stall_ms: u64, on_result: (move PublishResult) -> () fails E)
+    -> u64 needs { Network } fails { Error, E } {
+    let headers = publication_headers(opts)?
+    let retry = publication_retry(p.window.context, opts)?
+    p.make_room(mut c, subject, data, headers, retry, stall_ms, on_result)?
+    p.enqueue(mut c, subject, data, headers, retry)?
+}
+
+priv fn AsyncPublisher.make_room(mut p: AsyncPublisher, mut c: Client, subject: str, data: [u8],
+                                headers: Headers, retry: PublishRetry, stall_ms: u64,
+                                on_result: (move PublishResult) -> () fails E)
+    needs { Network } fails { Error, E } {
+    let bytes = stall_budget(p.window, subject, data, headers, retry, stall_ms)?
+    let until = deadline_ms(stall_ms)
+    while would_stall(p.window, bytes) {
+        let _ = remaining(until)?
+        let result = p.collect(mut c, 0, until)?
+        on_result(move result)?
+    }
+}
+
+/// Consume all acknowledgments without collecting a second result vector.
+pub fn AsyncPublisher.complete_with(mut p: AsyncPublisher, mut c: Client, on_result: (move PublishResult) -> () fails E)
+    needs { Network } fails { Error, E } {
+    while p.pending() > 0 {
+        let result = p.next_ack(mut c)?
+        on_result(move result)?
+    }
+}
+
+/// Abandon unresolved waits without retracting publications that may have
+/// reached the server. Previously received results keep their actual status.
+/// Late responses cannot complete a future ticket.
+pub fn AsyncPublisher.cancel_pending(mut p: AsyncPublisher) -> Vec<PublishResult> {
+    cancel_tickets(mut p.window)
+}
+
+/// Asynchronous variant. The completion callback only handles earlier
+/// receipts collected to make room during an explicitly requested wait.
+pub fn AsyncPublisher.publish_msg_with(mut p: AsyncPublisher, mut c: Client, mut msg: Message, params: PublishParameters,
+                                      on_result: (move PublishResult) -> () fails E)
+    -> u64 needs { Network } fails { Error, E } {
+    let retry = configure_message(p.window.context, mut msg, params, true)?
+    if params.stall_ms is .Some(ms) {
+        p.make_room(mut c, msg.subject, msg.data.view_of(), msg.headers, retry, ms.to_u64(), on_result)?
+    }
+    p.enqueue(mut c, msg.subject, msg.data.view_of(), msg.headers, retry)?
+}

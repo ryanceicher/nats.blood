@@ -1,0 +1,102 @@
+namespace nats
+
+/// Select an encoder at the boundary of a configuration-driven application.
+/// Use publish_json or ordinary byte sends when the format is fixed.
+@derive(Copy, Eq, Show)
+pub enum Encoding { Default, Json, Protobuf, Gob }
+
+pub fn Encoding.named(name: str) -> Encoding fails { Error } {
+    match name {
+        "default" => .Default,
+        "json" => .Json,
+        "protobuf" => .Protobuf,
+        "gob" => .Gob,
+        _ => fail invalid("unknown encoder: $name"),
+    }
+}
+
+/// Implement for application types with their own wire schema. Errors
+/// returned by encode are synchronous and never touch the connection.
+pub trait WireValue {
+    fn encode(value: Self, codec: Encoding) -> std.bytes.Bytes fails { Error };
+    fn decode(data: [u8], codec: Encoding) -> Self fails { Error };
+}
+
+priv fn unsupported_value(codec: Encoding) -> Error {
+    invalid("value cannot be encoded with $codec")
+}
+
+priv fn unsupported_target(codec: Encoding) -> Error {
+    Error { kind: .Decode, reason: "incompatible $codec destination" }
+}
+
+/// An optional scalar with no value has an empty default or Protobuf
+/// payload. JSON uses null. Gob does not support nil pointers.
+impl<T: WireValue> WireValue for Option<T> {
+    fn encode(value: Option<T>, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if value is .Some(x) { return WireValue.encode(x, codec)? }
+        if codec == .Gob { fail unsupported_value(codec) }
+        let b = std.bytes.Bytes.new()
+        if codec == .Json { b.push_str("null") }
+        b
+    }
+    fn decode(data: [u8], codec: Encoding) -> Option<T> fails { Error } {
+        if codec == .Json && std.bytes.eq(data, "null") { return .None }
+        if (codec == .Default || codec == .Protobuf) && data.len() == 0 { return .None }
+        .Some(WireValue.decode(data, codec)?)
+    }
+}
+
+impl WireValue for str {
+    fn encode(value: str, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec == .Gob { return GobRecord { type_id: GOB_STRING, value: .String(value.clone()) }.encode()? }
+        if codec == .Json { return json_bytes(value) }
+        if codec != .Default { fail unsupported_value(codec) }
+        let b = std.bytes.Bytes.new()
+        b.push_str(value)
+        b
+    }
+    fn decode(data: [u8], codec: Encoding) -> str fails { Error } {
+        if codec == .Gob {
+            let .String(v) = GobRecord.decode(data)?.value else { fail unsupported_target(codec) }
+            return v
+        }
+        if codec == .Json { return json_string_projection(data)? }
+        if codec != .Default { fail unsupported_target(codec) }
+        std.text.from_utf8_slice(data) catch { _ => fail unsupported_target(codec) }
+    }
+}
+
+impl WireValue for std.bytes.Bytes {
+    fn encode(value: std.bytes.Bytes, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec == .Gob { return GobRecord { type_id: GOB_BYTES, value: .Bytes(value.clone()) }.encode()? }
+        if codec == .Json { return json_bytes(std.enc.base64_str(value.view_of(), .Standard)) }
+        if codec != .Default { fail unsupported_value(codec) }
+        value.clone()
+    }
+    fn decode(data: [u8], codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec == .Gob {
+            let .Bytes(v) = GobRecord.decode(data)?.value else { fail unsupported_target(codec) }
+            return v
+        }
+        if codec != .Json && codec != .Default { fail unsupported_target(codec) }
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(data)
+        b
+    }
+}
+
+/// Opt a user-defined Json type into the runtime encoder.
+@derive(Copy)
+pub struct JsonValue<T> { value: T }
+
+impl<T: std.Json> WireValue for JsonValue<T> {
+    fn encode(value: JsonValue<T>, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec != .Json { fail unsupported_value(codec) }
+        json_bytes(value.value)
+    }
+    fn decode(data: [u8], codec: Encoding) -> JsonValue<T> fails { Error } {
+        if codec != .Json { fail unsupported_target(codec) }
+        JsonValue { value: decode_json<T>(data)? }
+    }
+}

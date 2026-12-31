@@ -1,0 +1,301 @@
+namespace nats
+
+/// The native capability needed by a custom signer using sign_user_seed.
+pub bundle Signing = { Native }
+
+/// Capabilities required by the network client. No global singleton or
+/// implicit environment lookup. The CLI translates its environment to Options.
+pub bundle Network = {
+    std.sys.Net.Live,
+    std.sys.SystemFs,
+    std.sys.TlsRoots.Live,
+    Native,
+    Signer.Files,
+    TlsCredentials.Files,
+    Login.Files,
+    ReconnectPolicy.Rotate,
+    DirectAttempt,
+    Dialer.Tcp,
+    TransportProvider.Missing,
+    ClientTrace.Disabled,
+    MessageFilter.Allow,
+    ServiceHooks.Disabled,
+    WebSocketHeaders.Disabled,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.Dns.Live,
+    std.sys.Random.Live
+}
+
+pub const DEFAULT_URL: str = "nats://127.0.0.1:4222"
+pub const VERSION: str = "0.2.0"
+
+/// All timeout and interval values are in milliseconds.
+pub struct Options {
+    /// Try this URL before the backup pool, even when randomize is on.
+    primary: str = "",
+    /// Delegate connection setup to the application's TransportProvider layer.
+    provider: Option<Provider> = .None,
+    /// Timeout and address-family fallback policy for TCP dialing.
+    dialer: Option<TcpDialer> = .None,
+    /// Request or disable Multipath TCP. None leaves the choice to the dialer.
+    multipath: Option<bool> = .None,
+    /// Accept only a verified TLS stream from TransportProvider.
+    /// Reject an unverified socket before sending protocol data.
+    require_provider_tls: bool = false,
+    /// One or more seed URLs. Entries can contain comma-separated lists.
+    /// With no seeds or primary, connect to DEFAULT_URL.
+    servers: Vec<str> = [],
+    /// Client name reported to the broker.
+    name: str = "",
+    /// Username for password authentication. Use a verified connection.
+    user: str = "",
+    /// Password paired with user. Do not log this value.
+    password: str = "",
+    /// Bearer token. Choose this or user and password.
+    token: str = "",
+    /// File, memory or layer-based credentials. Use without user, password or token.
+    identity: Identity = .None,
+    /// Peer verification, client certificates and TLS handshake policy.
+    tls: TlsOptions = TlsOptions {},
+    /// HTTP upgrade settings for ws and wss connections.
+    websocket: WebSocketOptions = WebSocketOptions {},
+    /// Ask the server to suppress this connection's own publications.
+    no_echo: bool = false,
+    /// Invoke MessageFilter on this exact inbound subject. Empty disables filtering.
+    filter_subject: str = "",
+    /// Fail reads on public subscriptions once the server reports a denial.
+    permission_err_on_subscribe: bool = false,
+    /// Create a reply subscription per request instead of using the shared wildcard inbox.
+    legacy_requests: bool = false,
+    /// Skip literal-token checks on publication. Control bytes and the
+    /// maximum control-line size are always checked.
+    skip_subject_validation: bool = false,
+    /// Reconnect on a background plain TCP write timeout even if no bytes were sent.
+    reconnect_on_flusher_error: bool = false,
+    /// Request the server's strict protocol checks.
+    pedantic: bool = false,
+    /// Request server confirmations for successful protocol operations.
+    verbose: bool = false,
+    /// Literal subject prefix for generated reply inboxes, at most 1,024 bytes.
+    inbox_prefix: str = "_INBOX",
+    /// Time budget for a connection attempt, from 1 ms to one day.
+    connect_timeout_ms: u64 = 2000,
+    /// Default timeout for operations such as flushing and draining, from 1 ms to one day.
+    timeout_ms: u64 = 5000,
+    /// Maximum time per socket write, from 1 ms to one day. A caller may set an earlier deadline.
+    write_timeout_ms: u64 = 5000,
+    /// Interval between client heartbeats. Zero disables periodic client PINGs.
+    ping_interval_ms: u64 = 120000,
+    /// Unanswered periodic PING limit. Application flushes do not count.
+    /// Negative marks the connection stale at the first heartbeat. Zero is invalid.
+    max_pings: i64 = 2,
+    /// Suppress close notifications for an application-initiated shutdown.
+    no_callbacks_after_client_close: bool = false,
+    /// Send buffered output at this many bytes. Zero sends each publication immediately.
+    write_buffer: u64 = 32768,
+    /// Initial receive buffer size in bytes. Must be positive and at most 64 MiB.
+    read_buffer: u64 = 65536,
+    /// Local message limit in bytes including headers. At most 64 MiB. A broker can require less.
+    max_payload: u64 = 67108864,
+    /// Default message limit per subscription. Zero disables this limit.
+    pending_messages: u64 = 500000,
+    /// Default in-flight message limit for managed JetStream subscriptions.
+    subscription_ack_limit: u64 = 65536,
+    /// Default queued payload and header bytes per subscription. Zero disables this limit.
+    pending_bytes: u64 = 67108864,
+    /// Aggregate byte budget for subscription queues and unfinished shared fetches.
+    /// Includes message slots and reserved payload capacity. Zero disables it.
+    max_pending_memory: u64 = 268435456,
+    /// Retry limit per server. Zero disables automatic reconnection.
+    max_reconnect: u64 = 60,
+    /// Byte limit for complete offline publication frames. Zero disables buffering.
+    reconnect_buffer: u64 = 8388608,
+    /// Check the offline byte limit before the next publication, as in Go.
+    /// One complete frame may then extend the buffer past the limit.
+    allow_final_reconnect_frame: bool = false,
+    /// Base delay between rounds of reconnect attempts.
+    reconnect_wait_ms: u64 = 2000,
+    /// Maximum random delay added to a reconnect wait without TLS.
+    reconnect_jitter_ms: u64 = 100,
+    /// Maximum random delay added to a reconnect wait when TLS is enabled.
+    reconnect_tls_jitter_ms: u64 = 1000,
+    /// Keep trying a server after it repeats the same authentication error.
+    ignore_auth_error_abort: bool = false,
+    /// Use only the configured pool, ignoring advertised peers.
+    ignore_discovered: bool = false,
+    /// Shuffle backup server addresses on startup and discovery.
+    randomize: bool = true,
+    /// Apply the retry policy when no seed connects on the initial round.
+    retry_on_failed_connect: bool = false,
+}
+
+priv fn validate_options(o: Options) fails { Error } {
+    validate_ws(o.websocket)?
+    if o.require_provider_tls && o.provider.is_none() { fail invalid("transport provider required") }
+    if o.provider is .Some(provider) {
+        match provider {
+            .InProcess(name) | .Custom(name) => { if name.is_empty() { fail invalid("provider name required") } },
+        }
+    }
+    if !o.tls.server_name.is_empty() { let _ = tls_reference_name(o.tls.server_name)? }
+    if o.tls.cert_file.is_empty() != o.tls.key_file.is_empty() {
+        fail invalid("TLS client certificate and key must be configured together")
+    }
+    if !o.tls.credentials.is_empty() &&
+       (!o.tls.ca_files.is_empty() || !o.tls.ca_file.is_empty() || !o.tls.cert_file.is_empty()) {
+        fail invalid("choose TLS credential files or a TlsCredentials layer")
+    }
+    for path in o.tls.ca_files {
+        if path.is_empty() { fail invalid("empty TLS trust root path") }
+    }
+    if !o.filter_subject.is_empty() { validate_subject(o.filter_subject, false)? }
+    validate_subject(o.inbox_prefix, false)?
+    if o.inbox_prefix.len() > 1024 { fail invalid("inbox prefix too long") }
+    if !(o.identity is .None) && (!o.user.is_empty() || !o.password.is_empty() || !o.token.is_empty()) {
+        fail invalid("choose identity or username/token authentication")
+    }
+    match o.identity {
+        .Files { jwt, seed } => {
+            if jwt.is_empty() || seed.is_empty() { fail invalid("expected two credentials files") }
+        },
+        .Credentials(path) => { if path.is_empty() { fail invalid("empty credentials path") } },
+        .TokenFile(path) => { if path.is_empty() { fail invalid("empty token path") } },
+        .SeedFile(path) => { if path.is_empty() { fail invalid("empty seed path") } },
+        _ => {},
+    }
+    if !o.token.is_empty() && (!o.user.is_empty() || !o.password.is_empty()) {
+        fail invalid("choose token or username/password authentication")
+    }
+    if !o.password.is_empty() && o.user.is_empty() { fail invalid("password needs user") }
+    if o.read_buffer == 0 || o.read_buffer > MAX_DATA || o.write_buffer > MAX_DATA {
+        fail invalid("buffer limit must fit in 64 MiB and read buffer must be nonzero")
+    }
+    if o.max_payload == 0 || o.max_payload > MAX_DATA { fail invalid("invalid maximum payload") }
+    if o.connect_timeout_ms == 0 || o.write_timeout_ms == 0 || o.timeout_ms == 0 ||
+       o.connect_timeout_ms > 86400000 || o.write_timeout_ms > 86400000 || o.timeout_ms > 86400000 {
+        fail invalid("timeouts must be between 1 ms and one day")
+    }
+    if o.max_pings == 0 || o.ping_interval_ms > 86400000 ||
+       o.reconnect_wait_ms > 86400000 || o.reconnect_jitter_ms > 86400000 || o.reconnect_tls_jitter_ms > 86400000 {
+        fail invalid("invalid ping or reconnect interval")
+    }
+}
+
+priv struct Endpoint {
+    scheme: str = "nats",
+    host: str,
+    port: u16 = 4222,
+    path: str = "",
+    tls_name: str = "",
+    // A secure pool can retain individual ws:// addresses for discovery.
+    require_wss: bool = false,
+    discovered: bool = false,
+    did_connect: bool = false,
+    exhausted: bool = false,
+    reconnects: u64 = 0,
+    error: Option<Error> = .None,
+    user: str = "",
+    password: str = "",
+    token: str = "",
+}
+
+priv fn authority(ep: Endpoint) -> str {
+    if ep.host.contains(":") { "[${ep.host}]:${ep.port}" } else { "${ep.host}:${ep.port}" }
+}
+
+priv fn redacted(ep: Endpoint) -> str {
+    "${ep.scheme}://${authority(ep)}"
+}
+
+priv fn url_decode(raw: str) -> str fails { Error } {
+    let .Ok(bytes) = try std.enc.percent_decode_bytes(raw) else { fail invalid("invalid URL escape") }
+    let .Ok(s) = try std.text.from_utf8(bytes) else { fail invalid("invalid URL text") }
+    s
+}
+
+priv fn parse_port(text: str) -> u16 fails { Error } {
+    let port = std.num.parse_u16(text) ?? 0
+    if port == 0 { fail invalid("invalid server port") }
+    port
+}
+
+// Do not echo raw URLs in diagnostics. The userinfo may contain a secret.
+priv fn parse_url(raw: str) -> Endpoint fails { Error } {
+    let addr = raw.trim()
+    let scheme = "nats"
+    if (try addr.split_once("://")) is .Ok(parts) {
+        scheme = std.text.ascii_lower_str(parts.before)
+        addr = parts.after.clone()
+    }
+    if scheme == "tcp" { scheme = "nats" }
+    let ws = scheme == "ws" || scheme == "wss"
+    if scheme != "nats" && scheme != "tls" && !ws { fail invalid("unsupported NATS URL scheme") }
+    let ep = Endpoint { scheme: scheme.clone(), host: "" }
+    if ws { ep.port = if scheme == "ws" { 80 } else { 443 }; ep.path = "/" }
+    if (try addr.split_once("/")) is .Ok(parts) {
+        if !ws && !parts.after.is_empty() { fail invalid("unexpected path in NATS URL") }
+        if ws { ep.path = "/${parts.after}" }
+        addr = parts.before.clone()
+    }
+    if (try addr.rsplit_once("@")) is .Ok(parts) {
+        if (try parts.before.split_once(":")) is .Ok(auth) {
+            ep.user = url_decode(auth.before)?
+            ep.password = url_decode(auth.after)?
+            if ep.user.is_empty() { fail invalid("missing username") }
+        } else {
+            ep.token = url_decode(parts.before)?
+            if ep.token.is_empty() { fail invalid("missing token") }
+        }
+        addr = parts.after.clone()
+    }
+    if addr.starts_with("[") {
+        let .Ok(parts) = try addr.split_once("]") else { fail invalid("invalid bracketed host") }
+        ep.host = parts.before[1..parts.before.len()].clone()
+        if !parts.after.is_empty() {
+            if !parts.after.starts_with(":") { fail invalid("invalid server address") }
+            if parts.after.len() > 1 { ep.port = parse_port(parts.after[1..parts.after.len()])? }
+        }
+    } else if (try addr.split_once(":")) is .Ok(parts) {
+        ep.host = parts.before.clone()
+        if !parts.after.is_empty() { ep.port = parse_port(parts.after)? }
+    } else {
+        ep.host = addr
+    }
+    if ep.host.is_empty() || ep.host.len() > 253 { fail invalid("invalid server host") }
+    let host_bytes: [u8] = ep.host
+    for b in host_bytes {
+        if b <= 32 || b == 127 || b == '?' || b == '#' || b == '@' || b == '[' || b == ']' {
+            fail invalid("invalid server host")
+        }
+    }
+    let path_bytes: [u8] = ep.path
+    for b in path_bytes {
+        if b <= 32 || b == 127 || b == '#' { fail invalid("invalid WebSocket path") }
+    }
+    ep
+}
+
+priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) { return [addr] }
+    let .Ok(hosts) = try std.sys.Dns.resolve(host) else {
+        fail Error { kind: .Disconnected, reason: "could not resolve ${host}" }
+    }
+    let .Ok(result) = try std.sys.SocketAddr.from_dns(hosts, port) else {
+        fail invalid("invalid address from resolver")
+    }
+    result
+}
+
+priv fn random_id() -> str needs { std.sys.Random } fails { Error } {
+    let .Ok(bytes) = try std.sys.Random.bytes(16) else {
+        fail Error { kind: .Invalid, reason: "system randomness unavailable" }
+    }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+pub fn new_inbox(prefix: str) -> str needs { std.sys.Random } fails { Error } {
+    validate_subject(prefix, false)?
+    let suffix = random_id()?
+    "$prefix.$suffix"
+}

@@ -1,0 +1,157 @@
+namespace verify
+
+priv fn scenario_consumers(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let stream = nats.StreamConfig { name: "WORK", subjects: ["job.>"], storage: .Memory }
+    let _ = js.create_stream(mut c, stream)?
+    expect(js.consumer_names(mut c, "WORK")?.is_empty(), "initial consumer names")?
+    expect(js.list_consumers(mut c, "WORK")?.is_empty(), "initial consumer list")?
+    let cfg = nats.ConsumerConfig { durable_name: "worker", filter_subject: "job.*", max_ack_pending: 10 }
+    let key = js.create_consumer(mut c, "WORK", cfg)?.consumer()
+    expect(key.name == "worker" && key.stream == "WORK", "durable name")?
+    cfg.description = "worker 2"
+    let changed = js.update_consumer(mut c, "WORK", cfg)?
+    expect(changed.config.description == cfg.description, "consumer update")?
+    let pause = js.pause_consumer(mut c, key, "2099-01-01T00:00:00Z")?
+    expect(pause.paused && js.consumer_info(mut c, key)?.paused, "consumer pause")?
+    expect(!js.resume_consumer(mut c, key)?.paused, "consumer resume")?
+    let _ = js.publish(mut c, "job.one", "one")?
+    let _ = js.publish(mut c, "job.two", "two")?
+    let _ = js.publish(mut c, "job.three", "three")?
+    let reset = js.reset_consumer(mut c, key, 2)?
+    expect(reset.reset_seq == 2, "consumer reset")?
+    let ephemeral = nats.ConsumerConfig {
+        filter_subjects: ["job.two", "job.three"], ack_policy: .None, deliver_policy: .LastPerSubject,
+        inactive_threshold: 30000000000,
+    }
+    let temp = js.create_or_update_consumer(mut c, "WORK", ephemeral)?
+    expect(temp.config.durable_name.is_empty() && temp.num_pending == 2, "ephemeral filters")?
+    expect(js.list_consumers(mut c, "WORK")?.len() == 2, "list consumers")?
+    expect(js.consumer_names(mut c, "WORK")?.contains(key.name), "consumer names")?
+    js.delete_consumer(mut c, temp.consumer())?
+    js.delete_consumer(mut c, key)?
+    let missing = try js.consumer_info(mut c, key)
+    expect(missing is .Err(nats.Error { kind: .NotFound, err_code: 10014, .. }), "missing consumer")?
+}
+
+
+priv fn scenario_fetch(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let stream = nats.StreamConfig { name: "PULL", subjects: ["pull"], storage: .Memory }
+    let _ = js.create_stream(mut c, stream)?
+    let cfg = nats.ConsumerConfig { durable_name: "worker", ack_wait: 2000000000 }
+    let key = js.create_consumer(mut c, "PULL", cfg)?.consumer()
+    expect(js.fetch_no_wait(mut c, key, 10)?.messages.is_empty(), "no-wait empty")?
+    let _ = js.publish(mut c, "pull", "one")?
+    let msg = js.next_msg(mut c, key, 500)?
+    let md = msg.metadata()?
+    expect(md.stream == "PULL" && md.consumer == "worker" && md.stream_seq == 1, "pull metadata")?
+    expect(md.num_delivered == 1 && md.consumer_seq == 1, "first delivery")?
+    msg.in_progress(mut c)?
+    expect(!msg.acknowledged(), "progress finalized the message")?
+    msg.nak_with_delay(mut c, 30)?
+    let again = js.next_msg(mut c, key, 1000)?
+    expect(again.metadata()?.num_delivered == 2 && again.text()? == "one", "delayed redelivery")?
+    again.nak(mut c)?
+    let third = js.next_msg(mut c, key, 1000)?
+    expect(third.metadata()?.num_delivered == 3, "immediate redelivery")?
+    third.double_ack(mut c, 1000)?
+    let duplicate = try third.ack(mut c)
+    expect(duplicate is .Err(nats.Error { kind: .AlreadyAcked, .. }), "allowed a second ack")?
+    expect(js.consumer_info(mut c, key)?.num_ack_pending == 0, "ack not confirmed")?
+    for i in 0..4 { let _ = js.publish(mut c, "pull", "$i")? }
+    let opts = nats.FetchOptions { batch: 6, wait_ms: 160, heartbeat_ms: .Some(40) }
+    let batch = js.fetch(mut c, key, opts)?
+    batch.check()?
+    expect(batch.messages.len() == 4 && batch.bytes > 4, "partial batch or heartbeat leaked")?
+    batch.messages[0].ack_buffered(mut c)?
+    batch.messages[1].ack(mut c)?
+    batch.messages[2].term(mut c)?
+    batch.messages[3].term_with_reason(mut c, "end of test")?
+    nats.flush(mut c)?
+    expect(js.consumer_info(mut c, key)?.num_ack_pending == 0, "batch ack or term")?
+    let timed = try js.next_msg(mut c, key, 40)
+    expect(timed is .Err(nats.Error { kind: .Timeout, .. }), "next message timeout")?
+    let body = std.bytes.Bytes.zeroed(512)
+    for i in 0..3 { let _ = js.publish(mut c, "pull", body.view_of())? }
+    let limited = js.fetch_bytes(mut c, key, 900, 500)?
+    limited.check()?
+    expect(limited.messages.len() == 1 && limited.bytes < 900, "byte limit")?
+    limited.messages[0].ack(mut c)?
+    let rest = js.fetch_no_wait(mut c, key, 4)?
+    expect(rest.messages.len() == 2, "no-wait partial")?
+    for m in mut rest.messages { m.ack_buffered(mut c)? }
+    nats.flush(mut c)?
+    expect(nats.num_subscriptions(c) == 0, "leaked fetch inbox")?
+    expect(js.consumer_info(mut c, key)?.num_ack_pending == 0, "final ack state")?
+}
+
+priv fn scenario_js_interop(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let stream = js.stream_info(mut c, "ORDERS")?
+    expect(stream.config.metadata.get_cloned("source") == .Some("go"), "Go stream metadata")?
+    let key = nats.Consumer { stream: "ORDERS", name: "durable" }
+    let msg = js.next_msg(mut c, key, 1000)?
+    expect(msg.metadata()?.stream_seq == 1 && msg.headers.values("Tag").len() == 2, "Go message")?
+    expect(msg.data.len() == 5 && msg.data.view_of()[1] == 255, "Go binary")?
+    msg.double_ack(mut c, 1000)?
+    let duplicate = js.publish_with(mut c, "orders.go", "", nats.PublishOptions { msg_id: "go-id" })?
+    expect(duplicate.duplicate && duplicate.seq == 1, "Go dedup ID")?
+    let opts = nats.PublishOptions { msg_id: "blood-id", expected_last_seq: .Some(1) }
+    opts.headers.set("Language", "Blood")?
+    for tag in msg.headers.values("Tag") { opts.headers.add("Tag", tag)? }
+    let ack = js.publish_with(mut c, "orders.blood", msg.data.view_of(), opts)?
+    expect(ack.seq == 2 && !ack.duplicate, "Blood publication")?
+    let cfg = nats.ConsumerConfig { durable_name: "from-blood", deliver_policy: .New }
+    let _ = js.create_consumer(mut c, "ORDERS", cfg)?
+}
+
+priv fn scenario_push(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let stream = nats.StreamConfig { name: "PUSH", subjects: ["push"], storage: .Memory }
+    let _ = js.create_stream(mut c, stream)?
+    let _ = js.publish(mut c, "push", "before")?
+    let key = first_push(js, mut c)?
+    nats.flush(mut c)?
+    let bound = js.bind_push(mut c, key)?
+    defer nats.release_push(mut c, move bound)
+    let _ = js.publish(mut c, "push", "rebound")?
+    let third = bound.next(mut c, 1000)?
+    expect(third.text()? == "rebound" && third.metadata()?.stream_seq == 3, "rebind push")?
+    third.double_ack(mut c, 1000)?
+    js.delete_consumer(mut c, key)?
+}
+
+priv fn first_push(js: nats.JetStream, mut c: nats.Client) -> nats.Consumer needs { nats.Network } fails { nats.Error } {
+    let cfg = nats.ConsumerConfig { durable_name: "events", flow_control: true, idle_heartbeat: 100000000 }
+    let sub = js.subscribe_push(mut c, "PUSH", cfg)?
+    defer nats.release_push(mut c, move sub)
+    let first = sub.next(mut c, 1000)?
+    expect(first.text()? == "before" && first.metadata()?.stream_seq == 1, "lost early push")?
+    first.double_ack(mut c, 1000)?
+    let idle = try sub.next(mut c, 360)
+    expect(idle is .Err(nats.Error { kind: .Timeout, .. }), "idle heartbeat appeared as data or timed out")?
+    let _ = js.publish(mut c, "push", "after")?
+    // PubAck confirms storage. Delivery on the push subject is asynchronous.
+    let deadline = std.sys.Clock.now() + 1000000000
+    while nats.subscription_stats(c, sub.sid)?.queued_data == 0 {
+        if std.sys.Clock.now() >= deadline { fail invalid("push delivery not queued") }
+        let _ = nats.poll(mut c, 100)?
+    }
+    sub.drain(mut c)?
+    let second = sub.next(mut c, 1000)?
+    expect(second.text()? == "after", "push drain delivery")?
+    second.double_ack(mut c, 1000)?
+    sub.consumer.clone()
+}
+
+priv fn scenario_ack_window(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "WINDOW", subjects: ["window"], storage: .Memory })?
+    let key = js.create_consumer(mut c, "WINDOW", nats.ConsumerConfig { max_ack_pending: 1 })?.consumer()
+    for i in 0..20 { let _ = js.publish(mut c, "window", "$i")? }
+    let f = js.start_fetch(mut c, key, nats.FetchOptions { batch: 20, wait_ms: 1000 })?
+    defer nats.release_fetch(mut c, move f)
+    for i in 0..20 {
+        let .Some(m) = f.next(mut c)? else { fail invalid("ack window stalled") }
+        expect(m.text()? == "$i", "ack window order")?
+        m.ack_buffered(mut c)?
+    }
+    nats.flush(mut c)?
+    expect(js.consumer_info(mut c, key)?.num_ack_pending == 0, "ack window final flush")?
+}

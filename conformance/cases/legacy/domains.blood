@@ -1,0 +1,126 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn account_client(user: str, pass: str) -> Client needs { Network, std.sys.Env } fails { Error } {
+    let o = opts()?
+    o.user = user.clone()
+    o.password = pass.clone()
+    connect_with(o)?
+}
+
+priv fn pending_exact(mut c: Client, sid: u64, expected: u64, timeout: u64) needs { Network } fails { Error } {
+    let end = deadline_ms(timeout)
+    flush_timeout(mut c, remaining_ms(end)?)?
+    loop {
+        let n = subscription_stats(c, sid)?.queued
+        if n == expected { return }
+        if n > expected || std.sys.Clock.now() >= end { fail invalid("queued $n messages, expected $expected") }
+        pump(mut c, end) catch { e => fail js_diagnostic(move e, "queued $n of $expected") }
+    }
+}
+
+// @go test/js.TestJetStreamImport js-import
+priv fn legacy_import() needs { TestHost } fails { Error } {
+    let owner = account_client("dlc", "foo")?
+    defer close(move owner)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut owner, StreamConfig { name: "TEST", subjects: ["foo", "bar"] })?
+    let c = account_client("rip", "bar")?
+    defer close(move c)
+    let remote = JetStream.with_prefix("dlc")?
+    let _ = remote.publish(mut c, "foo", "Hello JS Import!")?
+}
+
+priv fn legacy_direct_pull(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let batch = js.fetch(mut c, port_consumer("ORDERS", "d1"), FetchOptions { batch: 10 })?
+    batch.check()?
+    check(batch.messages.len() == 10, "fetch using only permission for NEXT")?
+}
+
+// @go test/js.TestJetStreamImportDirectOnly js-direct
+priv fn legacy_direct_access() needs { TestHost } fails { Error } {
+    let owner = account_client("dlc", "foo")?
+    defer close(move owner)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut owner, StreamConfig { name: "ORDERS" })?
+    let _ = js.create_consumer(mut owner, "ORDERS", ConsumerConfig { durable_name: "d1" })?
+    for i in 2..=4 {
+        let _ = js.create_consumer(mut owner, "ORDERS", ConsumerConfig {
+            durable_name: "d$i", deliver_subject: if i == 2 { "p.d" } else { "p.d$i" },
+        })?
+    }
+    let c = account_client("rip", "bar")?
+    defer close(move c)
+    for i in 1..=100 { let _ = js.publish(mut c, "orders", "ORDER-$i")? }
+    let sid = subscribe(mut c, "p.d3")?
+    pending_exact(mut c, sid, 100, 2000)?
+    for _ in 0..100 {
+        let m = next_for(mut c, sid, 100)?
+        m.double_ack(mut c, 1000)?
+    }
+    let bound = js.bind_push(mut c, port_consumer("ORDERS", "d4"))?
+    defer release_push(mut c, move bound)
+    pending_exact(mut c, bound.sid, 100, 2000)?
+    legacy_direct_pull(mut c, js)?
+    let restricted = account_client("v", "quux")?
+    defer close(move restricted)
+    legacy_direct_pull(mut restricted, JetStream { timeout_ms: 500 })?
+}
+
+priv fn legacy_cross_account(mut c: Client, js: JetStream, mirror: bool) needs { Network } fails { Error } {
+    let stream = if mirror { "MY_MIRROR_TEST" } else { "MY_SOURCE_TEST" }
+    let delivery = if mirror { "RI.DELIVER.SYNC.MIRRORS" } else { "RI.DELIVER.SYNC.SOURCES" }
+    let source = StreamSource { name: "TEST", external: .Some(ExternalStream { api: "RI.JS.API", deliver: delivery }) }
+    let cfg = StreamConfig { name: stream.clone(), storage: .File }
+    if mirror { cfg.mirror = .Some(source) } else { cfg.sources.push(move source) }
+    let _ = js.create_stream(mut c, cfg)?
+    wait_stream_count(mut c, stream, 100, 20000)?
+    let sub = js.subscribe_push(mut c, stream, ConsumerConfig { filter_subject: "TEST" })?
+    defer release_push(mut c, move sub)
+    pending_exact(mut c, sub.sid, 100, 4000)?
+    for _ in 0..100 {
+        let md = sub.next(mut c, 1000)?.metadata()?
+        check(md.stream == stream, "expected $stream, received ${md.stream}")?
+    }
+}
+
+// @go test/js.TestJetStreamCrossAccountMirrorsAndSources js-external
+priv fn legacy_external_stream() needs { TestHost } fails { Error } {
+    let owner = account_client("rip", "pass")?
+    defer close(move owner)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut owner, StreamConfig { name: "TEST", num_replicas: 1 })?
+    for i in 0..100 { let _ = js.publish(mut owner, "TEST", "OK $i")? }
+    let c = account_client("dlc", "pass")?
+    defer close(move c)
+    let issues = ""
+    test_issues(mut issues, "mirror", try legacy_cross_account(mut c, js, true))
+    test_issues(mut issues, "source", try legacy_cross_account(mut c, js, false))
+    check(issues.is_empty(), issues)?
+}
+
+// @go test/js.TestJetStreamDomain domain
+priv fn legacy_domains() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let abc = JetStream.domain("ABC")?
+    check(abc.account_info(mut c)?.domain == "ABC", "domain-specific context")?
+    let _ = abc.create_stream(mut c, StreamConfig { name: "foo" })?
+    let _ = abc.publish(mut c, "foo", "first")?
+    let _ = abc.create_consumer(mut c, "foo", ConsumerConfig { durable_name: "c1" })?
+    let sub = abc.subscribe_push(mut c, "foo", ConsumerConfig { filter_subject: "foo" })?
+    defer release_push(mut c, move sub)
+    check(sub.next(mut c, 1000)?.text()? == "first", "bound domain read")?
+    let js = JetStream {}
+    check(js.account_info(mut c)?.domain == "ABC", "server default domain")?
+    let _ = js.publish(mut c, "foo", "second")?
+    let both = js.subscribe_push(mut c, "foo", ConsumerConfig { filter_subject: "foo" })?
+    defer release_push(mut c, move both)
+    for body in ["first", "second"] { check(both.next(mut c, 1000)?.text()? == body, "default domain read")? }
+    check(JetStream.domain("ABC")?.consumer_info(mut c, port_consumer("foo", "c1"))?.name == "c1", "domain consumer lookup")?
+    let _ = JetStream.domain("ABC")?.create_consumer(mut c, "foo", ConsumerConfig { durable_name: "c2" })?
+    check(JetStream.domain("ABC")?.stream_info(mut c, "foo")?.config.name == "foo", "domain stream lookup")?
+    JetStream.domain("ABC")?.delete_consumer(mut c, port_consumer("foo", "c2"))?
+    let bad = JetStream.domain("XYZ")?
+    want_error(try bad.account_info(mut c), .Unsupported)?
+}

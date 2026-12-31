@@ -1,0 +1,259 @@
+namespace nats
+
+priv enum ReceiveSource {
+    Messages(SharedMessages),
+    Fetch(SharedFetch),
+    Push(SharedPushSubscription),
+}
+
+priv struct ReceiveState {
+    key: Option<Consumer> = .None,
+    error: Option<Error> = .None,
+    callbacks: u64 = 0,
+    finished: bool = false,
+    settled: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv fn signal_settled(s: ReceiveState) {
+    if s.finished && s.callbacks == 0 { s.settled.with { flag => flag.notify_all() } }
+}
+
+/// A bounded multi-reader delivery queue. Run once in a scoped task.
+/// The task owns the cursor and performs all network work. Other tasks
+/// may call next, drain, stop or failure without locking that cursor.
+pub struct MessageReceiver {
+    priv source: std.sync.Mutex<Option<ReceiveSource>>,
+    priv output: std.sync.Channel<Message>,
+    priv slots: std.sync.Semaphore,
+    priv draining: std.sync.Atomic<bool>,
+    priv stopped: std.sync.WaitFlag,
+    priv state: std.sync.Mutex<ReceiveState>,
+}
+
+priv fn new_receiver(move source: ReceiveSource, capacity: u64, move key: Option<Consumer>) -> MessageReceiver {
+    let state = ReceiveState { key, settled: std.sync.Shared.new(std.sync.WaitFlag.new()) }
+    let size = std.num.max(capacity, 1u64)
+    MessageReceiver {
+        source: std.sync.Mutex.new(Option.Some(source)),
+        output: std.sync.Channel.new<Message>(size),
+        slots: std.sync.Semaphore.new(size),
+        draining: std.sync.Atomic.new(false),
+        stopped: std.sync.WaitFlag.new(),
+        state: std.sync.Mutex.new(move state),
+    }
+}
+
+/// Use at least one slot for a handoff. The server pull window is still
+/// controlled by ConsumeOptions, independently of this local queue.
+pub fn SharedMessages.receiver(move feed: SharedMessages, capacity: u64) -> MessageReceiver {
+    feed.streaming = true
+    let key = feed.consumer.clone()
+    new_receiver(.Messages(feed), capacity, .Some(key))
+}
+
+pub fn SharedFetch.receiver(move fetch: SharedFetch, capacity: u64) -> MessageReceiver {
+    new_receiver(.Fetch(fetch), capacity, .None)
+}
+
+/// The application acknowledges deliveries after reading them.
+pub fn SharedPushSubscription.receiver(move sub: SharedPushSubscription, capacity: u64) -> MessageReceiver {
+    let key = sub.consumer.clone()
+    new_receiver(.Push(sub), capacity, .Some(key))
+}
+
+pub fn MessageReceiver.pending(r: MessageReceiver) -> u64 { r.output.len() }
+pub fn MessageReceiver.is_closed(r: MessageReceiver) -> bool {
+    r.stopped.is_set() || (r.output.is_closed() && r.output.len() == 0)
+}
+
+pub fn MessageReceiver.failure(r: MessageReceiver) -> Option<Error> {
+    r.state.with { mut s => s.error.clone() }
+}
+
+/// The active continuous consumer, including any ordered replacement.
+/// A single batch has no associated continuous consumer.
+pub fn MessageReceiver.key(r: MessageReceiver) -> Option<Consumer> {
+    r.state.with { mut s => s.key.clone() }
+}
+
+/// Wait for the worker to release its inboxes and current consume callbacks
+/// to return. Manual readers can still collect queued data after drain.
+pub fn MessageReceiver.wait_closed(r: MessageReceiver, timeout_ms: u64) -> bool {
+    let done = r.state.with { mut s => s.settled.share() }
+    defer release_signal(move done)
+    done.with { flag => flag.wait_cancel(.Some(std.num.min(timeout_ms, std.u64.MAX / 1000000) * 1000000)) }
+}
+
+pub fn MessageReceiver.stop(r: MessageReceiver) {
+    r.stopped.notify_all()
+    r.output.close()
+    while r.output.try_recv().is_ok() { r.slots.release(1) }
+}
+
+pub fn MessageReceiver.drain(r: MessageReceiver) { r.draining.store(true, .Release) }
+
+priv fn receiver_send(r: MessageReceiver, move msg: Message) -> bool fails { Error } {
+    // Only one worker sends. A freed slot wakes it immediately. Channel.send
+    // alone cannot observe task cancellation while the reader is paused.
+    while !r.slots.try_acquire_one() {
+        if r.stopped.is_set() { return false }
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        if r.slots.acquire_timeout(1, std.time.millis(8)) { break }
+    }
+    r.output.send(move msg).is_ok()
+}
+
+priv fn receiver_next(r: MessageReceiver, mut feed: SharedMessages) -> Option<Message>
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let recoveries = feed.recoveries
+    defer {
+        if recoveries != feed.recoveries {
+            r.state.with { mut s => s.key = .Some(feed.consumer.clone()) }
+        }
+    }
+    feed.next(40)?
+}
+
+priv fn receive_continuous(r: MessageReceiver, move feed: SharedMessages)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    defer { let _ = release_shared_messages(move feed) }
+    while !r.stopped.is_set() {
+        if r.draining.load(.Acquire) && !feed.draining { feed.drain()? }
+        let result = receiver_next(r, mut feed) catch {
+            Error { kind: .Timeout, .. } => continue,
+            e => fail e,
+        }
+        let .Some(m) = result else { return }
+        if !receiver_send(r, move m)? { return }
+    }
+}
+
+priv fn receive_fetch(r: MessageReceiver, move fetch: SharedFetch)
+    needs { Messaging, Pulls, std.sys.Clock } fails { Error } {
+    defer release_shared_fetch(move fetch)
+    while !r.stopped.is_set() {
+        if r.draining.load(.Acquire) && !fetch.pull.draining { fetch.drain()? }
+        let result = fetch.next_timeout(40) catch {
+            e => {
+                if e.kind == .Timeout && std.sys.Clock.now() < fetch.pull.progress.deadline { continue }
+                fail e
+            },
+        }
+        let .Some(m) = result else { return }
+        if !receiver_send(r, move m)? { return }
+    }
+}
+
+priv fn receive_push(r: MessageReceiver, move sub: SharedPushSubscription)
+    needs { Messaging, Inboxes, std.sys.Clock } fails { Error } {
+    defer release_shared_push(move sub)
+    while !r.stopped.is_set() {
+        if r.draining.load(.Acquire) && !sub.draining { sub.drain()? }
+        let result = sub.next_optional(40) catch {
+            Error { kind: .Timeout, .. } => continue,
+            e => fail e,
+        }
+        let .Some(m) = result else { return }
+        if !receiver_send(r, move m)? { return }
+    }
+}
+
+/// Pump data until stop, drain, exhaustion or failure. A terminal delivery
+/// error is published once and returned by next after buffered messages.
+pub fn MessageReceiver.run(r: MessageReceiver)
+    needs { Messaging, Inboxes, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let source = r.source.with { mut slot => slot.take() }
+    let .Some(owner) = move source else { fail invalid("receiver already started") }
+    defer {
+        r.output.close()
+        r.state.with { mut s => s.finished = true; signal_settled(s) }
+    }
+    let result = match move owner {
+        .Messages(feed) => try receive_continuous(r, move feed),
+        .Fetch(fetch) => try receive_fetch(r, move fetch),
+        .Push(sub) => try receive_push(r, move sub),
+    }
+    if result is .Err(e) && !r.stopped.is_set() { r.state.with { mut s => s.error = .Some(e.clone()) } }
+}
+
+/// Return buffered messages before the final error or end of stream.
+/// A zero timeout polls once and returns Timeout if the queue is still open and empty.
+pub fn MessageReceiver.next(r: MessageReceiver, timeout_ms: u64) -> Option<Message>
+    needs { std.sys.Clock } fails { Error } {
+    let until = deadline_ms(timeout_ms)
+    loop {
+        if r.stopped.is_set() { return .None }
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let wait = if timeout_ms == 0 { 0u64 } else { std.num.min(remaining(until)?, 40000000u64) }
+        let result = r.output.recv_timeout(wait)
+        if result is .Err(.Timeout) {
+            if timeout_ms == 0 { fail timed_out() }
+            continue
+        }
+        if result is .Err(.Closed) {
+            if !r.stopped.is_set() && r.failure() is .Some(e) { fail e }
+            return .None
+        }
+        r.slots.release(1)
+        return result.ok()
+    }
+}
+
+/// Both handlers run on the calling task, outside all receiver locks.
+pub fn MessageReceiver.consume(r: MessageReceiver, idle_ms: u64, on_error: (MessageReceiver, Error) -> (),
+                                handle: (mut Message) -> Flow fails E)
+    -> u64 needs { std.sys.Clock } fails { Error, E } {
+    r.state.with { mut s =>
+        // A finite batch may finish before its first callback starts.
+        // Keep existing waiters on the completed generation intact.
+        if s.finished && s.callbacks == 0 {
+            release_signal(std.mem.replace(mut s.settled, std.sync.Shared.new(std.sync.WaitFlag.new())))
+        }
+        s.callbacks += 1
+    }
+    defer { r.state.with { mut s => s.callbacks -= 1; signal_settled(s) } }
+    let n = 0u64
+    loop {
+        let message = r.next(idle_ms) catch { e => { on_error(r, e); fail e } }
+        let .Some(m) = message else { return n }
+        n += 1
+        match handle(mut m)? {
+            .Continue => {},
+            .Stop => { r.stop(); return n },
+            .Drain => r.drain(),
+        }
+    }
+}
+
+pub fn release_message_receiver(move r: MessageReceiver) needs { Messaging, Inboxes, Pulls } {
+    let MessageReceiver { source, output, draining, stopped, state, .. } = r
+    let remaining = std.sync.Mutex.into_inner(move source)
+    if move remaining is .Some(owner) {
+        match move owner {
+            .Messages(feed) => { let _ = release_shared_messages(move feed) },
+            .Fetch(fetch) => release_shared_fetch(move fetch),
+            .Push(sub) => release_shared_push(move sub),
+        }
+    }
+    std.sync.Channel.release(move output)
+    let _ = std.sync.Atomic.into_inner(move draining)
+    std.sync.WaitFlag.close(move stopped)
+    let ReceiveState { settled, .. } = std.sync.Mutex.into_inner(move state)
+    release_signal(move settled)
+}
+
+/// Start, stop, join and release the delivery task around a callback.
+/// Read until next returns None to exhaust a batch or complete a drain.
+@inline
+pub fn with_receiver<R>(move receiver: MessageReceiver, body: MessageReceiver -> R fails E)
+    -> R needs { Messaging, Inboxes, Pulls, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { Error, E } {
+    let r = receiver
+    defer release_message_receiver(move r)
+    let result = scope {
+        let worker = fork { r.run()? }
+        defer { r.stop(); let _ = std.tasks.Task.join(move worker) }
+        let value = body(r)?
+        value
+    }
+    result
+}

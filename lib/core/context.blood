@@ -1,0 +1,69 @@
+namespace nats
+
+/// Absolute monotonic deadline in nanoseconds. Scoped work also observes
+/// cancellation of its enclosing Blood task. Background has no deadline.
+@derive(Copy, Eq)
+pub enum RequestContext { Background, Scoped, Until(u64) }
+
+pub fn RequestContext.after_ns(ns: u64) -> RequestContext needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    .Until(now + std.num.min(ns, std.u64.MAX - now))
+}
+
+pub fn RequestContext.after_ms(ms: u64) -> RequestContext needs { std.sys.Clock } {
+    .Until(deadline_ms(ms))
+}
+
+priv fn deadline_exceeded() -> Error {
+    Error { kind: .DeadlineExceeded, reason: "context deadline exceeded" }
+}
+
+priv fn resolve_deadline(ctx: Option<RequestContext>, required: bool) -> u64
+    needs { std.sys.Clock } fails { Error } {
+    let .Some(context) = ctx else { fail invalid("invalid context") }
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    if context is .Until(end) {
+        if end <= std.sys.Clock.now() { fail deadline_exceeded() }
+        return end
+    }
+    if required { fail invalid("context requires a deadline") }
+    std.u64.MAX
+}
+
+priv fn context_error(move error: Error, deadline: u64) -> Error needs { std.sys.Clock } {
+    if error.kind == .Timeout && deadline <= std.sys.Clock.now() { return deadline_exceeded() }
+    error
+}
+
+priv fn call_with_context(bus: SharedClient, ctx: Option<RequestContext>, move job: Job, need_deadline: bool)
+    -> Answer needs { std.sys.Clock } fails { Error } {
+    let deadline = resolve_deadline(ctx, need_deadline)?
+    call_before(bus, move job, deadline) catch { e => fail context_error(move e, deadline) }
+}
+
+pub fn SharedClient.request_with_context(bus: SharedClient, ctx: Option<RequestContext>, subject: str, data: [u8])
+    -> Message needs { std.sys.Clock } fails { Error } {
+    let job = Job.Request(Message.new(subject, data))
+    let .Message(msg) = call_with_context(bus, ctx, move job, false)? else { fail driver_closed() }
+    msg
+}
+
+/// For services that install their shared connection after initialization.
+pub fn request_if_connected(client: Option<view SharedClient>, ctx: Option<RequestContext>, subject: str, data: [u8])
+    -> Message needs { std.sys.Clock } fails { Error } {
+    let .Some(bus) = client else { fail invalid("invalid connection") }
+    bus.request_with_context(ctx, subject, data)?
+}
+
+pub fn SharedClient.next_with_context(bus: SharedClient, ctx: Option<RequestContext>, sid: u64)
+    -> Message needs { std.sys.Clock } fails { Error } {
+    if sid == 0 { fail no_subscription() }
+    let .Message(msg) = call_with_context(bus, ctx, .Next(sid), false)? else { fail driver_closed() }
+    check_responder(msg)?
+    msg
+}
+
+pub fn SharedClient.flush_with_context(bus: SharedClient, ctx: Option<RequestContext>)
+    needs { std.sys.Clock } fails { Error } {
+    let _ = call_with_context(bus, ctx, .Flush, true)?
+}

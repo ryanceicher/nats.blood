@@ -1,0 +1,124 @@
+namespace nats
+
+/// Primitive IDs from Go's encoding/gob. Application IDs start at 64.
+/// Each NATS payload is a self-contained stream with one top-level value.
+pub const GOB_BOOL: u64 = 1
+pub const GOB_INT: u64 = 2
+pub const GOB_UINT: u64 = 3
+pub const GOB_FLOAT: u64 = 4
+pub const GOB_BYTES: u64 = 5
+pub const GOB_STRING: u64 = 6
+
+pub struct GobRecord {
+    types: Vec<GobType> = [],
+    type_id: u64,
+    value: GobValue,
+}
+
+pub struct GobType {
+    id: u64,
+    name: str,
+    shape: GobShape,
+}
+
+pub enum GobShape {
+    Array { element: u64, length: u64 },
+    Slice(u64),
+    Struct(Vec<GobField>),
+    Map { key: u64, element: u64 },
+}
+
+pub struct GobField { name: str, type_id: u64 }
+
+/// Each struct contains just its present fields, in ascending schema order.
+/// The caller controls map ordering and omission of zero-valued fields.
+pub enum GobValue {
+    Bool(bool), Int(i64), Uint(u64), Float(f64), Bytes(std.bytes.Bytes), String(str),
+    List(Vec<GobValue>), Struct(Vec<GobMember>), Map(Vec<GobPair>),
+}
+
+pub struct GobMember { index: u64, value: GobValue }
+pub struct GobPair { key: GobValue, value: GobValue }
+
+priv fn gob_bad(detail: str) -> Error {
+    Error { kind: .Decode, reason: "gob: $detail" }
+}
+
+priv struct GobTable {
+    entries: view Vec<GobType>,
+    index: Map<u64, u64> = Map.new(),
+}
+
+priv fn check_type(t: GobTable, id: u64) fails { Error } {
+    if id > 0 && id <= GOB_STRING { return }
+    if !t.index.contains(id) { fail gob_bad("unknown type ID") }
+}
+
+priv fn gob_shape(t: GobTable, id: u64) -> view GobShape from { t } fails { Error } {
+    let i = t.index.get(id) catch { _ => fail gob_bad("unknown type ID") }
+    t.entries[i].shape
+}
+
+priv fn gob_struct_type(t: GobTable, id: u64) -> bool fails { Error } {
+    if id < 64 { return false }
+    gob_shape(t, id)? is .Struct(_)
+}
+
+priv fn gob_table(types: Vec<GobType>, root: u64) -> GobTable from { types } fails { Error } {
+    if types.len() > 512 { fail gob_bad("too many types") }
+    let t = GobTable { entries: types }
+    for i in 0..types.len() {
+        let id = types[i].id
+        if id < 64 || id > 2147483647 || t.index.contains(id) { fail gob_bad("invalid or duplicate type ID") }
+        t.index.insert(id, i)
+    }
+    check_type(t, root)?
+    for entry in types {
+        match entry.shape {
+            .Array { element, .. } => check_type(t, element)?,
+            .Slice(id) => check_type(t, id)?,
+            .Struct(fields) => {
+                for f in fields {
+                    if f.name.is_empty() { fail gob_bad("missing struct field name") }
+                    check_type(t, f.type_id)?
+                }
+            },
+            .Map { key, element } => { check_type(t, key)?; check_type(t, element)? },
+        }
+    }
+    t
+}
+
+impl WireValue for GobRecord {
+    fn encode(value: GobRecord, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec != .Gob { fail unsupported_value(codec) }
+        value.encode()?
+    }
+    fn decode(data: [u8], codec: Encoding) -> GobRecord fails { Error } {
+        if codec != .Gob { fail unsupported_target(codec) }
+        GobRecord.decode(data)?
+    }
+}
+
+/// Retrieve a present field by schema position. A missing field carries the
+/// Go zero value. Check the schema before interpreting application fields.
+pub fn GobValue.member(value: GobValue, index: u64) -> Option<view GobValue> from { value } {
+    if value is .Struct(items) {
+        for i in 0..items.len() {
+            if items[i].index == index { return .Some(items[i].value) }
+            if items[i].index > index { break }
+        }
+    }
+    .None
+}
+
+pub fn GobRecord.field(record: GobRecord, name: str) -> Option<view GobValue> from { record } {
+    for t in record.types {
+        if t.id == record.type_id && t.shape is .Struct(fields) {
+            for i in 0..fields.len() {
+                if fields[i].name == name { return record.value.member(i) }
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,111 @@
+namespace verify
+
+// A completed prefix must survive the driver's last turn. In the deadline
+// case an unrelated post is stuck writing while the application times out.
+priv fn held_pull_deadline(stop: bool) needs { nats.Network, std.tasks.Tasks, std.sys.Env } fails { nats.Error } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        write_timeout_ms: 30000, write_buffer: 0,
+    }
+    nats.with_shared(opts, nats.SharedOptions {}) { bus => check_pull_cutoff(bus, stop)? }?
+}
+
+priv fn check_pull_cutoff(bus: nats.SharedClient, stop: bool)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    scope {
+        let key = nats.Consumer { stream: "TASKS", name: "worker" }
+        let end = std.sys.Clock.now() + 500000000
+        let options = nats.FetchOptions {
+            batch: 4, wait_ms: 30000, heartbeat_ms: .Some(0), deadline_ns: if stop { std.u64.MAX } else { end },
+        }
+        let job = fork { bus.fetch(nats.JetStream {}, key, options)? }
+        let started = try {
+            while bus.stats()?.fetch_memory == 0 {
+                if std.sys.Clock.now() >= end { fail invalid("no partial delivery") }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            if !stop {
+                let large = nats.Message.new("blocked", "")
+                large.data.resize(8388608, 0)
+                bus.post_msg(move large)?
+            }
+        }
+        if stop || started.is_err() { bus.stop() }
+        let outcome = std.tasks.Task.join(move job)
+        bus.stop()
+        result_ok(started)?
+        let .Ok(page) = outcome else { fail invalid("driver discarded partial fetch") }
+        expect(page.messages.len() == 1 && page.messages[0].text()? == "one" &&
+               page.bytes == page.messages[0].size(), "partial fetch contents")?
+        expect(page.pin_id == "owner", "missing partial pin")?
+        let reason = if stop { nats.ErrorKind.Closed } else { nats.ErrorKind.Timeout }
+        expect(page.error is .Some(e) && e.kind == reason, "wrong partial fetch failure")?
+    }
+}
+
+priv fn long_shared_fetch(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let key = nats.Consumer { stream: "TASKS", name: "worker" }
+        let pull = bus.start_fetch(nats.JetStream {}, key, nats.FetchOptions { wait_ms: 2000 })?
+        defer nats.release_shared_fetch(move pull)
+        let .Some(delivery) = pull.next()? else { fail invalid("delivery wait cut short") }
+        expect(delivery.text()? == "later" && pull.finished(), "wrong delayed message")?
+    }
+}
+
+priv fn long_prefetch(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let key = nats.Consumer { stream: "TASKS", name: "worker" }
+        let opts = nats.ConsumeOptions {
+            fetch: nats.FetchOptions { batch: 4, wait_ms: 2000 }, prefetch: 1, stop_after: 1,
+        }
+        let js = nats.SharedJetStream {}
+        let messages = js.messages(key, opts)?
+        defer { let _ = nats.release_shared_messages(move messages) }
+        expect((try messages.next(200)) is .Err(nats.Error { kind: .Timeout, .. }),
+               "next should time out before the broker sends data")?
+        expect(messages.outstanding_pulls() == 1, "short wait retired the accepted pull")?
+        std.sys.Stdio.write_out("waiting\n") catch { _ => fail invalid("could not signal timeout") }
+        let .Some(m) = messages.next(2000)? else { fail invalid("missing delayed message") }
+        expect(m.text()? == "later" && messages.recoveries == 0 && messages.is_closed(),
+               "delivery window was shortened or the pull was reissued")?
+    }
+}
+
+// Both in-flight pulls and an ordinary Core publication arrive together.
+// Drain each active inbox before the next frame can exhaust its one slot.
+priv fn mixed_pull_frames() needs { nats.Network, std.tasks.Tasks, std.sys.Env } fails { nats.Error } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL], pending_messages: 1,
+    }
+    nats.with_shared(opts, nats.SharedOptions {}) { bus => interleave_pulls(bus)? }?
+}
+
+priv fn interleave_pulls(bus: nats.SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { nats.Error } {
+    let sid = bus.subscribe("progress")?
+    scope {
+        let full = fork { check_mixed_batch(bus, "full", 48)? }
+        let short = fork { check_mixed_batch(bus, "short", 21)? }
+        let a = std.tasks.Task.join(move full)
+        let b = std.tasks.Task.join(move short)
+        result_ok(a)?
+        result_ok(b)?
+    }
+    expect(bus.next_for(sid, 1000)?.text()? == "ok", "mixed pull lost Core data")?
+    let stats = bus.stats()?
+    expect(stats.dropped == 0 && stats.pending_memory == 0 && stats.fetch_memory == 0, "mixed pull pressure")?
+    expect(bus.snapshot()?.subscriptions == 1, "mixed pull leaked inbox")?
+}
+
+priv fn check_mixed_batch(bus: nats.SharedClient, name: str, count: u64) needs { std.sys.Clock } fails { nats.Error } {
+    let key = nats.Consumer { stream: "TASKS", name: name.clone() }
+    let batch = bus.fetch(nats.JetStream {}, key, nats.FetchOptions { batch: 48 })?
+    if name == "full" { batch.check()? }
+    else { expect(batch.error is .Some(nats.Error { kind: .Deleted, .. }), "missing terminal status")? }
+    expect(batch.messages.len() == count, "wrong number of mixed deliveries")?
+    for i in 0..count {
+        let expected = if i < 10 { "0$i" } else { "$i" }
+        expect(batch.messages[i].text()? == expected, "mixed delivery out of order")?
+    }
+}

@@ -1,0 +1,94 @@
+namespace natscli
+
+@derive(Copy)
+priv struct ParallelWork {
+    count: u64,
+    size: u64,
+    workers: u64,
+    warmup: u64,
+}
+
+priv struct WorkerSamples {
+    end: u64,
+    latencies: Vec<u64>,
+}
+
+priv fn request_checked(bus: nats.SharedClient, mut data: std.bytes.Bytes, seq: u64)
+    needs { std.sys.Clock } fails { nats.Error } {
+    data.put_u64_le(0, seq)
+    let m = bus.request("bench.echo", data.view_of(), 5000)?
+    if !std.bytes.eq(m.data.view_of(), data.view_of()) { fail invalid("request response mismatch") }
+}
+
+priv fn request_worker(bus: nats.SharedClient, work: ParallelWork, id: u64,
+                       ready: std.sync.Latch, start: std.sync.WaitFlag)
+    -> WorkerSamples needs { std.sys.Clock } fails { nats.Error } {
+    let data = std.bytes.Bytes.new()
+    data.resize(work.size, 120)
+    let samples: Vec<u64> = Vec.with_capacity(work.count / work.workers + 1)
+    let i = id
+    {
+        defer ready.count_down()
+        while i < work.warmup {
+            request_checked(bus, mut data, work.count + i)?
+            i += work.workers
+        }
+    }
+    if !start.wait_timeout(10000000000) { fail invalid("parallel benchmark stalled at start") }
+    i = id
+    while i < work.count {
+        let before = std.perf.now_ns()
+        request_checked(bus, mut data, i)?
+        samples.push(std.perf.now_ns() - before)
+        i += work.workers
+    }
+    WorkerSamples { end: std.perf.now_ns(), latencies: samples }
+}
+
+priv fn request_workers(bus: nats.SharedClient, work: ParallelWork)
+    -> WorkerSamples needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let ready = std.sync.Latch.new(work.workers)
+    let start = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move start)
+    let times = WorkerSamples { end: 0, latencies: Vec.with_capacity(work.count) }
+    scope {
+        let tasks: Vec<std.tasks.Task<WorkerSamples, nats.Error>> = Vec.with_capacity(work.workers)
+        for id in 0..work.workers {
+            let worker = fork { request_worker(bus, work, id, ready, start)? }
+            tasks.push_linear(move worker)
+        }
+        let running = ready.wait_timeout(std.time.seconds(8))
+        let begin = std.perf.now_ns()
+        start.notify_all()
+        let failed: Option<nats.Error> = .None
+        for worker in move tasks {
+            let result = std.tasks.Task.join(move worker)
+            match result {
+                .Ok(done) => {
+                    times.end = std.num.max(times.end, done.end)
+                    times.latencies.append_move(move done.latencies)
+                },
+                .Err(e) => failed = .Some(e),
+            }
+        }
+        if failed is .Some(e) { fail e }
+        if !running || times.latencies.len() != work.count { fail invalid("incomplete worker samples") }
+        times.end -= begin
+    }
+    times
+}
+
+priv fn benchmark_parallel(options: nats.Options, count: u64, size: u64, workers: u64)
+    needs { nats.Network, std.tasks.Tasks, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let work = ParallelWork {
+        count, size, workers, warmup: std.num.max(workers, std.num.min(1024, 1048576 / size) + 1),
+    }
+    let times = nats.with_shared(options, nats.SharedOptions { capacity: 2 * workers + 8 }) { bus =>
+        bus.flush()?
+        request_workers(bus, work)?
+    }?
+    times.latencies.sort()
+    let p50 = times.latencies[(count - 1) / 2]
+    let p99 = times.latencies[(count * 99 - 1) / 100]
+    std.sys.Stdio.write_out("$count ${times.end} $p50 $p99\n")?
+}

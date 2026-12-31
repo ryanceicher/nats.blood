@@ -1,0 +1,109 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn ws_close_payload(code: u16, reason: str) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_u16_be(code)
+    data.push_str(reason)
+    data
+}
+
+priv fn check_close_tx(ws: WebSocket, code: u16, reason: str) fails { Error } {
+    let raw = ws.tx.view_of()
+    check(raw.len() >= 8 && raw[0] == 136 && raw[1] >= 130 && (raw[1] & 127).to_u64() == raw.len() - 6,
+          "expected a masked close frame ($code), got ${raw.len()} bytes")?
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(raw[6..raw.len()])
+    ws_mask(mut payload.slice_mut(0, raw.len() - 6), raw[2..6])
+    check(std.bytes.load_u16_be(payload.view_of(), 0) == code, "expected close status $code")?
+    if code == 1002 {
+        check(std.bytes.eq(payload.view_range(2, payload.len()), reason), "wrong close explanation")?
+    }
+}
+
+priv fn ws_status_row(mut w: Wire, code: u16, pending: bool) needs { Network } fails { Error } {
+    w.ws = WebSocket {}
+    w.rx.clear()
+    let reason = "invalid close status code $code"
+    if code == 1 {
+        ws_frame_bytes(mut w, 136, [100u8])
+        reason = "close frame payload cannot be 1 byte"
+    } else if code == 2 {
+        ws_frame_bytes(mut w, 194, [202u8, 72u8, 205u8, 201u8, 201u8, 7u8, 0u8])
+        reason = "compressed frame received without negotiated permessage-deflate"
+    } else {
+        let body = if code == 0 { "going away" } else if code == 3000 { "custom" } else { "" }
+        if code == 0 { reason = "invalid close status code 1006" }
+        let payload = ws_close_payload(if code == 0 { 1006 } else { code }, body)
+        ws_frame_bytes(mut w, 136, payload.view_of())
+    }
+    ws_frame_bytes(mut w, 130, "abc")
+    w.stream.socket.may_have_written = false
+    let result = if pending { try read_ws_buffered(mut w, deadline_ms(1000)) } else { try read_ws(mut w, deadline_ms(1000)) }
+    check(w.rx.len() == 0, "delivered a frame after close")?
+    if pending {
+        check(w.ws.controls_pending && !w.stream.socket.may_have_written, "control write bypassed pending buffer")?
+        flush_ws_controls(mut w, deadline_ms(1000))?
+    }
+    check(!w.ws.controls_pending && w.stream.socket.may_have_written, "missing close on wire")?
+    if code == 1000 || code == 3000 || code == 4999 {
+        want_error(result, .Disconnected)?
+        check_close_tx(w.ws, code, "")?
+    } else {
+        want_error(result, .Protocol)?
+        let .Err(e) = result else { fail invalid("missing protocol error") }
+        let errors = ""
+        test_issues(mut errors, "close", try check_close_tx(w.ws, 1002, reason))
+        test_issues(mut errors, "text", try check(e.reason == reason, "expected '$reason', got '${e.reason}'"))
+        check(errors.is_empty(), errors)?
+    }
+}
+
+// @go ws.TestWSProtocolErrors wire.ws-errors
+priv fn ws_status_matrix() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    let codes = [1u16, 999u16, 1004u16, 1005u16, 1006u16, 1015u16, 1016u16, 2999u16,
+                 5000u16, 0u16, 2u16, 1000u16, 3000u16, 4999u16]
+    let errors = ""
+    for i in 0..codes.len() {
+        go_row(mut errors, i * 2, try ws_status_row(mut w, codes[i], false))
+        go_row(mut errors, i * 2 + 1, try ws_status_row(mut w, codes[i], true))
+    }
+    check(errors.is_empty(), errors)?
+}
+
+// @go ws.TestWSParseInvalidFrames wire.ws-sink
+priv fn ws_invalid_frames() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    ws_frame_bytes(mut w, 136, [3u8, 232u8, 116u8, 101u8, 241u8, 116u8])
+    let close_result = try read_ws(mut w, deadline_ms(1000))
+    let surfaced = 0u64
+    for i in 0..10 {
+        w.ws = WebSocket { limit: MAX_DATA }
+        w.rx.clear()
+        if i == 0 {
+            w.ws.rx.push_bytes([137u8, 126u8, 0u8, 135u8])
+            w.ws.rx.push_str(repeated("a", 135))
+        } else if i == 1 { ws_frame_bytes(mut w, 9, "") }
+        else if i == 2 { ws_frame_bytes(mut w, 73, "") }
+        else if i == 3 || i == 4 || i == 5 {
+            ws_frame_bytes(mut w, if i == 4 { 130 } else { 2 }, "ABC")
+            ws_frame_bytes(mut w, if i == 3 { 64 } else { 0 }, "DEF")
+            if i == 5 { ws_frame_bytes(mut w, 130, "GHI") }
+        } else if i == 6 { ws_frame_bytes(mut w, 99, "ABC") }
+        else {
+            if i == 9 { w.ws.limit = 8388608 }
+            w.ws.rx.push_bytes([130u8, 127u8])
+            w.ws.rx.push_u64_be(if i == 7 { 9223372036854775809u64 }
+                                else if i == 8 { 134217728u64 } else { 16777216u64 })
+        }
+        let result = try read_ws(mut w, deadline_ms(1000))
+        if result.is_ok() { surfaced += 1 }
+        while result.is_ok() && w.ws.pos < w.ws.rx.len() { result = try read_ws(mut w, deadline_ms(1000)) }
+        if i >= 7 { want_error(result, .MaxPayload)? } else { want_error(result, .Protocol)? }
+    }
+    let closed = close_result is .Err(Error { kind: .Disconnected, .. })
+    check(closed && surfaced == 0, "invalid UTF-8 treated as EOF=$closed, bytes exposed before invalid continuation in $surfaced cases")?
+}

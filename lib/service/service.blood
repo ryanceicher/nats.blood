@@ -1,0 +1,175 @@
+namespace nats
+
+@derive(Copy)
+priv struct ServiceRoute {
+    sid: u64,
+    control: Option<ServiceVerb> = .None,
+    index: u64 = 0,
+}
+
+/// Each instance subscribes independently to the global, service name and
+/// instance control subjects. Application endpoints use queue groups by
+/// default. Call release_service on the same client to retire all routes.
+pub linear struct MicroService {
+    id: str,
+    priv owner: u64 = 0,
+    priv config: ServiceConfig,
+    priv started: str,
+    priv routes: Vec<ServiceRoute> = [],
+    priv endpoints: Vec<EndpointInfo> = [],
+    priv counters: Vec<EndpointStats> = [],
+    priv stopped: bool = false,
+    priv registered: bool = false,
+    priv draining: bool = false,
+}
+
+pub fn MicroService.identity(s: MicroService) -> ServiceIdentity {
+    ServiceIdentity {
+        name: s.config.name.clone(), id: s.id.clone(), version: s.config.version.clone(),
+        metadata: .Some(s.config.metadata.clone()),
+    }
+}
+
+pub fn MicroService.info(s: MicroService) -> ServiceInfo {
+    ServiceInfo { identity: s.identity(), description: s.config.description.clone(), endpoints: s.endpoints.clone() }
+}
+
+pub fn MicroService.stats(s: MicroService) -> ServiceStats {
+    ServiceStats { identity: s.identity(), started: s.started.clone(), endpoints: s.counters.clone() }
+}
+
+pub fn MicroService.stopped(s: MicroService) -> bool { s.stopped }
+pub fn MicroService.is_draining(s: MicroService) -> bool { s.draining && !s.stopped }
+
+pub fn MicroService.reset(mut s: MicroService) needs { std.sys.Clock } {
+    s.started = std.time.format_rfc3339(std.sys.Clock.wall())
+    for stats in mut s.counters {
+        stats.num_requests = 0
+        stats.num_errors = 0
+        stats.last_error = ""
+        stats.processing_time = 0
+        stats.average_processing_time = 0
+    }
+}
+
+pub fn MicroService.set_stats_data<T: std.Json>(mut s: MicroService, name: str, data: T) fails { Error } {
+    for stats in mut s.counters {
+        if stats.name == name { stats.data = std.json.encode(data); return }
+    }
+    fail invalid("unknown service endpoint")
+}
+
+priv fn check_service(s: MicroService, c: Client) fails { Error } {
+    if s.owner != c.inbox_id { fail invalid("service belongs to another connection") }
+    if s.stopped { fail Error { kind: .Closed, reason: "service stopped" } }
+}
+
+priv struct ControlRoute {
+    verb: ServiceVerb,
+    subject: str,
+}
+
+priv fn control_routes(s: MicroService) -> Vec<ControlRoute> fails { Error } {
+    let routes: Vec<ControlRoute> = []
+    for verb in [ServiceVerb.Ping, ServiceVerb.Info, ServiceVerb.Stats] {
+        routes.push(ControlRoute { verb, subject: control_subject(verb, "", "")? })
+        routes.push(ControlRoute { verb, subject: control_subject(verb, s.config.name, "")? })
+        routes.push(ControlRoute { verb, subject: control_subject(verb, s.config.name, s.id)? })
+    }
+    routes
+}
+
+priv fn service_group(s: MicroService) -> Option<DeliveryInbox> {
+    if s.routes.is_empty() { return .None }
+    .Some(service_inbox(s.owner, s.routes[0].sid))
+}
+
+priv fn service_inbox(owner: u64, sid: u64) -> DeliveryInbox {
+    DeliveryInbox { sid, owner, persistent: true, epoch: 0 }
+}
+
+priv fn service_anchor(s: MicroService) -> DeliveryInbox fails { Error } {
+    if s.stopped || s.routes.is_empty() { fail Error { kind: .Closed, reason: "service stopped" } }
+    service_inbox(s.owner, s.routes[0].sid)
+}
+
+priv fn new_service(config: ServiceConfig) -> MicroService needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    service_name(config.name)?
+    if !valid_service_version(config.version) { fail invalid("service version must use semantic versioning") }
+    if !config.queue_group.is_empty() { validate_subject(config.queue_group, true)? }
+    MicroService {
+        config: config.clone(), id: random_id()?,
+        started: std.time.format_rfc3339(std.sys.Clock.wall()),
+    }
+}
+
+pub fn add_service(mut c: Client, config: ServiceConfig) -> MicroService needs { Network } fails { Error } {
+    let s = new_service(config)?
+    s.owner = c.inbox_id
+    errdefer release_service(mut c, move s)
+    let controls = control_routes(s)?
+    for route in controls {
+        let box = listen_inbox(mut c, route.subject, "", service_group(s), .None)?
+        s.routes.push(ServiceRoute { sid: box.sid, control: .Some(route.verb) })
+    }
+    flush(mut c)?
+    for route in s.routes { permission_check(c, route.sid)? }
+    if config.endpoint is .Some(endpoint) { let _ = s.add_endpoint(mut c, endpoint)? }
+    register_service(c.listeners, s.routes[0].sid)?
+    s.registered = true
+    s
+}
+
+priv fn endpoint_info(s: MicroService, cfg: EndpointConfig) -> EndpointInfo fails { Error } {
+    if s.draining { fail Error { kind: .Closed, reason: "service is draining" } }
+    service_name(cfg.name)?
+    if cfg.limits is .Some(limits) && limits.messages == 0 && limits.bytes == 0 {
+        fail invalid("at least one endpoint pending limit must be nonzero")
+    }
+    let subject = if cfg.subject.is_empty() { cfg.name.clone() } else { cfg.subject.clone() }
+    let queue = cfg.queue_group.clone() ?? s.config.queue_group.clone()
+    if !queue.is_empty() { validate_subject(queue, true)? }
+    EndpointInfo {
+        name: cfg.name.clone(), subject, queue_group: queue, metadata: .Some(cfg.metadata.clone()),
+    }
+}
+
+priv fn record_endpoint(mut s: MicroService, sid: u64, move info: EndpointInfo) {
+    let index = s.endpoints.len()
+    s.routes.push(ServiceRoute { sid, index })
+    s.counters.push(EndpointStats {
+        name: info.name.clone(), subject: info.subject.clone(), queue_group: info.queue_group.clone(),
+    })
+    s.endpoints.push(move info)
+}
+
+pub fn MicroService.add_endpoint(mut s: MicroService, mut c: Client, cfg: EndpointConfig)
+    -> u64 needs { Network } fails { Error } {
+    check_service(s, c)?
+    let info = endpoint_info(s, cfg)?
+    let box = listen_inbox(mut c, info.subject, info.queue_group, service_group(s), cfg.limits)?
+    errdefer retire(mut c, box.sid)
+    flush(mut c)?
+    permission_check(c, box.sid)?
+    record_endpoint(mut s, box.sid, move info)
+    box.sid
+}
+
+priv fn stop_routes(mut c: Client, routes: Vec<ServiceRoute>) {
+    for route in routes { retire(mut c, route.sid) }
+}
+
+pub fn MicroService.stop(mut s: MicroService, mut c: Client) needs { Network } fails { Error } {
+    if s.stopped { return }
+    check_service(s, c)?
+    stop_routes(mut c, s.routes)
+    service_finished(mut s)
+    flush(mut c)?
+}
+
+pub fn release_service(mut c: Client, move s: MicroService) needs { ServiceHooks } {
+    if !s.stopped && c.inbox_id == s.owner { stop_routes(mut c, s.routes) }
+    service_finished(mut s)
+    let MicroService { .. } = s
+}
+

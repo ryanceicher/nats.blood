@@ -1,0 +1,110 @@
+namespace nats
+
+/// Publish until the input closes. A failed publish also reaches on_error
+/// when the connection is already closed and cannot deliver more events.
+pub fn EncodedClient.bind_send<T: WireValue + std.Portable>(client: EncodedClient, subject: str,
+        source: Binding<T>, on_error: Error -> ()) -> u64 needs { std.sys.Clock } fails { Error } {
+    let ch = required_channel(source)?
+    let count = 0u64
+    loop {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let item = ch.recv_timeout(50000000)
+        match move item {
+            .Err(.Closed) => return count,
+            .Err(.Timeout) => { if client.connection.is_closed() { return count } },
+            .Ok(v) => {
+                let result = try {
+                    let data = wrap_bytes(client.codec, subject, WireValue.encode(v, client.codec.format)?)?
+                    client.connection.publish_msg(Message { subject: subject.clone(), data })?
+                }
+                if move result is .Err(e) { on_error(e); fail e }
+                count += 1
+            },
+        }
+    }
+}
+
+// Keep one driver command outstanding during idle periods. A channel
+// close cannot wake a WaitFlag directly, so periodically check the channel
+// while still letting data, cancellation and deadline expiry wake the task.
+priv fn channel_delivery<T: std.Portable>(bus: SharedClient, sid: u64, ch: std.sync.Channel<T>, idle_ms: u64)
+    -> Option<Message> needs { std.sys.Clock } fails { Error } {
+    if ch.is_closed() { return .None }
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    if idle_ms == 0 { fail timed_out() }
+    let deadline = deadline_ms(idle_ms)
+    let port = begin_call(bus, .CallbackNext(sid), deadline, .None)?
+    defer release_port(move port)
+    port.cell.with { cell =>
+        while !cell.ready.is_set() && !ch.is_closed() && !std.tasks.scope_cancelled() {
+            let ns = remaining(deadline) ?? 0
+            if ns == 0 || cell.ready.wait_cancel(.Some(std.num.min(ns, 50000000u64))) { break }
+        }
+    }
+    if ch.is_closed() {
+        abandon_request(bus, port)
+        return .None
+    }
+    let result = finish_call(bus, port, deadline) catch {
+        Error { kind: .NoSubscription, .. } => return .None,
+        e => fail e,
+    }
+    let .Message(m) = result else { fail driver_closed() }
+    .Some(m)
+}
+
+/// Own delivery on an existing subscription until the channel closes,
+/// the subscription ends or the caller stops waiting. This allows a caller
+/// to obtain a SID before starting the receiver in a scoped task. The caller
+/// owns the channel. The receiver retires the SID on exit after a claim.
+/// Only values accepted by the channel count as delivered.
+pub fn EncodedClient.receive_channel<T: WireValue + std.Portable>(client: EncodedClient, sid: u64,
+        target: Binding<T>, idle_ms: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let ch = required_channel(target)?
+    let bus = client.connection
+    let _ = call_driver(bus, .Claim(sid), bus.timeout_ms)?
+    defer retire_scoped(bus, sid)
+    receive_values(client, sid, ch, idle_ms)?
+}
+
+priv fn receive_values<T: WireValue + std.Portable>(client: EncodedClient, sid: u64, ch: std.sync.Channel<T>,
+        idle_ms: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let bus = client.connection
+    defer retire_callback(bus, sid)
+    let count = 0u64
+    while channel_delivery(bus, sid, ch, idle_ms)? is .Some(m) {
+        let outcome = try client.codec.decode<T>(m.subject, m.data.view_of())
+        let value = match move outcome {
+            .Err(e) => {
+                let _ = call_driver(bus, .ReportError(decode_error(sid, move e)), bus.timeout_ms)?
+                continue
+            },
+            .Ok(v) => v,
+        }
+        let sent = ch.try_send(move value)
+        match move sent {
+            .Ok(_) => { count += 1 },
+            .Err(.Closed { .. }) => break,
+            .Err(.Full { .. }) => {
+                let e = Error { kind: .SlowConsumer, sid, reason: "decoded channel is full" }
+                let _ = call_driver(bus, .ReportError(e), bus.timeout_ms)?
+            },
+        }
+    }
+    count
+}
+
+/// Subscribe and decode in the current task. A closed channel stops an
+/// idle subscription too. Full channels and decode errors report the SID.
+pub fn EncodedClient.bind_receive<T: WireValue + std.Portable>(client: EncodedClient, opts: SubscriptionOptions,
+        target: Binding<T>, idle_ms: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let ch = required_channel(target)?
+    if ch.is_closed() { fail invalid("cannot subscribe a closed channel") }
+    let bus = client.connection
+    let sid = bus.subscribe_with(opts)?
+    defer retire_scoped(bus, sid)
+    bus.flush()?
+    if bus.subscription_stats(sid)?.denied { fail denied_error() }
+    let _ = call_driver(bus, .Claim(sid), bus.timeout_ms)?
+    receive_values(client, sid, ch, idle_ms)?
+}

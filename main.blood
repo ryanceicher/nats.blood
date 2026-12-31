@@ -1,0 +1,112 @@
+namespace natscli
+
+priv fn output_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn payload(text: str, limit: u64 = nats.MAX_DATA) -> std.bytes.Bytes
+    needs { std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    if text == "-" {
+        // The standard reader probes one byte beyond the permitted body
+        // and leaves the rest of an oversized input unread.
+        return std.sys.Stdio.read_all_bytes(limit) catch {
+            std.sys.IoError { kind: .Invalid, .. } => fail oversized(limit),
+            e => fail e,
+        }
+    }
+    if text.len() > limit { fail oversized(limit) }
+    let data = std.bytes.Bytes.with_capacity(text.len())
+    data.push_str(text)
+    data
+}
+
+priv fn oversized(limit: u64) -> nats.Error {
+    nats.Error { kind: .MaxPayload, reason: "body exceeds the $limit byte limit" }
+}
+
+priv fn publication_data(c: nats.Client, p: Publication) -> std.bytes.Bytes
+    needs { std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    payload(p.source, p.headers.max_body_size(nats.max_payload(c))?)?
+}
+
+priv fn run(args: Vec<str>) needs { nats.Network, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { nats.Error, std.sys.IoError } {
+    let .Some(cmd) = command(args)? else { return }
+    let opts = cli_options()?
+    let out = output_options()?
+    let js = match cmd {
+        .JetStream(_) | .KeyValue(_) | .Object(_) => cli_js()?,
+        _ => nats.JetStream {},
+    }
+    let leader_reads = match cmd {
+        .KeyValue(_) | .Object(_) => enabled("NATS_LEADER_READS")?,
+        _ => false,
+    }
+    let replies = match cmd {
+        .Many(_) | .Micro { .. } => reply_options()?,
+        _ => nats.ReplyOptions {},
+    }
+    if cmd is .Demo && opts.no_echo { fail invalid("demo needs server echo") }
+    if cmd is .Benchmark(w) {
+        if w.kind == .Shared { return benchmark_shared(opts, w.mode, w.total, w.size, w.width)? }
+        if w.kind == .Parallel { return benchmark_parallel(opts, w.total, w.size, w.width)? }
+        if opts.no_echo && ((w.kind == .Core && w.mode != "rpcbench") || (w.kind == .Traffic && w.mode != "pipeline")) {
+            fail invalid("benchmark needs server echo")
+        }
+    }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    match cmd {
+        .Demo => cli_demo(mut c, out, opts.timeout_ms)?,
+        .Info => cli_info(c, out)?,
+        .Rtt => cli_rtt(nats.rtt_ns(mut c)?, out)?,
+        .Publish(p) => {
+            let data = publication_data(c, p)?
+            nats.publish_headers(mut c, p.subject, "", p.headers, data.view_of())?
+            nats.flush(mut c)?
+        },
+        .Request(p) => {
+            let data = publication_data(c, p)?
+            let msg = nats.request_headers(mut c, p.subject, p.headers, data.view_of(), opts.timeout_ms)?
+            print_message(out, msg)?
+        },
+        .Many(p) => many(mut c, p, replies, out)?,
+        .Listen { options, response } => cli_sub(mut c, options, response, out)?,
+        .Micro { verb, name, id } => discovery(mut c, verb, name, id, replies)?,
+        .JetStream(op) => cli_jetstream(js, mut c, op, out)?,
+        .KeyValue(op) => cli_kv(js, mut c, op, out, leader_reads)?,
+        .Object(op) => cli_object(js, mut c, op, out, leader_reads)?,
+        .Benchmark(w) => {
+            if w.kind == .JetStream { benchmark_js(mut c, w.mode, w.total, w.size, w.width)? }
+            else if w.kind == .Traffic { benchmark_traffic(mut c, w)? }
+            else { benchmark(mut c, w.total, w.size, w.width, w.mode)? }
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { nats.Network, std.tasks.PoolTasks } { entry() }
+}
+
+priv fn entry() -> u8 needs { nats.Network, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        run(args)?
+        0
+    } catch {
+        nats.Error { reason, kind, code, err_code, sid } => {
+            report_error("nats", "$kind", reason, code, err_code, sid)
+            1
+        },
+        std.sys.IoError { kind, .. } => { report_error("io", io_label(kind), "I/O error: $kind"); 1 },
+    }
+}
+
+priv fn invalid(reason: str) -> nats.Error {
+    nats.Error { reason: reason.clone(), kind: .Invalid }
+}
+
+priv fn number(text: str) -> u64 fails { nats.Error } {
+    std.num.parse_u64(text) catch { _ => fail invalid("expected an unsigned integer") }
+}

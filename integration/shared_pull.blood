@@ -1,0 +1,101 @@
+namespace verify
+
+priv fn wait_for_pair(js: nats.SharedJetStream, key: nats.Consumer)
+    needs { nats.Messaging, nats.Pulls } fails { nats.Error } {
+    let batch = js.fetch(key, nats.FetchOptions { batch: 2, wait_ms: 2000, heartbeat_ms: .Some(100) })?
+    batch.check()?
+    expect(batch.messages.len() == 2 && batch.bytes > 6, "wrong shared pull batch")?
+    expect(batch.messages[0].text()? == "one" && batch.messages[1].text()? == "two", "out of order pull")?
+    batch.messages[0].in_progress_shared()?
+    batch.messages[0].double_ack_shared(1000)?
+    expect((try batch.messages[0].ack_shared()) is .Err(nats.Error { kind: .AlreadyAcked, .. }), "duplicate shared ack")?
+    batch.messages[1].nak_shared(20)?
+}
+
+priv fn shared_consume(js: nats.SharedJetStream)
+    needs { nats.Messaging, nats.Pulls, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    let _ = js.create_stream(nats.StreamConfig { name: "TASKS", subjects: ["jobs"], storage: .Memory })?
+    let key = nats.Consumer { stream: "TASKS", name: "worker" }
+    let _ = js.create_consumer(key.stream, nats.ConsumerConfig { durable_name: key.name.clone() })?
+    scope {
+        let waiter = fork { wait_for_pair(js, key)? }
+        let outcome = try {
+            let deadline = std.sys.Clock.now() + 1000000000
+            while js.consumer_info(key)?.num_waiting == 0 {
+                if std.sys.Clock.now() > deadline { fail invalid("pull did not start") }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            // Keep the pull pending through two idle heartbeat intervals.
+            std.sys.Clock.sleep(std.time.millis(245))
+            let _ = js.publish("jobs", "one")?
+            let _ = js.publish("jobs", "two")?
+        }
+        let response = std.tasks.Task.join(move waiter)
+        result_ok(outcome)?
+        result_ok(response)?
+    }
+    let retry = js.next_msg(key, 1000)?
+    expect(retry.metadata()?.num_delivered == 2 && retry.text()? == "two", "no shared NAK redelivery")?
+    retry.term_shared("verified")?
+    let _ = js.publish("jobs", "third")?
+    let partial = js.fetch(key, nats.FetchOptions { batch: 5, wait_ms: 80 })?
+    partial.check()?
+    expect(partial.messages.len() == 1 && partial.messages[0].text()? == "third", "expected partial pull")?
+    partial.messages[0].ack_shared()?
+    nats.Messaging.flush(1000)?
+    expect(js.fetch_no_wait(key, 10)?.messages.is_empty(), "no-wait pull was not empty")?
+    expect(js.consumer_info(key)?.num_ack_pending == 0, "missing acknowledgments")?
+    js.delete_stream(key.stream)?
+}
+
+priv fn shared_pull(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } { shared_consume(nats.SharedJetStream {})? }
+    expect(bus.snapshot()?.subscriptions == 0, "pull inbox leak")?
+}
+
+priv fn shared_fault(bus: nats.SharedClient, lost: bool)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let key = nats.Consumer { stream: "TASKS", name: "worker" }
+    let opts = nats.FetchOptions { batch: 3, wait_ms: 500, heartbeat_ms: .Some(35) }
+    let batch = bus.fetch(nats.JetStream {}, key, opts)?
+    expect(batch.messages.len() == 1 && batch.messages[0].text()? == "one", "lost partial pull on error")?
+    if lost {
+        expect(batch.error is .Some(nats.Error { kind: .Disconnected, .. }), "missing partial disconnect")?
+    } else {
+        expect(batch.error is .Some(nats.Error { kind: .MissedHeartbeat, .. }), "missing shared heartbeat error")?
+        expect(bus.snapshot()?.subscriptions == 0, "leaked timed out pull")?
+    }
+}
+
+priv fn shared_feeds(js: nats.SharedJetStream)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let _ = js.create_stream(nats.StreamConfig { name: "FEEDS", subjects: ["entry"], storage: .Memory })?
+    for i in 0..16 { let _ = js.publish("entry", "$i")? }
+    let opts = nats.ConsumeOptions { fetch: nats.FetchOptions { batch: 4, wait_ms: 500 }, stop_after: 16 }
+    let ordered = js.ordered_messages("FEEDS", nats.OrderedConfig {}, opts)?
+    defer { let _ = nats.release_shared_messages(move ordered) }
+    for i in 0..16 {
+        if i == 2 { js.delete_consumer(ordered.consumer)? }
+        let .Some(m) = ordered.next(1500)? else { fail invalid("ordered shared feed ended early") }
+        expect(m.text()? == "$i", "gap after ordered shared consumer recovery")?
+    }
+    expect(ordered.is_closed() && ordered.recoveries == 1, "shared ordered recovery")?
+    let key = js.create_consumer("FEEDS", nats.ConsumerConfig { durable_name: "jobs" })?.consumer()
+    let feed = js.messages(key, opts)?
+    defer { let _ = nats.release_shared_messages(move feed) }
+    let first = feed.next(500)?
+    let .Some(start) = first else { fail invalid("shared feed empty") }
+    start.ack_shared()?
+    let more = feed.consume(1000) { msg =>
+        msg.ack_shared()?
+        nats.Flow.Drain
+    }?
+    expect(more == 4 && feed.is_closed() && feed.buffered() == 0, "shared drain did not stop after buffered data")?
+    expect(js.consumer_info(key)?.num_pending == 11, "shared drain overfetched")?
+}
+
+priv fn shared_iterators(bus: nats.SharedClient) needs { std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } { shared_feeds(nats.SharedJetStream {})? }
+    expect(bus.snapshot()?.subscriptions == 0, "shared iterator leaked a subscription")?
+}

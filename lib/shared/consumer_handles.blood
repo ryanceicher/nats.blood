@@ -1,0 +1,104 @@
+namespace nats
+
+pub fn SharedJetStream.pull_consumer(s: SharedJetStream, key: Consumer)
+    -> PullConsumer needs { Messaging } fails { Error } {
+    let info = s.consumer_info(key)?
+    s.context.bind_pull(move info)?
+}
+
+pub fn PullConsumer.refresh_shared(mut p: PullConsumer) needs { Messaging } fails { Error } {
+    let info = p.js.shared().consumer_info(p.key)?
+    refresh_pull(mut p, move info)?
+}
+
+pub fn PullConsumer.fetch_shared(mut p: PullConsumer, opts: FetchOptions) -> MessageBatch needs { Pulls } fails { Error } {
+    let chosen = pin_options(p, opts)?
+    let result = try Pulls.fetch(p.js, p.key, chosen)
+    finish_consumer_fetch(mut p, opts, move result)?
+}
+
+pub fn PullConsumer.messages_shared(p: PullConsumer, opts: ConsumeOptions) -> SharedMessages fails { Error } {
+    let config = consumer_feed_options(p, opts)?
+    let feed = p.js.shared().messages(p.key, config)?
+    feed.rolling_priority = p.cache.config.priority_policy is .Some(.Prioritized) &&
+        (p.cache.config.max_waiting == 0 || p.cache.config.max_waiting >= 8) &&
+        !uses_prefetch(opts) && !opts.fetch.no_wait && opts.fetch.batch > 1 &&
+        opts.fetch.max_bytes == 0 && opts.fetch.deadline_ns == std.u64.MAX
+    feed
+}
+
+pub fn PullConsumer.unpin_shared(mut p: PullConsumer, group: str) needs { Messaging } fails { Error } {
+    if !valid_priority_group(group) { fail invalid("invalid priority group") }
+    p.js.shared().unpin_consumer(p.key, group)?
+    if p.group == group { p.pin = ""; p.group = "" }
+}
+
+pub fn PullConsumer.fetch_no_wait_shared(mut p: PullConsumer, batch: u64)
+    -> MessageBatch needs { Pulls } fails { Error } {
+    p.fetch_shared(FetchOptions { batch, no_wait: true })?
+}
+
+pub fn PullConsumer.fetch_bytes_shared(mut p: PullConsumer, max_bytes: u64, wait_ms: u64)
+    -> MessageBatch needs { Pulls } fails { Error } {
+    if max_bytes == 0 { fail invalid("fetch_bytes needs a positive byte limit") }
+    p.fetch_shared(FetchOptions { batch: 1000000, max_bytes, wait_ms })?
+}
+
+pub fn PullConsumer.next_msg_shared(mut p: PullConsumer, wait_ms: u64)
+    -> Message needs { Pulls } fails { Error } {
+    if p.subscription { fail invalid("use fetch on a pull subscription") }
+    take_single(p.fetch_shared(FetchOptions { wait_ms })?)?
+}
+
+pub fn PullConsumer.consume_shared(p: PullConsumer, opts: ConsumeOptions, idle_ms: u64,
+                                   handle: (mut Message) -> Flow fails E)
+    -> u64 needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error, E } {
+    let feed = p.messages_shared(opts)?
+    defer { let _ = release_shared_messages(move feed) }
+    feed.consume(idle_ms, handle)?
+}
+
+pub fn SharedJetStream.push_consumer(s: SharedJetStream, key: Consumer)
+    -> PushConsumer needs { Messaging } fails { Error } {
+    let info = s.consumer_info(key)?
+    s.context.bind_push_info(move info)?
+}
+
+pub fn PushConsumer.refresh_shared(mut p: PushConsumer) needs { Messaging } fails { Error } {
+    let info = p.js.shared().consumer_info(p.key)?
+    refresh_push(mut p, move info)?
+}
+
+pub fn PushConsumer.subscribe_shared(mut p: PushConsumer)
+    -> SharedPushSubscription needs { Messaging, Inboxes } fails { Error } {
+    p.refresh_shared()?
+    subscribe_existing_shared(p.js, p.cache)?
+}
+
+pub fn PushConsumer.consume_shared(mut p: PushConsumer, idle_ms: u64, handle: (mut Message) -> Flow fails E)
+    -> u64 needs { Messaging, Inboxes, std.sys.Clock } fails { Error, E } {
+    let sub = p.subscribe_shared()?
+    defer release_shared_push(move sub)
+    sub.consume(idle_ms, handle)?
+}
+
+pub fn SharedJetStream.create_push_consumer(js: SharedJetStream, stream: str, cfg: ConsumerConfig)
+    -> PushConsumer needs { Messaging, std.sys.Random } fails { Error } {
+    require_delivery_subject(cfg)?
+    let info = js.create_consumer(stream, cfg)?
+    js.context.bind_push_info(move info)?
+}
+
+pub fn SharedJetStream.update_push_consumer(js: SharedJetStream, stream: str, cfg: ConsumerConfig)
+    -> PushConsumer needs { Messaging, std.sys.Random } fails { Error } {
+    require_delivery_subject(cfg)?
+    let info = js.update_consumer(stream, cfg)?
+    js.context.bind_push_info(move info)?
+}
+
+pub fn SharedJetStream.create_or_update_push_consumer(js: SharedJetStream, stream: str, cfg: ConsumerConfig)
+    -> PushConsumer needs { Messaging, std.sys.Random } fails { Error } {
+    require_delivery_subject(cfg)?
+    let info = js.create_or_update_consumer(stream, cfg)?
+    js.context.bind_push_info(move info)?
+}

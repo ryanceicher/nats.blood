@@ -1,0 +1,93 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+@derive(std.Json)
+priv struct CompatGroup {
+    name: str,
+    queue_group: str = "",
+}
+
+@derive(std.Json)
+priv struct CompatEndpoint {
+    name: str,
+    subject: str,
+    group: str = "",
+    queue_group: str = "",
+    metadata: Map<str, str> = Map.new(),
+}
+
+@derive(std.Json)
+priv struct CompatServiceConfig {
+    name: str,
+    version: str,
+    description: str = "",
+    metadata: Map<str, str> = Map.new(),
+    queue_group: str = "q",
+    groups: Vec<CompatGroup> = [],
+    endpoints: Vec<CompatEndpoint>,
+}
+
+@derive(std.Json)
+priv struct CompatServiceStep {
+    config: CompatServiceConfig,
+}
+
+priv layer CompatHooks: ServiceHooks {
+    fn stats_data(_s: MicroService, ep: EndpointStats) -> Option<std.json.Value> {
+        let fields: Map<str, str> = Map.new()
+        fields.insert("endpoint", ep.name.clone())
+        (try std.json.Value.parse(std.json.encode(fields))).ok()
+    }
+    fn failed(_s: MicroService, _subject: str, _error: Error) {}
+    fn stopped(_s: MicroService) {}
+}
+
+priv layer CompatHandler: EndpointHandler {
+    fn handle(req: ServiceRequest) -> ServiceReply fails { Error } {
+        if req.endpoint == "faulty" { return ServiceReply.error("500", "handler error", "")? }
+        ServiceReply.new(req.message.data.view_of())
+    }
+}
+
+priv fn compat_endpoint(groups: Vec<CompatGroup>, ep: CompatEndpoint) -> EndpointConfig fails { Error } {
+    let cfg = EndpointConfig { name: ep.name.clone(), subject: ep.subject.clone(), metadata: ep.metadata.clone() }
+    if !ep.queue_group.is_empty() { cfg.queue_group = .Some(ep.queue_group.clone()) }
+    if ep.group.is_empty() { return cfg }
+    for group in groups {
+        if group.name == ep.group {
+            let g = ServiceGroup { prefix: group.name.clone() }
+            if !group.queue_group.is_empty() { g.queue_group = .Some(group.queue_group.clone()) }
+            return g.endpoint(cfg)
+        }
+    }
+    fail invalid("unregistered service group ${ep.group}")
+}
+
+// @go test/compat.TestTestCompatibilityService compat-core
+priv fn compat_service() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "tests.service.core.>")?
+    let first = next_for(mut c, sid, 10000)?
+    let cfg = first.decode_json<CompatServiceStep>()?.config
+    let service = add_service(mut c, ServiceConfig {
+        name: cfg.name.clone(), version: cfg.version.clone(), description: cfg.description.clone(),
+        metadata: cfg.metadata.clone(), queue_group: cfg.queue_group.clone(),
+    })?
+    defer release_service(mut c, move service)
+    for ep in cfg.endpoints {
+        let _ = service.add_endpoint(mut c, compat_endpoint(cfg.groups, ep)?)?
+    }
+    respond(mut c, first, "")?
+    let end = deadline_ms(10000)
+    provide { CompatHooks, CompatHandler } {
+        while subscription_stats(c, sid)?.queued == 0 {
+            let _ = remaining_ms(end)?
+            if (try service.serve_one(mut c, 10)) is .Err(e) && !e.is_timeout() { fail e }
+        }
+    }
+    let stop = next_for(mut c, sid, 1000)?
+    service.stop(mut c)?
+    respond(mut c, stop, "")?
+    compat_verdict(mut c, sid)?
+}

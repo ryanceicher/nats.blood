@@ -1,0 +1,46 @@
+namespace nats
+
+/// Multiple replies are isolated from the public subscription queue and
+/// the single-response wildcard request inbox.
+pub linear struct SharedReplies {
+    priv inbox: DeliveryInbox,
+    priv progress: ReplyProgress,
+}
+
+pub fn SharedClient.request_replies(bus: SharedClient, subject: str, headers: Headers, data: [u8], opts: ReplyOptions)
+    -> SharedReplies needs { std.sys.Clock } fails { Error } {
+    let progress = reply_progress(opts)?
+    let inbox = open_gather(bus, subject, headers, data, opts.limit, progress.deadline)?
+    SharedReplies { inbox, progress }
+}
+
+priv fn open_gather(bus: SharedClient, subject: str, headers: Headers, data: [u8], limit: u64, deadline: u64)
+    -> DeliveryInbox needs { std.sys.Clock } fails { Error } {
+    if limit == 0 || limit > 1000000 { fail invalid("invalid reply limit") }
+    let message = Message.new(subject, data)
+    message.headers = headers.clone()
+    let job = Job.Gather { message, limit }
+    let .Opened(inbox) = call_before(bus, move job, deadline)? else { fail driver_closed() }
+    inbox
+}
+
+pub fn SharedReplies.next(mut r: SharedReplies, bus: SharedClient) -> Option<Message>
+    needs { std.sys.Clock } fails { Error } {
+    if r.progress.done { return .None }
+    let result = try receive_inbox(bus, r.inbox, r.progress.until)
+    accept_reply(mut r.progress, move result)?
+}
+
+pub fn release_shared_replies(bus: SharedClient, move r: SharedReplies) {
+    let SharedReplies { inbox, .. } = r
+    release_inbox(bus, inbox)
+}
+
+pub fn SharedClient.request_many(bus: SharedClient, subject: str, data: [u8], opts: ReplyOptions)
+    -> Vec<Message> needs { std.sys.Clock } fails { Error } {
+    let replies = bus.request_replies(subject, Headers {}, data, opts)?
+    defer release_shared_replies(bus, move replies)
+    let out: Vec<Message> = []
+    while replies.next(bus)? is .Some(msg) { out.push(move msg) }
+    out
+}

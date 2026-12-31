@@ -1,0 +1,85 @@
+namespace verify
+
+priv fn scenario_streams(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let a = js.account_info(mut c)?
+    expect(a.usage.streams == 0, "expected disposable server")?
+    expect(js.stream_names(mut c, "")?.is_empty(), "expected empty stream names")?
+    expect(js.list_streams(mut c, "")?.is_empty(), "expected empty stream list")?
+    let config = nats.StreamConfig { name: "ORDERS", subjects: ["orders.>"], storage: .Memory, allow_direct: true }
+    config.metadata.insert("owner", "orders team")
+    let created = js.create_or_update_stream(mut c, config)?
+    expect(created.config.name == "ORDERS" && created.config.storage == .Memory, "stream create")?
+    config.description = "orders stream"
+    config.max_msgs = 20
+    let changed = js.update_stream(mut c, config)?
+    expect(changed.config.description == config.description, "stream description")?
+    expect(js.stream_info(mut c, "ORDERS")?.config.max_msgs == 20, "stream update")?
+    expect(js.stream_name_by_subject(mut c, "orders.here")? == "ORDERS", "stream from subject")?
+    expect(js.list_streams(mut c, "orders.here")?.len() == 1, "stream listing")?
+    expect(js.stream_names(mut c, "other")?.len() == 0, "unexpected stream")?
+    expect(js.account_info(mut c)?.usage.streams == 1, "account stream count")?
+    js.delete_stream(mut c, "ORDERS")?
+    let missing = try js.stream_info(mut c, "ORDERS")
+    expect(missing is .Err(nats.Error { kind: .NotFound, err_code: 10059, .. }), "typed stream not found")?
+}
+
+priv fn js_scenarios(mode: str) needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let js = nats.JetStream { timeout_ms: 2000, retry_wait_ms: 10 }
+    if mode == "js-stream" { scenario_streams(js, mut c)? }
+    else if mode == "js-listing" { scenario_listing(js, mut c)? }
+    else if mode.starts_with("js-pair") { direct_pair(js, mut c, mode)? }
+    else if mode == "js-fresh-routes" { fresh_pull_routes(js, mut c)? }
+    else if mode.starts_with("js-initial-pull-") { initial_pull(js, mut c, mode)? }
+    else if mode == "js-retry-pull" { retry_reader(js, mut c)? }
+    else if mode == "js-lost-pull" { lost_pull(js, mut c)? }
+    else if mode == "js-handles" { scenario_handles(js, mut c)? }
+    else if mode == "js-compat" { scenario_compat(js, mut c)? }
+    else if mode == "js-direct" { scenario_direct(js, mut c)? }
+    else if mode == "js-direct-failures" { direct_failures(mut c)? }
+    else if mode == "js-atomic" { scenario_atomic(js, mut c)? }
+    else if mode == "js-fast" { scenario_fast(js, mut c)? }
+    else if mode == "js-fast-wire" { fast_wire(js, mut c)? }
+    else if mode == "js-trace" { scenario_trace(mut c)? }
+    else if mode == "js-advanced" { scenario_extended_publish(js, mut c)? }
+    else if mode == "js-objects" { scenario_objects(js, mut c)? }
+    else if mode == "js-object-wire" { single_chunk_failures(mut c)? }
+    else if mode == "js-object-one" { single_chunk_limit(js, mut c)? }
+    else if mode == "js-obj-interop" { scenario_object_interop(js, mut c)? }
+    else if mode == "js-obj-verify" { scenario_object_verify(js, mut c)? }
+    else if mode == "js-kv-replication" { scenario_replication(js, mut c)? }
+    else if mode == "js-key-list" { scenario_key_list(js, mut c)? }
+    else if mode == "js-kv-cross" { scenario_cross_domain(js, mut c)? }
+    else if mode == "js-domain" { scenario_domain(mut c)? }
+    else if mode == "js-kv" { scenario_kv(js, mut c)? }
+    else if mode == "js-snapshot" { scenario_snapshot(js, mut c)? }
+    else if mode == "js-kv-watch" { scenario_kv_watch(js, mut c)? }
+    else if mode == "js-kv-interop" { scenario_kv_interop(js, mut c)? }
+    else if mode == "js-kv-verify" { scenario_kv_verify(js, mut c)? }
+    else if mode == "js-publish" { scenario_publish(js, mut c)? }
+    else if mode == "js-window" { scenario_window(js, mut c)? }
+    else if mode == "js-receipts" { receipt_checks(mut c)? }
+    else if mode == "js-async" { scenario_publisher(js, mut c)? }
+    else if mode == "js-priority" { scenario_priority(js, mut c)? }
+    else if mode == "js-delivery-lifetimes" { delivery_lifetimes(js, mut c)? }
+    else if mode == "js-cancel-push" { cancel_managed_push(js, mut c)? }
+    else if mode == "js-managed" { managed_lifetimes(js, mut c)?; push_identity(js, mut c)? }
+    else if mode == "js-consumers" { scenario_consumers(js, mut c)? }
+    else if mode == "js-pull" { scenario_fetch(js, mut c)? }
+    else if mode == "js-prefetch" { direct_prefetch(js, mut c)? }
+    else if mode == "js-json" { json_stores(js, mut c)? }
+    else if mode == "js-ack-window" { scenario_ack_window(js, mut c)? }
+    else if mode == "js-push" { scenario_push(js, mut c)? }
+    else if mode == "js-ordered-push" { scenario_ordered_push(js, mut c)? }
+    else if mode == "js-backup" { backup_roundtrip(js, mut c)? }
+    else if mode == "js-callbacks" { scenario_callbacks(js, mut c)? }
+    else if mode == "js-feed" { scenario_messages(js, mut c)? }
+    else if mode == "js-ordered" { scenario_ordered(js, mut c)? }
+    else if mode == "js-cursor" { scenario_cursor(js, mut c)? }
+    else if mode == "js-interop" { scenario_js_interop(js, mut c)? }
+    else if mode == "js-disabled" {
+        let missing = try js.account_info(mut c)
+        expect(missing is .Err(nats.Error { kind: .Unsupported, code: 503, .. }), "JetStream unavailable")?
+    } else { fail invalid("unknown JetStream test") }
+}

@@ -1,0 +1,119 @@
+namespace verify
+
+priv fn reconnect_scenarios(mode: str) needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        randomize: false, max_reconnect: 3, reconnect_wait_ms: 5, reconnect_jitter_ms: 0,
+        reconnect_buffer: 100,
+    }
+    if mode == "discover-auth" { opts.servers[0] = "nats://temporary-token@${opts.servers[0]}" }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let old = nats.connected_url(c)
+    if mode == "discover-auth" {
+        expect(!old.contains("@") && nats.discovered_servers(c).len() == 1, "untrusted discovery or credentials")?
+        for item in nats.server_pool(c) { expect(!item.url.contains("@"), "credential exposed through server pool")? }
+    }
+    let sid = nats.queue_subscribe(mut c, "events.*", "verify")?
+    nats.auto_unsubscribe(mut c, sid, 3)?
+    nats.publish(mut c, "events.order", "a")?
+    expect(nats.next_for(mut c, sid, 1000)?.text()? == "a", "first message")?
+    if mode == "force" {
+        nats.publish(mut c, "events.order", "b")?
+        nats.force_reconnect(mut c, 1500)?
+    } else if mode == "buffer" {
+        let result = try nats.flush(mut c)
+        expect(result.is_err() && nats.status(c) == .Disconnected, "expected broken pipe")?
+        nats.publish(mut c, "events.order", "b")?
+        let size = nats.buffered(c)
+        let gather = try nats.request_many(mut c, "events.order", "unexpected", nats.ReplyOptions {})
+        expect(gather is .Err(nats.Error { kind: .Disconnected, .. }), "queued offline fan-in request")?
+        expect(size == nats.buffered(c), "request changed offline publications")?
+        let overflow = try nats.publish(mut c, "events.order", "a very long string that would overfill the buffer by a couple of bytes")
+        expect(overflow is .Err(nats.Error { kind: .ReconnectBuffer, .. }), "buffer limit not enforced")?
+        expect(size > 0 && size == nats.buffered(c), "corrupt offline buffer")?
+        nats.reconnect(mut c, 1500)?
+        expect(nats.buffered(c) == 0, "buffer not drained")?
+    } else {
+        // The first server closes. The next read drives automatic failover.
+        let result = try nats.next_for(mut c, sid, 150)
+        expect(result is .Err(nats.Error { kind: .Timeout, .. }), "missing failover read timeout")?
+        nats.publish(mut c, "events.order", "b")?
+    }
+    expect(old != nats.connected_url(c), "did not rotate server")?
+    expect(nats.stats(c).reconnects == 1, "reconnect count")?
+    expect(nats.next_for(mut c, sid, 500)?.text()? == "b", "second message")?
+    nats.publish(mut c, "events.order", "c")?
+    nats.publish(mut c, "events.order", "d")?
+    nats.flush(mut c)?
+    expect(nats.next_for(mut c, sid, 500)?.text()? == "c", "third message")?
+    expect(!nats.is_subscribed(c, sid), "restored auto unsubscribe limit")?
+    expect(nats.stats(c).in_msgs == 3, "received after auto unsubscribe")?
+    let seen = false
+    while nats.next_event(mut c) is .Some(e) { if e.kind == .Reconnected { seen = true } }
+    expect(seen, "no reconnected event")?
+}
+
+priv fn pool_scenario() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let first = std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL
+    let second = std.sys.Env.var("NATS_NEXT") ?? nats.DEFAULT_URL
+    let c = nats.connect_with(nats.Options { servers: [first.clone()], ignore_discovered: true })?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "test.persist")?
+    let original = nats.connected_url(c)
+    expect(nats.connected_addr(c) == first && nats.local_port(c)? > 0, "resolved addresses")?
+    let pool = nats.server_pool(c)
+    expect(pool.len() == 1 && pool[0].did_connect && pool[0].connected, "initial pool status")?
+    let invalid_urls = try nats.set_server_pool(mut c, [second.clone(), "bad:0"])
+    let invalid_type = try nats.set_server_pool(mut c, ["ws://server.test"])
+    let empty = try nats.set_server_pool(mut c, [])
+    expect(invalid_urls.is_err() && invalid_type.is_err() && empty.is_err(), "invalid replacement accepted")?
+    expect(nats.servers(c)[0] == original, "invalid replacement applied")?
+    nats.set_server_pool(mut c, ["nats://temporary-token@$second"])?
+    expect(nats.servers(c)[0] == "nats://$second" && nats.connected_url(c) == original, "pool replacement")?
+    expect(!nats.server_pool(c)[0].did_connect, "unexpected early dial")?
+    nats.force_reconnect(mut c, 2000)?
+    expect(nats.connected_url(c) == "nats://$second" && nats.server_pool(c)[0].connected, "pool not used")?
+    nats.publish(mut c, "test.persist", "ok")?
+    expect(nats.next_for(mut c, sid, 500)?.text()? == "ok", "restored pooling subscription")?
+}
+
+priv fn topology_scenario() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let url = std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL
+    let c = nats.connect_url(url)?
+    defer nats.close(move c)
+    expect(nats.discovered_servers(c).len() == 1, "missing topology at handshake")?
+    nats.set_server_pool(mut c, [url.clone()])?
+    nats.flush(mut c)?
+    expect(nats.discovered_servers(c).is_empty(), "unrelated INFO reinserted removed servers")?
+    let info = nats.server_info(c)
+    expect(info.connect_urls.len() == 1 && info.lame_duck && info.account == "service", "partial INFO lost state")?
+    nats.flush(mut c)?
+    expect(nats.discovered_servers(c).len() == 2, "did not process new discovery list")?
+    nats.flush(mut c)?
+    expect(nats.discovered_servers(c).is_empty() && nats.servers(c).len() == 1, "stale server or lost seed")?
+    let notices: u64 = 0
+    let discovered: u64 = 0
+    while nats.next_event(mut c) is .Some(e) {
+        if e.kind == .LameDuck { notices += 1 }
+        if e.kind == .Discovered { discovered += 1 }
+    }
+    expect(notices == 1 && discovered == 3, "duplicate topology or lame duck event")?
+}
+
+priv fn broken_info_scenario() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let url = std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL
+    let c = nats.connect_url(url)?
+    defer nats.close(move c)
+    let before = nats.server_info(c)
+    let result = try nats.flush(mut c)
+    expect(result is .Err(nats.Error { kind: .Protocol, .. }), "bad INFO was accepted")?
+    expect(nats.status(c) == .Disconnected, "bad INFO left the socket active")?
+    expect(nats.last_error(c) is .Some(nats.Error { kind: .Protocol, .. }), "missing protocol error")?
+    expect(nats.server_info(c).max_payload == before.max_payload, "retained part of the invalid update")?
+    let notices: u64 = 0
+    while nats.next_event(mut c) is .Some(e) {
+        if e.kind == .Disconnected { notices += 1 }
+    }
+    expect(notices == 1, "expected one disconnect notification")?
+}

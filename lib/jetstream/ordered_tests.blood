@@ -1,0 +1,99 @@
+namespace nats
+
+priv fn sample_ordered() -> OrderedConsumer {
+    let state = OrderedState { config: OrderedConfig {}, prefix: "order" }
+    let info = ConsumerInfo {
+        stream_name: "TASKS", name: "order_1", config: ordered_config(state), created: "test",
+    }
+    ordered_handle(JetStream {}, move state, move info)
+}
+
+priv fn drop_sample(move p: OrderedConsumer) { let OrderedConsumer { cache, .. } = p; let _ = cache }
+
+priv fn delivery_fixture(seq: u64, cursor: u64) -> Message {
+    let m = Message.new("task", "data")
+    m.reply = "$$JS.ACK.TASKS.order_1.1.$seq.$cursor.1000000.0"
+    m
+}
+
+test "ordered fetch exposes only a valid prefix and resumes after the last accepted stream sequence" {
+    let p = sample_ordered()
+    defer drop_sample(move p)
+    let batch = MessageBatch { messages: [
+        delivery_fixture(2, 1), delivery_fixture(6, 2), delivery_fixture(19, 4), delivery_fixture(22, 5),
+    ] }
+    let key = p.key()
+    let page = ordered_page(mut p, key, move batch)?
+    assert page.messages.len() == 2
+    assert page.bytes == page.messages[0].size() + page.messages[1].size()
+    assert page.error is .Some(Error { kind: .SequenceMismatch, .. })
+    assert p.needs_reset && p.stream_sequence() == 6
+    let config = next_ordered_config(mut p.state)?
+    assert config.opt_start_seq == 7 && config.name == "order_2" && config.deliver_policy == .ByStartSequence
+}
+
+test "ordered cursor rejects an invalid first message without advancing" {
+    let p = sample_ordered()
+    defer drop_sample(move p)
+    let key = p.key()
+    for m in [Message.empty(), delivery_fixture(0, 1), delivery_fixture(3, 4)] {
+        let batch = MessageBatch { messages: [m.clone()] }
+        assert (try ordered_page(mut p, key, move batch)).is_err()
+        assert p.stream_sequence() == 0
+    }
+    let invalid = delivery_fixture(9, 1)
+    invalid.reply = r"$JS.ACK.TASKS.previous.1.9.1.1000000.0"
+    assert (try ordered_page(mut p, key, MessageBatch { messages: [invalid] })).is_err()
+    assert p.stream_sequence() == 0
+    p.state.stream_seq = std.u64.MAX
+    assert (try next_ordered_config(mut p.state)).is_err()
+}
+
+test "prefetched ordered feeds detect silent loss and honor explicit heartbeat settings" {
+    let opts = ConsumeOptions { fetch: FetchOptions { batch: 4 }, prefetch: 2 }
+    assert ordered_feed_options(opts)?.fetch.heartbeat_ms == .Some(500)
+    opts.fetch.wait_ms = 800
+    assert ordered_feed_options(opts)?.fetch.heartbeat_ms == .Some(400)
+    for hb in [0u64, 130] {
+        opts.fetch.heartbeat_ms = .Some(hb)
+        assert ordered_feed_options(opts)?.fetch.heartbeat_ms == .Some(hb)
+    }
+    opts.fetch.heartbeat_ms = .None
+    opts.prefetch = 0
+    assert ordered_feed_options(opts)?.fetch.heartbeat_ms.is_none()
+}
+
+test "ordered resets preserve the original New and Last starting positions" {
+    for policy in [DeliverPolicy.New, DeliverPolicy.Last] {
+        for position in [0u64, 59u64] {
+            let p = sample_ordered()
+            defer drop_sample(move p)
+            p.state.config.deliver_policy = policy
+            p.cache.delivered.stream_seq = position
+            pin_ordered_start(mut p.state, initial_ordered_sequence(p.cache))
+            let next = next_ordered_config(mut p.state)?
+            assert next.deliver_policy == .ByStartSequence && next.opt_start_seq == position + 1
+            assert p.stream_sequence() == 0
+        }
+    }
+}
+
+test "ordered push heartbeats compare consumer positions and ignore older signals" {
+    let h = Headers { status: 100, description: "Idle Heartbeat" }
+    h.set("Nats-Last-Consumer", "5")?
+    h.set("Nats-Last-Stream", "3000")?
+    check_push_position(.Some(5), h)?
+    check_push_position(.Some(6), h)?
+    check_push_position(.None, h)?
+    assert (try check_push_position(.Some(4), h)) is .Err(Error { kind: .SequenceMismatch, .. })
+    let order = PushOrder {
+        js: JetStream {}, state: OrderedState { config: OrderedConfig {}, prefix: "order" },
+        opts: OrderedPushOptions { max_recoveries: 0 },
+    }
+    let key = Consumer { stream: "TASKS", name: "order_1" }
+    accept_push(mut order, key, delivery_fixture(2, 1))?
+    assert (try accept_push(mut order, key, delivery_fixture(5, 3))) is .Err(Error { kind: .SequenceMismatch, .. })
+    assert order.state.stream_seq == 2 && order.state.consumer_seq == 1
+    assert (try push_failure(mut order, false, 0, push_gap())) is .Err(Error { kind: .SequenceMismatch, .. })
+    assert order.reset
+}

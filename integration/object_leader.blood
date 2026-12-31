@@ -1,0 +1,90 @@
+namespace verify
+
+// Write via the data stream's leader and immediately read via a follower.
+// Count the actual API subjects so even a fully caught-up follower cannot
+// make a direct read look like a successful leader read.
+priv fn leader_objects() needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let js = nats.JetStream {}
+    let w = nats.connect_url(std.sys.Env.var("NATS_NEXT") ?? "")?
+    defer nats.close(move w)
+    let data = js.object_store(mut w, "DATA")?.leader_reads()
+    let addr = std.sys.Env.var("NATS_ADDR") ?? ""
+    let log = std.sync.Mutex.new<TraceCounts>(TraceCounts {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    let c = nats.connect_url(addr)?
+    defer nats.close(move c)
+    let _ = data.put_bytes(mut w, "latest", "direct")?
+    direct_object_reads(js, mut c, log)?
+    let _ = data.put_bytes(mut w, "latest", "shared")?
+    nats.with_shared(nats.Options { servers: [addr] }, nats.SharedOptions {}) { bus =>
+        shared_object_reads(js, bus, log)?
+        data.delete(mut w, "latest")?
+        deleted_object_reads(js, mut c, log)?
+        shared_deleted_object_reads(js, bus, log)?
+    }?
+}
+
+priv fn check_reads(log: std.sync.Mutex<TraceCounts>, leaders: u64, direct: u64) fails { nats.Error } {
+    let stats = log.with { mut state => std.mem.replace(mut state, TraceCounts {}) }
+    expect(stats.leader_requests == leaders && stats.direct_requests == direct,
+           "expected $leaders leader and $direct direct reads, got ${stats.leader_requests} and ${stats.direct_requests}")?
+}
+
+priv fn direct_object_reads(js: nats.JetStream, mut c: nats.Client, log: std.sync.Mutex<TraceCounts>)
+    needs { nats.Network } fails { nats.Error } {
+    let aliases = js.object_store(mut c, "REFS")?
+    let current = js.object_store(mut c, "DATA")?.leader_reads()
+    provide { CountApi(log) } {
+        expect(current.get_string(mut c, "latest")? == "direct", "stale object")?
+        expect(aliases.leader_reads().get_string(mut c, "alias")? == "direct", "stale link")?
+        check_reads(log, 3, 0)?
+        let _ = aliases.info(mut c, "alias")?
+        check_reads(log, 0, 1)?
+    }
+}
+
+priv fn shared_object_reads(js: nats.JetStream, bus: nats.SharedClient, log: std.sync.Mutex<TraceCounts>)
+    needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    provide { CountApi(log), nats.Messaging.Shared(bus) } {
+        provide { nats.Messaging.Traced(js.prefix) } {
+            let aliases = js.shared().object_store("REFS")?
+            let current = js.shared().object_store("DATA")?.leader_reads()
+            expect(current.get_string("latest")? == "shared", "stale shared object")?
+            expect(aliases.leader_reads().get_string("alias")? == "shared", "stale shared link")?
+            check_reads(log, 3, 0)?
+            let _ = aliases.info("alias")?
+            check_reads(log, 0, 1)?
+        }
+    }
+}
+
+priv fn deleted_object_reads(js: nats.JetStream, mut c: nats.Client, log: std.sync.Mutex<TraceCounts>)
+    needs { nats.Network } fails { nats.Error } {
+    let aliases = js.object_store(mut c, "REFS")?.leader_reads()
+    provide { CountApi(log) } {
+        expect((try aliases.get_string(mut c, "alias")) is .Err(nats.Error { kind: .Deleted, .. }), "deleted link")?
+        let reader = aliases.open_reader_including_deleted(mut c, "alias")?
+        defer nats.release_reader(mut c, move reader)
+        expect(reader.info.deleted && reader.next_chunk(mut c)?.is_none(), "expected a deletion marker")?
+        check_reads(log, 4, 0)?
+    }
+}
+
+priv fn shared_deleted_object_reads(js: nats.JetStream, bus: nats.SharedClient, log: std.sync.Mutex<TraceCounts>)
+    needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    provide { CountApi(log), nats.Messaging.Shared(bus) } {
+        provide { nats.Messaging.Traced(js.prefix) } {
+            let aliases = js.shared().object_store("REFS")?.leader_reads()
+            let result = try aliases.get_string("alias")
+            match result {
+                .Err(nats.Error { kind: .Deleted, .. }) => {},
+                .Err(e) => fail e,
+                .Ok(_) => fail invalid("read a deleted shared target"),
+            }
+            let reader = aliases.open_reader_including_deleted("alias")?
+            defer { let _ = nats.release_shared_reader(move reader) }
+            expect(reader.info.deleted && reader.next_chunk()?.is_none(), "expected a shared deletion marker")?
+            check_reads(log, 4, 0)?
+        }
+    }
+}

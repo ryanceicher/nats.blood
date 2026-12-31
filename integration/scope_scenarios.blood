@@ -1,0 +1,44 @@
+namespace verify
+
+@derive(Copy)
+priv struct Aborted { attempt: u64 }
+
+priv fn abort_scope(bus: nats.SharedClient) -> u64 fails { Aborted } {
+    fail Aborted { attempt: if bus.status() == .Connected { 1 } else { 0 } }
+}
+
+priv fn scope_failure(opts: nats.Options) needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    let result = nats.with_shared(opts, nats.SharedOptions {}) { bus =>
+        abort_scope(bus)?
+    } catch { Aborted { attempt, .. } => attempt, _ => ? }
+    expect(result == 1, "with_shared failed to propagate the callback error")?
+}
+
+priv fn scope_scenarios() needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let opts = nats.Options { servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL] }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "scoped")?
+    nats.flush(mut c)?
+    let direct = nats.with_client(opts) { writer =>
+        nats.publish(mut writer, "scoped", "direct")?
+        nats.stats(writer).out_msgs
+    }?
+    expect(direct == 1 && nats.next_for(mut c, sid, 500)?.text()? == "direct", "direct scope flush")?
+    let value = nats.with_shared(opts, nats.SharedOptions { capacity: 1 }) { bus =>
+        expect(bus.status() == .Connected, "callback ran before handshake")?
+        bus.post("scoped", "shared")?
+        "returned"
+    }?
+    expect(value == "returned" && nats.next_for(mut c, sid, 500)?.text()? == "shared", "shared scope flush")?
+    scope_failure(opts)?
+    nats.with_shared(opts, nats.SharedOptions {}) { bus =>
+        bus.drain(1000)?
+    }?
+    let invoked = false
+    let invalid = nats.Options { servers: ["127.0.0.1:0"] }
+    let startup = try nats.with_shared(invalid, nats.SharedOptions {}) { _ =>
+        invoked = true
+    }
+    expect(startup is .Err(nats.Error { kind: .Invalid, .. }) && !invoked, "startup failed after callback")?
+}

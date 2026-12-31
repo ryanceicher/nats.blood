@@ -1,0 +1,120 @@
+namespace nats
+
+/// A batch is bound to the driver session that opened its reply inbox.
+/// Send failures close it. A lost commit reply is never retried.
+pub linear struct SharedAtomicBatch {
+    priv batch: AtomicBatch,
+    priv inbox: DeliveryInbox,
+    priv base: str,
+}
+
+pub fn SharedAtomicBatch.id(b: SharedAtomicBatch) -> str { b.batch.id() }
+pub fn SharedAtomicBatch.count(b: SharedAtomicBatch) -> u64 { b.batch.count }
+pub fn SharedAtomicBatch.closed(b: SharedAtomicBatch) -> bool { b.batch.closed }
+
+pub fn SharedJetStream.begin_atomic(s: SharedJetStream, stream: str) -> SharedAtomicBatch
+    needs { Messaging, Inboxes, std.sys.Random } fails { Error } {
+    let cfg = s.stream_info(stream)?.config
+    let base = Inboxes.new_subject()?
+    let inbox = Inboxes.window(base, 8)?
+    errdefer Inboxes.release(inbox)
+    let batch = new_atomic(s.context, move cfg, inbox.owner, inbox.epoch)?
+    SharedAtomicBatch { batch, inbox, base }
+}
+
+priv fn atomic_request(b: SharedAtomicBatch, subject: str, headers: Headers, data: [u8]) -> Message
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    let reply = "${b.base}.${b.batch.count + 1}"
+    let deadline = deadline_ms(b.batch.timeout_ms)
+    Inboxes.send_on(b.inbox, subject, reply, headers, data)?
+    loop {
+        let m = Inboxes.next_before(b.inbox, deadline)?
+        if m.subject == reply { return m }
+    }
+}
+
+priv fn shared_stage(mut b: SharedAtomicBatch, subject: str, data: [u8], headers: Headers)
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    batch_open(b.batch)?
+    errdefer { b.batch.closed = true }
+    batch_subject(b.batch, subject)?
+    let h = atomic_headers(b.batch, headers, "")?
+    confirm_stage(atomic_request(b, subject, h, data)?)?
+    b.batch.last_subject = subject.clone()
+    b.batch.count += 1
+}
+
+pub fn SharedAtomicBatch.append(mut b: SharedAtomicBatch, subject: str, data: [u8], opts: PublishOptions)
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    shared_stage(mut b, subject, data, batch_headers(opts)?)?
+}
+
+priv fn shared_commit(mut b: SharedAtomicBatch, subject: str, data: [u8], headers: Headers, commit: str)
+    -> PubAck needs { Inboxes, std.sys.Clock } fails { Error } {
+    batch_open(b.batch)?
+    b.batch.closed = true
+    batch_subject(b.batch, subject)?
+    let h = atomic_headers(b.batch, headers, commit)?
+    let reply = atomic_request(b, subject, h, data)?
+    confirm_commit(mut b.batch, reply, commit)?
+}
+
+pub fn SharedAtomicBatch.commit_with(mut b: SharedAtomicBatch, subject: str, data: [u8], opts: PublishOptions)
+    -> PubAck needs { Inboxes, std.sys.Clock } fails { Error } {
+    shared_commit(mut b, subject, data, batch_headers(opts)?, "1")?
+}
+
+pub fn SharedAtomicBatch.commit(mut b: SharedAtomicBatch) -> PubAck needs { Inboxes, std.sys.Clock } fails { Error } {
+    if b.batch.count == 0 { fail invalid("cannot commit an empty batch") }
+    let subject = b.batch.last_subject.clone()
+    shared_commit(mut b, subject, "", Headers {}, "eob")?
+}
+
+pub fn release_shared_atomic(move b: SharedAtomicBatch) needs { Inboxes } {
+    let SharedAtomicBatch { inbox, batch, .. } = b
+    Inboxes.release(inbox)
+    release_atomic(move batch)
+}
+
+// After confirming the first message, intermediate stages need no reply.
+// The server verifies the sequence on commit, including across commands.
+priv fn shared_atomic_stages(mut b: SharedAtomicBatch, messages: [Message])
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    if messages.is_empty() { return }
+    let first = messages[0]
+    shared_stage(mut b, first.subject, first.data.view_of(), first.headers)?
+    errdefer { b.batch.closed = true }
+    let i: u64 = 1
+    while i < messages.len() {
+        let n = staged_count(b.inbox, messages[i..messages.len()], 768 + b.batch.stream.len())
+        if n == 1 {
+            let m = messages[i]
+            let h = atomic_headers(b.batch, m.headers, "")?
+            Inboxes.send_on(b.inbox, m.subject, "", h, m.data.view_of())?
+            b.batch.count += 1
+        } else {
+            let items: Vec<Message> = Vec.with_capacity(n)
+            for j in i..i + n {
+                let m = messages[j]
+                let entry = Message.new(m.subject, m.data.view_of())
+                entry.headers = atomic_headers(b.batch, m.headers, "")?
+                items.push(entry)
+                b.batch.count += 1
+            }
+            send_staged(b.inbox, move items)?
+        }
+        i += n
+    }
+}
+
+pub fn SharedJetStream.publish_atomic(s: SharedJetStream, stream: str, messages: [Message])
+    -> PubAck needs { Messaging, Inboxes, std.sys.Random, std.sys.Clock } fails { Error } {
+    if messages.is_empty() { fail invalid("cannot publish an empty batch") }
+    let b = s.begin_atomic(stream)?
+    defer release_shared_atomic(move b)
+    batch_input(b.batch, messages)?
+    let last = messages.len() - 1
+    shared_atomic_stages(mut b, messages[0..last])?
+    let tail = messages[last]
+    shared_commit(mut b, tail.subject, tail.data.view_of(), tail.headers, "1")?
+}

@@ -1,0 +1,162 @@
+namespace nats
+
+/// A snapshot read directly from a stream. Reading this does not advance a
+/// consumer or require an acknowledgment.
+pub struct StoredMessage {
+    subject: str,
+    seq: u64,
+    time: str,
+    headers: Headers,
+    data: std.bytes.Bytes,
+}
+
+pub fn StoredMessage.text(m: StoredMessage) -> str fails { Error } {
+    m.data.to_str() catch { _ => fail invalid("stored message is not UTF-8") }
+}
+
+@derive(std.Json)
+pub struct GetOptions {
+    seq: u64 = 0,
+    @std.Json(omit_empty) last_by_subj: str = "",
+    @std.Json(omit_empty) next_by_subj: str = "",
+    @std.Json(omit_empty) start_time: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct JsonStoredMessage {
+    subject: str,
+    seq: u64,
+    time: str,
+    hdrs: str = "",
+    data: str = "",
+}
+
+@derive(std.Json)
+priv struct GetResponse {
+    message: JsonStoredMessage,
+}
+
+priv fn decode_stored(s: JsonStoredMessage) -> StoredMessage fails { Error } {
+    // Bound the decoded allocation before copying an API response. The
+    // exact decoded length, including padding, is checked by decode_headers.
+    if s.hdrs.len() > std.enc.base64_encoded_len(MAX_HEADER, .Standard) {
+        fail Error { kind: .MaxPayload, reason: "stored NATS headers too large" }
+    }
+    let raw = std.enc.base64_decode_vec(s.hdrs, .Standard) catch { _ => fail bad_json() }
+    let headers = if raw.is_empty() { Headers {} } else { decode_headers(raw)? }
+    let data = std.enc.base64_decode_vec(s.data, .Standard) catch { _ => fail bad_json() }
+    StoredMessage {
+        subject: s.subject.clone(), seq: s.seq, time: s.time.clone(),
+        headers, data: std.bytes.Bytes.from_vec(move data),
+    }
+}
+
+priv fn direct_timestamp(raw: str) -> bool {
+    if (try std.time.parse_rfc3339(raw)).is_ok() { return true }
+    // Older servers use Go's time.String form, with a numeric offset
+    // and a zone abbreviation. Validate the wall time as RFC 3339 too.
+    let parts = raw.split_views(" ")
+    if parts.len() != 4 || parts[2].len() != 5 || parts[3].is_empty() { return false }
+    let offset: [u8] = parts[2]
+    if offset[0] != '+' && offset[0] != '-' { return false }
+    let .Ok(hour) = try std.text.from_utf8_slice(offset[0..3]) else { return false }
+    let .Ok(minute) = try std.text.from_utf8_slice(offset[3..5]) else { return false }
+    (try std.time.parse_rfc3339("${parts[0]}T${parts[1]}$hour:$minute")).is_ok()
+}
+
+priv fn decode_direct(move m: Message) -> StoredMessage fails { Error } {
+    if m.headers.is_empty() { fail Error { reason: "direct response should have headers" } }
+    if m.headers.status >= 300 && m.data.len() == 0 {
+        let e = failure_status(m.headers)
+        if m.headers.description.is_empty() && !e.is_not_found() { e.reason = "unable to get message" }
+        fail e
+    }
+    let stream = m.headers.last("Nats-Stream")
+    if stream.is_empty() { fail Error { reason: "missing stream" } }
+    let raw = m.headers.last("Nats-Sequence")
+    if raw.is_empty() { fail Error { reason: "missing sequence" } }
+    let seq = number(raw) catch { _ => fail Error { reason: "invalid sequence" } }
+    if seq == 0 { fail Error { reason: "invalid sequence" } }
+    let time = m.headers.last("Nats-Time-Stamp")
+    if time.is_empty() { fail Error { reason: "missing timestamp" } }
+    if !direct_timestamp(time) { fail Error { reason: "invalid timestamp" } }
+    let subject = m.headers.last("Nats-Subject")
+    if subject.is_empty() { fail Error { reason: "missing subject" } }
+    StoredMessage { subject, time, seq, headers: m.headers, data: m.data }
+}
+
+priv fn get_command(stream: str, opts: GetOptions, direct: bool) -> (str, str) fails { Error } {
+    valid_name(stream)?
+    if opts.seq != 0 && opts.start_time.is_some() { fail invalid("choose a start sequence or time") }
+    if !opts.last_by_subj.is_empty() {
+        validate_subject(opts.last_by_subj, true)?
+        if !opts.next_by_subj.is_empty() || opts.seq != 0 || opts.start_time.is_some() {
+            fail invalid("last_by_subj cannot be combined with another lookup")
+        }
+    }
+    if !opts.next_by_subj.is_empty() { validate_subject(opts.next_by_subj, true)? }
+    if opts.seq == 0 && opts.next_by_subj.is_empty() && opts.last_by_subj.is_empty() && opts.start_time.is_none() {
+        fail invalid("Empty Request - expected a sequence, subject or start time")
+    }
+    if direct {
+        let suffix = "DIRECT.GET.$stream"
+        let data = ""
+        if !opts.last_by_subj.is_empty() && valid_subject(opts.last_by_subj, false) {
+            suffix.push(".${opts.last_by_subj}")
+        } else {
+            data = std.json.encode(opts)
+        }
+        return (suffix, data)
+    }
+    ("STREAM.MSG.GET.$stream", std.json.encode(opts))
+}
+
+pub fn JetStream.get_message(js: JetStream, mut c: Client, stream: str, opts: GetOptions, direct: bool) -> StoredMessage
+    needs { Network } fails { Error } {
+    let (suffix, data) = get_command(stream, opts, direct)?
+    if direct {
+        let subject = js_subject(js, suffix)?
+        let msg = traced_request(js.trace, subject, data) { try request(mut c, subject, data, js.timeout_ms) }?
+        return decode_direct(move msg)?
+    }
+    let resp: GetResponse = js.call(mut c, suffix, data)?
+    decode_stored(resp.message)?
+}
+
+pub fn JetStream.get_msg(js: JetStream, mut c: Client, stream: str, seq: u64) -> StoredMessage
+    needs { Network } fails { Error } {
+    js.get_message(mut c, stream, GetOptions { seq }, false)?
+}
+
+pub fn JetStream.get_last_msg(js: JetStream, mut c: Client, stream: str, subject: str) -> StoredMessage
+    needs { Network } fails { Error } {
+    js.get_message(mut c, stream, GetOptions { last_by_subj: subject.clone() }, false)?
+}
+
+pub fn JetStream.direct_get(js: JetStream, mut c: Client, stream: str, seq: u64) -> StoredMessage
+    needs { Network } fails { Error } {
+    js.get_message(mut c, stream, GetOptions { seq }, true)?
+}
+
+pub fn JetStream.direct_last(js: JetStream, mut c: Client, stream: str, subject: str) -> StoredMessage
+    needs { Network } fails { Error } {
+    js.get_message(mut c, stream, GetOptions { last_by_subj: subject.clone() }, true)?
+}
+
+priv fn delete_stored(js: JetStream, mut c: Client, stream: str, seq: u64, erase: bool)
+    needs { Network } fails { Error } {
+    valid_name(stream)?
+    if seq == 0 { fail invalid("expected positive sequence") }
+    check_success(js, mut c, "STREAM.MSG.DELETE.$stream", "{\"seq\":$seq,\"no_erase\":${!erase}}")?
+}
+
+pub fn JetStream.delete_msg(js: JetStream, mut c: Client, stream: str, seq: u64)
+    needs { Network } fails { Error } {
+    delete_stored(js, mut c, stream, seq, false)?
+}
+
+pub fn JetStream.secure_delete_msg(js: JetStream, mut c: Client, stream: str, seq: u64)
+    needs { Network } fails { Error } {
+    delete_stored(js, mut c, stream, seq, true)?
+}
+

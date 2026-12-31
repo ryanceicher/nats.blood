@@ -1,0 +1,67 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_test() -> bool needs { std.sys.Env } {
+    port_id().starts_with("test/")
+}
+
+// The public category and the preserved API error code correspond to
+// checking both errors.Is and errors.As in the Go client.
+priv fn api_failure<T>(result: Result<T, Error>, kind: ErrorKind, number: u64) fails { Error } {
+    let .Err(e) = result else { fail invalid("expected $kind ($number), got success") }
+    check(e.kind == kind && e.err_code == number,
+          "wanted $kind ($number), got ${e.kind} (${e.err_code}) - ${e.reason}")?
+}
+
+priv fn expect_missing<T>(result: Result<T, Error>) fails { Error } {
+    let .Err(e) = result else { fail invalid("expected missing entry, got success") }
+    check(e.is_not_found(), "wanted missing entry, got ${e.kind} - ${e.reason}")?
+}
+
+priv fn js_diagnostic(move e: Error, step: str) -> Error {
+    e.reason = "$step - ${e.reason}"
+    e
+}
+
+// A leader in /jsz can precede the metadata leader's API subscriptions.
+// Like withJSCluster in nats.go, require an AccountInfo reply on the test
+// connection before the first operation. Never replay a stream mutation.
+priv fn await_cluster_api(mut c: Client) needs { Network } fails { Error } {
+    let until = deadline_ms(10000)
+    loop {
+        let js = JetStream { timeout_ms: std.num.min(500u64, remaining_ms(until)?) }
+        let result = try js.account_info(mut c)
+        let .Err(e) = result else { return }
+        if status(c) != .Connected || e.kind == .Protocol || std.sys.Clock.now() >= until {
+            fail js_diagnostic(move e, "cluster API readiness")
+        }
+        wait_ms(100)?
+    }
+}
+
+priv fn stream_spec(name: str, subject: str) -> StreamConfig {
+    StreamConfig { name: name.clone(), subjects: [subject.clone()] }
+}
+
+priv fn test_stream(mut c: Client, name: str, subject: str) -> Stream needs { Network } fails { Error } {
+    let js = JetStream {}
+    js.bind_stream(js.create_stream(mut c, stream_spec(name, subject))?)?
+}
+
+priv fn test_pull(mut c: Client, s: Stream, name: str) -> PullConsumer needs { Network } fails { Error } {
+    s.js.bind_pull(s.create_consumer(mut c, ConsumerConfig { durable_name: name.clone() })?)?
+}
+
+// A client request timeout is expressed in whole milliseconds. To test
+// the Go suite's 1us deadline deterministically, suspend only the private
+// broker while a real request is outstanding. Resume before other cases.
+priv fn js_timeout<T>(call: JetStream -> Result<T, Error>) needs { std.sys.Stdio } fails { Error } {
+    control("pause 0")?
+    let result = call(JetStream { timeout_ms: 1 })
+    control("resume 0")?
+    want_error(result, .Timeout)?
+}
+
+priv fn test_issues(mut messages: str, label: str, result: Result<(), Error>) {
+    if result is .Err(e) { messages.push("$label - ${e.kind} (${e.err_code}) ${e.reason} ") }
+}

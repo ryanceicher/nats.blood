@@ -1,0 +1,257 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn check_legacy_metadata(fields: Map<str, str>) fails { Error } {
+    check(fields.get_view("foo") == .Some("bar") && fields.get_view("baz") == .Some("quux"), "metadata")?
+}
+
+priv fn legacy_manage_stream(mut c: Client, js: JetStream) needs { TestHost } fails { Error } {
+    let cfg = StreamConfig {
+        name: "foo", subjects: ["foo", "bar", "baz"], compression: .S2, first_seq: 22,
+        consumer_limits: .Some(StreamConsumerLimits { max_ack_pending: 100, inactive_threshold: 10000000000 }),
+    }
+    cfg.metadata.insert("foo", "bar")
+    cfg.metadata.insert("baz", "quux")
+    let created = js.create_stream(mut c, cfg)?.config
+    check_legacy_metadata(created.metadata)?
+    check(created.name == "foo" && created.compression == .S2 && created.first_seq == 22 &&
+          std.json.encode(created.consumer_limits) == std.json.encode(cfg.consumer_limits), "created stream fields")?
+    row_ok(0)
+    api_failure(try js.create_stream(mut c, StreamConfig { name: "foo", description: "desc" }), .Conflict, 10058)?
+    row_ok(1)
+    for _ in 0..25 { let _ = js.publish(mut c, "foo", "hi")? }
+    expect_missing(try js.stream_info(mut c, "bar"))?
+    row_ok(2)
+    let info = js.stream_info(mut c, "foo")?
+    check(info.config.name == "foo", "stream info")?
+    row_ok(3)
+    type_rejected("null_stream_config", "type_mismatch")?
+    provide { JetStream.Access(js) } {
+        want_error(try JetStreamManager.create_stream(mut c, .None), .Invalid)?
+    }
+    for name in ["", "bad.stream.name", "bad stream name"] {
+        want_error(try js.create_stream(mut c, StreamConfig { name: name.clone() }), .Invalid)?
+    }
+    row_ok(4)
+    for name in ["", "bad.stream.name"] { want_error(try js.stream_info(mut c, name), .Invalid)? }
+    row_ok(5)
+    type_rejected("null_stream_update", "type_mismatch")?
+    provide { JetStream.Access(js) } {
+        want_error(try JetStreamManager.update_stream(mut c, .None), .Invalid)?
+    }
+    for name in ["", "bad.stream.name"] {
+        want_error(try js.update_stream(mut c, StreamConfig { name: name.clone() }), .Invalid)?
+    }
+    let prev = info.config.max_msgs
+    let update = js.update_stream(mut c, StreamConfig { name: "foo", max_msgs: prev + 100 })?
+    check(update.config.name == "foo" && update.config.max_msgs != prev, "stream update")?
+    row_ok(6)
+}
+
+priv fn legacy_manage_create(mut c: Client, js: JetStream, row: u64) needs { Network } fails { Error } {
+    let names = ["dlc", "dlc-1", "dlc-2", "dlc-3", "", "dlc-4", "dlc-5", ""]
+    let name = names[row]
+    let cfg = ConsumerConfig { durable_name: name.clone() }
+    let api = r"$JS.API.CONSUMER.CREATE.foo"
+    if !name.is_empty() { api.push(".$name") }
+    if row == 0 { cfg.metadata.insert("foo", "bar"); cfg.metadata.insert("baz", "quux") }
+    if row == 2 { cfg.name = name.clone() }
+    if row == 3 { api.push(".foo"); cfg.filter_subject = "foo" }
+    if row == 5 { api = r"$JS.API.CONSUMER.DURABLE.CREATE.foo.dlc-4" }
+    if row >= 6 { cfg.filter_subjects = ["foo", "bar"] }
+    let sid = subscribe(mut c, r"$JS.API.CONSUMER.>")?
+    defer { let _ = try unsubscribe(mut c, sid) }
+    let info = js.add_consumer(mut c, "foo", cfg, row == 5)?
+    check(info.stream_name == "foo" && info.config.durable_name == name && (name.is_empty() || info.name == name),
+          "wrong consumer name")?
+    if row == 0 { check_legacy_metadata(info.config.metadata)? }
+    check(info.config.filter_subject == cfg.filter_subject &&
+          std.json.encode(info.config.filter_subjects) == std.json.encode(cfg.filter_subjects), "filter subjects")?
+    // Observe both generations of the API so a mismatch includes the
+    // actual route, even when Blood generated a consumer name.
+    let end = deadline_ms(1000)
+    let m = loop {
+        let msg = next_for(mut c, sid, remaining_ms(end)?)?
+        if msg.subject.contains(".CREATE.") { break msg }
+    }
+    check(m.subject == api, "expected $api, used ${m.subject}")?
+    let expected = if name.is_empty() { "\"stream_name\":\"foo\"" } else { "\"durable_name\":\"$name\"" }
+    check(m.text()?.contains(expected), "missing $expected in $api")?
+}
+
+priv fn legacy_filter_invalid(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let duplicate = ConsumerConfig { filter_subjects: ["foo", "bar"], filter_subject: "baz" }
+    let overlap = ConsumerConfig { filter_subjects: ["foo.*", "foo.A"] }
+    let empty = ConsumerConfig { filter_subjects: ["foo", ""] }
+    want_error(try js.create_consumer(mut c, "foo", duplicate), .Invalid)?
+    api_failure(try js.create_consumer(mut c, "foo", overlap), .JetStream, 10138)?
+    want_error(try js.create_consumer(mut c, "foo", empty), .Invalid)?
+}
+
+priv fn legacy_create_cases(mut c: Client, js: JetStream) needs { TestHost } fails { Error } {
+    let errors = ""
+    for i in 0..8 { go_row(mut errors, 7 + i, try legacy_manage_create(mut c, js, i)) }
+    go_row(mut errors, 15, try legacy_filter_invalid(mut c, js))
+    go_row(mut errors, 16, try {
+        for bad in [".foo", "foo."] {
+            let cfg = ConsumerConfig { name: "tc", filter_subject: bad.clone() }
+            want_error(try js.create_consumer(mut c, "foo", cfg), .Invalid)?
+        }
+    })
+    go_row(mut errors, 17, try {
+        for bad in ["test.durable", "test durable"] {
+            let cfg = ConsumerConfig { durable_name: bad.clone() }
+            want_error(try js.create_consumer(mut c, "foo", cfg), .Invalid)?
+        }
+    })
+    let cfg = ConsumerConfig { durable_name: "dlc" }
+    let conflict = cfg.clone()
+    conflict.ack_policy = .All
+    go_row(mut errors, 18, try want_error(try js.add_consumer(mut c, "foo", conflict, false), .Conflict))
+    go_row(mut errors, 19, try { let _ = js.add_consumer(mut c, "foo", cfg, false)? })
+    go_row(mut errors, 20, try expect_missing(try js.create_consumer(mut c, "missing", cfg)))
+    go_row(mut errors, 21, try {
+        for name in ["", "bad.stream.name"] { want_error(try js.create_consumer(mut c, name, cfg), .Invalid)? }
+        let invalid_name = ConsumerConfig { durable_name: "bad.consumer.name" }
+        want_error(try js.create_consumer(mut c, "foo", invalid_name), .Invalid)?
+    })
+    check(errors.is_empty(), errors)?
+}
+
+priv fn legacy_bad_keys(mut c: Client, js: JetStream, remove: bool) needs { Network } fails { Error } {
+    for key in [port_consumer("", "dlc"), port_consumer("bad.stream.name", "dlc"),
+                port_consumer("foo", ""), port_consumer("foo", "bad.consumer.name")] {
+        if remove { want_error(try js.delete_consumer(mut c, key), .Invalid)? }
+        else { want_error(try js.consumer_info(mut c, key), .Invalid)? }
+    }
+}
+
+priv fn legacy_manage_listing(mut c: Client, js: JetStream) needs { TestHost } fails { Error } {
+    let streams = js.list_streams(mut c, "")?
+    check(streams.len() == 1 && streams[0].config.name == "foo", "stream listing")?
+    row_ok(25)
+    for name in ["", "bad.stream.name"] {
+        let r = try js.list_consumers(mut c, name)
+        if r is .Ok(items) { check(items.is_empty(), "consumers for invalid stream")? }
+        else { want_error(r, .Invalid)? }
+    }
+    let items = js.list_consumers(mut c, "foo")?
+    check(items.len() == 8 && items[0].stream_name == "foo", "expected 8 consumers, got ${items.len()}")?
+    row_ok(26)
+    let short = JetStream { timeout_ms: 3000 }
+    check(short.consumer_names(mut c, "foo")?.len() == 8, "consumer names")?
+    row_ok(27)
+}
+
+priv fn legacy_manage_update(mut c: Client, js: JetStream, push: bool) needs { Network } fails { Error } {
+    let cfg = if push { ConsumerConfig { durable_name: "update_push_consumer", deliver_subject: "bar" } }
+              else { ConsumerConfig { durable_name: "update_pull_consumer", max_waiting: 1 } }
+    let expected = js.create_consumer(mut c, "foo", cfg)?.config
+    expected.description = "my description"
+    expected.ack_wait = 2000000000
+    expected.max_deliver = 1
+    expected.sample_freq = "30"
+    expected.max_ack_pending = 10
+    expected.headers_only = true
+    if push {
+        for name in ["", "bad.stream.name"] { want_error(try js.update_consumer(mut c, name, expected), .Invalid)? }
+        expected.durable_name = ""
+        expected.name = ""
+        want_error(try js.update_consumer(mut c, "foo", expected), .Invalid)?
+        expected.durable_name = "bad.consumer.name"
+        want_error(try js.update_consumer(mut c, "foo", expected), .Invalid)?
+        expected.durable_name = "update_push_consumer"
+    } else {
+        expected.max_batch = 10
+        expected.max_expires = 2000000000
+        expected.max_bytes = 1024
+    }
+    let actual = js.update_consumer(mut c, "foo", expected)?.config
+    if push { expected.name = "update_push_consumer" }
+    check(std.json.encode(expected) == std.json.encode(actual), "updated configuration changed")?
+}
+
+priv fn legacy_manage_finish(mut c: Client, js: JetStream) needs { TestHost } fails { Error } {
+    for name in ["", "bad.stream.name"] {
+        want_error(try js.purge_stream(mut c, name, PurgeOptions {}), .Invalid)?
+    }
+    let _ = js.purge_stream(mut c, "foo", PurgeOptions {})?
+    check(js.stream_info(mut c, "foo")?.state.messages == 0, "stream purge")?
+    row_ok(30)
+    let short = JetStream { timeout_ms: 3000 }
+    check(short.stream_names(mut c, "")?.len() == 1, "stream names")?
+    row_ok(31)
+    for name in ["", "bad.stream.name"] { want_error(try js.delete_stream(mut c, name), .Invalid)? }
+    js.delete_stream(mut c, "foo")?
+    expect_missing(try js.stream_info(mut c, "foo"))?
+    row_ok(32)
+    let info = js.account_info(mut c)?
+    let limits = info.usage.limits
+    check(limits.max_memory == 67108864 && limits.max_storage == 67108864 && limits.max_streams == -1 &&
+          limits.max_consumers == -1 && info.api.total > 0 && info.api.errors > 0, "account usage and limits")?
+    row_ok(33)
+}
+
+// @go test/js.TestJetStreamManagement reject-js-management
+priv fn legacy_js_manage() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.user = "foo"
+    let c = connect_with(o)?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let errors = ""
+    test_issues(mut errors, "stream", try legacy_manage_stream(mut c, js))
+    go_row(mut errors, 22, try legacy_create_cases(mut c, js))
+    go_row(mut errors, 23, try {
+        legacy_bad_keys(mut c, js, false)?
+        let known = js.consumer_info(mut c, port_consumer("foo", "dlc"))?
+        check(known.config.durable_name == "dlc", "consumer identity")?
+    })
+    go_row(mut errors, 24, try expect_missing(try js.consumer_info(mut c, port_consumer("foo", "cld"))))
+    test_issues(mut errors, "list", try legacy_manage_listing(mut c, js))
+    go_row(mut errors, 28, try {
+        legacy_bad_keys(mut c, js, true)?
+        js.delete_consumer(mut c, port_consumer("foo", "dlc"))?
+    })
+    let updates = ""
+    test_issues(mut updates, "null config", try type_rejected("null_consumer_update", "type_mismatch"))
+    provide { JetStream.Access(js) } {
+        test_issues(mut updates, "missing config", try want_error(try JetStreamManager.update_consumer(mut c, "foo", .None), .Invalid))
+        test_issues(mut updates, "missing create", try want_error(try JetStreamManager.add_consumer(mut c, "foo", .None), .Invalid))
+    }
+    test_issues(mut updates, "push", try legacy_manage_update(mut c, js, true))
+    test_issues(mut updates, "pull", try legacy_manage_update(mut c, js, false))
+    go_row(mut errors, 29, try check(updates.is_empty(), updates))
+    test_issues(mut errors, "purge and delete", try legacy_manage_finish(mut c, js))
+    check(errors.is_empty(), errors)?
+}
+
+priv fn legacy_call_publisher(mut c: Client, payload: str) needs { JetStreamMessaging } fails { Error } {
+    want_error(try JetStreamMessaging.publish(mut c, "foo", payload), .NoResponders)?
+}
+
+priv fn legacy_call_manager(mut c: Client) needs { JetStreamManager } fails { Error } {
+    let info = JetStreamManager.create_stream(mut c, .Some(StreamConfig { name: "FOO" }))?
+    check(info.config.name == "FOO", "manager create")?
+}
+
+priv fn legacy_call_both(mut c: Client) needs { JetStreamMessaging, JetStreamManager } fails { Error } {
+    let _ = JetStreamManager.create_stream(mut c, .Some(StreamConfig { name: "BAR" }))?
+    want_error(try JetStreamMessaging.publish(mut c, "bar", "hello world"), .NoResponders)?
+    let ack = JetStreamMessaging.publish(mut c, "BAR", "hello world")?
+    let state = JetStreamManager.stream_info(mut c, "BAR")?.state
+    check(ack.stream == "BAR" && ack.seq == 1 && state.messages == 1, "combined context")?
+}
+
+// @go test/js.TestJetStreamInterfaces reject-js
+priv fn legacy_js_interfaces() needs { TestHost } fails { Error } {
+    type_rejected("producer_create", "service_wiring")?
+    type_rejected("manager_publish", "service_wiring")?
+    let c = open_test()?
+    defer close(move c)
+    let producer = JetStream { timeout_ms: 10000 }
+    provide { JetStream.Access(producer) } { legacy_call_publisher(mut c, "hello")? }
+    provide { JetStream.Access(JetStream {}) } { legacy_call_manager(mut c)? }
+    provide { JetStream.Access(JetStream {}) } { legacy_call_both(mut c)? }
+    provide { JetStream.Access(producer) } { legacy_call_publisher(mut c, "hello world")? }
+}

@@ -1,0 +1,62 @@
+namespace verify
+
+priv fn unique_consumer(mut seen: Map<str, bool>, info: nats.ConsumerInfo) fails { nats.Error } {
+    expect(info.stream_name == "WORK" && !seen.contains(info.name), "duplicate consumer across pages")?
+    seen.insert(info.name.clone(), true)
+}
+
+priv fn scenario_listing(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "WORK", subjects: ["work"], storage: .Memory, max_consumers: 1100 })?
+    for i in 0..260 {
+        let _ = js.create_stream(mut c, nats.StreamConfig {
+            name: "LOG_$i", subjects: ["log.$i"], storage: .Memory,
+        })?
+    }
+    for i in 0..1031 {
+        let _ = js.create_consumer(mut c, "WORK", nats.ConsumerConfig { durable_name: "job_$i" })?
+    }
+    let streams = js.iter_streams("log.>")?
+    expect(streams.buffered() == 0 && streams.total() == 0 && !streams.is_closed(), "list was eager")?
+    let .Some(first) = streams.next(mut c)? else { fail invalid("empty filtered listing") }
+    expect(first.config.name.starts_with("LOG_") && streams.buffered() == 255, "wrong stream page size")?
+    expect(streams.total() == 260 && streams.missing() == 0, "wrong stream total")?
+    let rest = streams.collect(mut c)?
+    expect(rest.len() == 259 && streams.is_closed() && streams.next(mut c)?.is_none(), "incomplete stream list")?
+    let names = js.iter_consumer_names("WORK")?
+    let .Some(name) = names.next(mut c)? else { fail invalid("empty name list") }
+    expect(name.starts_with("job_") && names.buffered() == 1023, "wrong name page size")?
+    names.stop()
+    expect(names.buffered() == 0 && names.next(mut c)?.is_none(), "listing continued after stop")?
+    let list = js.iter_consumers("WORK")?
+    let seen: Map<str, bool> = Map.new()
+    while list.next(mut c)? is .Some(info) {
+        unique_consumer(mut seen, info)?
+        expect(list.buffered() < 256, "list retained multiple pages")?
+    }
+    expect(seen.len() == 1031 && list.total() == 1031 && list.missing() == 0, "incorrect consumer count")?
+    expect(js.consumer_names(mut c, "WORK")?.len() == 1031, "incomplete names")?
+    expect(js.list_streams(mut c, "absent.>")?.is_empty(), "empty filter")?
+    list_stores(js, mut c)?
+    expect(nats.num_subscriptions(c) == 0, "leaked listing request")?
+}
+
+priv fn shared_listing(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let streams = js.iter_stream_names("log.>")?
+        expect(streams.collect_shared()?.len() == 260 && streams.is_closed(), "shared stream names")?
+        let names = js.iter_consumer_names("WORK")?
+        let count: u64 = 0
+        while names.next_shared()? is .Some(name) {
+            expect(name.starts_with("job_") && names.buffered() < 1024, "shared name page")?
+            count += 1
+        }
+        expect(count == 1031 && names.total() == count, "shared consumer names")?
+        let list = js.iter_consumers("WORK")?
+        let seen: Map<str, bool> = Map.new()
+        while list.next_shared()? is .Some(info) { unique_consumer(mut seen, info)? }
+        expect(seen.len() == 1031 && list.is_closed(), "shared multi-page listing")?
+        list_shared_stores(js)?
+        expect(bus.snapshot()?.subscriptions == 0, "listing leaked inbox")?
+    }
+}

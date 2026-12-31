@@ -1,0 +1,91 @@
+namespace nats
+
+/// The command budget covers queued publications and requests, including
+/// spare payload capacity. Server deliveries use Options.pending_* separately.
+@derive(Copy)
+pub struct SharedOptions {
+    /// Number of waiting commands, from 1 through 65,536.
+    capacity: u64 = 1024,
+    /// Default shared operation timeout in milliseconds, from 1 through 86,400,000.
+    timeout_ms: u64 = 5000,
+    /// Positive reservation limit for command data. Exceeding it returns Busy.
+    max_queued_bytes: u64 = 67108864,
+}
+
+pub fn SharedClient.queued_bytes(bus: SharedClient) -> u64 { bus.used.load(.Acquire) }
+pub fn SharedClient.queued_commands(bus: SharedClient) -> u64 { bus.commands.len() }
+
+/// Gauges and cumulative counters for one shared command queue.
+/// A command can reserve bytes before admission and during execution.
+/// These values exclude incoming deliveries and JetStream publish windows.
+@derive(Copy, Eq)
+pub struct CommandQueueStats {
+    queued_commands: u64,
+    capacity: u64,
+    reserved_bytes: u64,
+    max_queued_bytes: u64,
+    /// Refused because the command queue had no free slots.
+    full_rejections: u64,
+    /// Refused because the command could not reserve its byte charge.
+    byte_rejections: u64,
+    /// Admitted, but the driver returned Busy while scheduling the work.
+    driver_busy: u64,
+}
+
+/// Does not enqueue a command or wait for the socket. Fields are sampled
+/// independently, so producers and the driver may change them during a read.
+pub fn SharedClient.queue_stats(bus: SharedClient) -> CommandQueueStats {
+    CommandQueueStats {
+        queued_commands: bus.queued_commands(), capacity: bus.capacity,
+        reserved_bytes: bus.queued_bytes(), max_queued_bytes: bus.max_bytes,
+        full_rejections: bus.full_rejections.load(.Relaxed),
+        byte_rejections: bus.byte_rejections.load(.Relaxed),
+        driver_busy: bus.driver_busy.load(.Relaxed),
+    }
+}
+
+priv fn batch_charge(messages: Vec<Message>) -> u64 {
+    let cost = std.mem.size_of<Message>() * messages.cap()
+    for m in messages { cost += message_charge(m) }
+    cost
+}
+
+priv fn job_charge(job: Job) -> u64 {
+    match job {
+        .Pull(request) => {
+            let desc = request.view()
+            std.mem.size_of<PullCommand>() + desc.js.prefix.len() + desc.key.stream.len() +
+                desc.key.name.len() + desc.options.pin_id.len() + desc.options.group.len()
+        },
+        .Publish(m) => message_charge(m),
+        .ReportError(e) => e.reason.len(),
+        .PublishBatch { messages, .. } => batch_charge(messages),
+        .Request(m) => message_charge(m),
+        .Gather { message, .. } => message_charge(message),
+        .Window { base, .. } => base.len(),
+        .SendOn { subject, reply, headers, data, .. } => publication_charge(subject, reply, headers, data),
+        .Listen { subject, queue, .. } | .PushInbox { subject, queue, .. } => subject.len() + queue.len(),
+        .Subscribe(opts) => opts.subject.len() + opts.queue.len(),
+        .Acks(values) | .SetPool(values) => {
+            let cost = std.mem.size_of<str>() * values.cap()
+            for s in values { cost += s.len() }
+            cost
+        },
+        _ => 0,
+    }
+}
+
+priv fn reserve_job(bus: SharedClient, amount: u64) -> bool {
+    if amount == 0 { return true }
+    let used = bus.used.load(.Acquire)
+    loop {
+        if amount > bus.max_bytes - used { return false }
+        let (found, acquired) = bus.used.compare_exchange(used, used + amount, .AcqRel, .Acquire)
+        if acquired { return true }
+        used = found
+    }
+}
+
+priv fn release_job(bus: SharedClient, amount: u64) {
+    if amount > 0 { let _ = bus.used.fetch_sub(amount, .AcqRel) }
+}

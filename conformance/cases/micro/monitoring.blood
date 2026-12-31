@@ -1,0 +1,120 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn default_identity(s: MicroService, identity: ServiceIdentity) fails { Error } {
+    check(identity.name == "test_service" && identity.id == s.id && identity.version == "0.1.0", "control identity")?
+    let .Some(m) = identity.metadata else { fail invalid("nil metadata") }
+    check(m.is_empty(), "expected empty metadata")?
+}
+
+// @go micro/test/service.TestMonitoringHandlers core
+priv fn service_monitoring() needs { TestHost } fails { Error } {
+    let log = std.sync.Mutex.new(HookRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    observe_monitoring(log)?
+}
+
+priv fn observe_monitoring(log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    provide { TestHooks(log) } {
+        let c = open_test()?
+        defer close(move c)
+        let s = add_service(mut c, test_service_config())?
+        defer release_service(mut c, move s)
+        let def = default_endpoint("test.func")
+        def.metadata.insert("basic", "schema")
+        let _ = s.add_endpoint(mut c, def)?
+        let index = 0u64
+        for verb in [ServiceVerb.Ping, ServiceVerb.Info] {
+            let base = if verb == .Ping { r"$SRV.PING" } else { r"$SRV.INFO" }
+            for topic in [base.clone(), "$base.test_service", "$base.test_service.${s.id}"] {
+                let m = query_service(mut c, mut s, topic)?
+                if verb == .Ping {
+                    let p = m.decode_json<ServicePing>()?
+                    default_identity(s, p.identity)?
+                    check(p.response_type == "io.nats.micro.v1.ping_response", "unexpected PING type")?
+                } else {
+                    let info = m.decode_json<ServiceInfo>()?
+                    default_identity(s, info.identity)?
+                    check(info.response_type == "io.nats.micro.v1.info_response" && info.endpoints.len() == 1, "INFO")?
+                    let e = info.endpoints[0]
+                    check(e.name == "default" && e.queue_group == "q" && e.subject == "test.func", "endpoint info")?
+                    check_metadata(e.metadata, "basic", "schema")?
+                }
+                row_ok(index)
+                index += 1
+            }
+        }
+        let errors = ""
+        for verb in [ServiceVerb.Ping, ServiceVerb.Info, ServiceVerb.Stats] {
+            let topic = control_subject(verb, "", "")?
+            let before = failed_count(log)
+            let outcome = try {
+                publish(mut c, topic, "")?
+                flush(mut c)?
+                serve_controls(mut c, mut s)?
+                let observed = log.with { mut state =>
+                    state.failures.len() == before + 1 && state.subjects[before] == topic
+                }
+                check(observed, "missing service error callback for $topic without a reply subject")?
+            }
+            go_row(mut errors, index, outcome)
+            index += 1
+        }
+        s.stop(mut c)?
+        check(s.stopped(), "service did not stop")?
+        check(errors.is_empty(), errors)?
+    }
+}
+
+priv layer StatsData: ServiceHooks {
+    fn stats_data(_s: MicroService, _e: EndpointStats) -> Option<std.json.Value> {
+        (try std.json.Value.parse("{\"key\":\"val\"}")).ok()
+    }
+    fn failed(_s: MicroService, _subject: str, _error: Error) {}
+    fn stopped(_s: MicroService) {}
+}
+
+priv fn stats_variant(mode: u64) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = add_service(mut c, test_service_config())?
+    defer release_service(mut c, move s)
+    let name = if mode == 2 { "default" } else { "func" }
+    let ep = EndpointConfig { name: name.clone(), subject: "test.func" }
+    if mode == 2 { ep.metadata.insert("test", "value") }
+    let _ = s.add_endpoint(mut c, ep)?
+    let ok = ServiceReply.new("ok")
+    for _ in 0..10 {
+        check(serve_reply(mut c, mut s, "test.func", "msg", ok)?.text()? == "ok", "request")?
+    }
+    publish(mut c, "test.func", "err")?
+    let bad = s.next(mut c, 1000)?
+    // The upstream handler ignores Respond's return value and checks
+    // whether the service counts the malformed request as an error.
+    let response = try s.respond(mut c, move bad, ok)
+    if response is .Err(e) && e.kind != .Invalid { fail e.clone() }
+    let m = inspect_control(mut c, mut s, .Stats)?
+    let stats = m.decode_json<ServiceStats>()?
+    default_identity(s, stats.identity)?
+    check(stats.response_type == "io.nats.micro.v1.stats_response" && stats.endpoints.len() == 1 &&
+          !stats.started.is_empty(), "stats envelope")?
+    let endpoint = stats.endpoints[0]
+    check(endpoint.name == name && endpoint.subject == "test.func", "endpoint identity")?
+    check(endpoint.processing_time > 0 && endpoint.average_processing_time > 0, "processing time")?
+    if mode == 1 {
+        let data = decode_json<Map<str, str>>(endpoint.data)?
+        check(data.len() == 1 && data.get_view("key") == .Some("val"), "custom stats")?
+    }
+    check(endpoint.num_requests == 11 && endpoint.num_errors == 1,
+          "expected 11 requests including one reply error, got ${endpoint.num_requests} / ${endpoint.num_errors}")?
+}
+
+// @go micro/test/service.TestServiceStats core
+priv fn service_stats_handler() needs { TestHost } fails { Error } {
+    let failures = ""
+    for i in 0..3 {
+        let result = if i == 1 { provide { StatsData } { try stats_variant(i) } } else { try stats_variant(i) }
+        go_row(mut failures, i, result)
+    }
+    check(failures.is_empty(), failures)?
+}

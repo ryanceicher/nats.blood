@@ -1,0 +1,112 @@
+namespace verify
+
+@derive(Copy)
+priv struct Observed {
+    queries: u64 = 0,
+    stopped: u64 = 0,
+    failures: u64 = 0,
+}
+
+priv layer Observe(state: std.sync.Mutex<Observed>): nats.ServiceHooks {
+    fn stats_data(_s: nats.MicroService, endpoint: nats.EndpointStats) -> Option<std.json.Value> {
+        state.with { mut value => value.queries += 1 }
+        .Some(std.json.Value.from_u64(endpoint.num_requests * 10))
+    }
+    fn failed(_s: nats.MicroService, subject: str, e: nats.Error) {
+        if subject == "work.a" && e.kind == .SlowConsumer && e.sid != 0 {
+            state.with { mut value => value.failures += 1 }
+        }
+    }
+    fn stopped(s: nats.MicroService) {
+        if s.stopped() && s.stats().endpoints[0].num_requests == 2 {
+            state.with { mut value => value.stopped += 1 }
+        }
+    }
+}
+
+priv fn observed_config() -> nats.ServiceConfig {
+    nats.ServiceConfig { name: "Observed", version: "1.0.1" }
+}
+
+priv fn observed_endpoints() -> Vec<nats.EndpointConfig> {
+    [
+        nats.EndpointConfig { name: "limited", subject: "work.a", limits: .Some(nats.PendingLimits { messages: 2 }) },
+        nats.EndpointConfig { name: "normal", subject: "work.b" },
+    ]
+}
+
+priv fn verify_observed_stats(m: nats.Message) fails { nats.Error } {
+    let stats = std.json.decode_bytes<nats.ServiceStats>(m.data.view_of()) catch { _ => fail invalid("bad service stats") }
+    let first = stats.endpoints[0]
+    expect(first.num_requests == 2 && first.num_errors == 1 && first.data == "20", "missing custom stats")?
+    expect(stats.endpoints[1].data == "10", "wrong stats order")?
+}
+
+priv fn direct_service_drain(mut c: nats.Client) needs { nats.Network, nats.EndpointHandler } fails { nats.Error } {
+    let sid = nats.subscribe(mut c, "out")?
+    let srv = nats.add_service(mut c, observed_config())?
+    defer nats.release_service(mut c, move srv)
+    for config in observed_endpoints() { let _ = srv.add_endpoint(mut c, config)? }
+    let subjects = ["work.a", "work.b", "work.a", "work.a"]
+    for i in 0..subjects.len() {
+        let subject = subjects[i]
+        nats.publish_request(mut c, subject, "out", "$i")?
+    }
+    nats.publish_request(mut c, r"$SRV.STATS.Observed", "out", "")?
+    let first = try srv.drain(mut c)
+    expect(first is .Err(nats.Error { kind: .SlowConsumer, .. }) && srv.is_draining(), "missing endpoint overflow")?
+    expect(srv.drain(mut c)? == 3 && srv.drain(mut c)? == 0, "direct service drain count")?
+    for i in 0..3 { expect(nats.next_for(mut c, sid, 500)?.text()? == "$i", "direct drain order")? }
+    verify_observed_stats(nats.next_for(mut c, sid, 500)?)?
+    expect(nats.num_subscriptions(c) == 1 && srv.stopped(), "direct service survived drain")?
+}
+
+priv fn drain_with_bus(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Random, nats.ServiceHooks, nats.EndpointHandler } fails { nats.Error } {
+    let sid = bus.subscribe("out")?
+    let srv = bus.add_service(observed_config())?
+    defer nats.release_shared_service(bus, move srv)
+    for config in observed_endpoints() { let _ = srv.add_endpoint_shared(bus, config)? }
+    let subjects = ["work.a", "work.b", "work.a", "work.a"]
+    for i in 0..subjects.len() {
+        let subject = subjects[i]
+        bus.publish_request(subject, "out", "$i")?
+    }
+    bus.publish_request(r"$SRV.STATS.Observed", "out", "")?
+    let first = try srv.drain_shared(bus)
+    expect(first is .Err(nats.Error { kind: .SlowConsumer, .. }) && srv.is_draining(), "missing shared overflow")?
+    expect(srv.drain_shared(bus)? == 3 && srv.drain_shared(bus)? == 0, "shared service drain count")?
+    for i in 0..3 { expect(bus.next_for(sid, 500)?.text()? == "$i", "shared drain order")? }
+    verify_observed_stats(bus.next_for(sid, 500)?)?
+    expect(bus.snapshot()?.subscriptions == 1 && srv.stopped(), "shared service survived drain")?
+}
+
+priv fn verify_hooks(state: std.sync.Mutex<Observed>) fails { nats.Error } {
+    let observed = state.with { mut value => value }
+    expect(observed.queries == 2 && observed.failures == 1 && observed.stopped == 1, "incorrect service hooks")?
+}
+
+priv fn direct_micro_drain() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let state = std.sync.Mutex.new(Observed {})
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    observe_micro_direct(mut c, state)?
+    verify_hooks(state)?
+}
+
+priv fn observe_micro_direct(mut c: nats.Client, state: std.sync.Mutex<Observed>) needs { nats.Network } fails { nats.Error } {
+    provide { Observe(state), Echo.Live } { direct_service_drain(mut c)? }
+}
+
+priv fn shared_micro_drain(bus: nats.SharedClient) needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    let state = std.sync.Mutex.new(Observed {})
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    observe_micro_shared(bus, state)?
+    verify_hooks(state)?
+}
+
+priv fn observe_micro_shared(bus: nats.SharedClient, state: std.sync.Mutex<Observed>)
+    needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    provide { Observe(state), Echo.Live } { drain_with_bus(bus)? }
+}

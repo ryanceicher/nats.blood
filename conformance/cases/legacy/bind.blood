@@ -1,0 +1,105 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_bind_error(mut c: Client, js: JetStream, key: Consumer, kind: ErrorKind, text: str)
+    needs { Network } fails { Error } {
+    let result = try js.bind_push(mut c, key)
+    match move result {
+        .Ok(sub) => { release_push(mut c, move sub); fail invalid("unexpected push bind success") },
+        .Err(e) => check(e.kind == kind && e.reason.contains(text), "expected $kind $text, got ${e.kind} - ${e.reason}")?,
+    }
+}
+
+priv fn legacy_clear_binding(mut c: Client, js: JetStream, mut sub: PushSubscription) needs { Network } fails { Error } {
+    sub.stop(mut c)
+    let end = deadline_ms(1000)
+    while js.consumer_info(mut c, sub.consumer)?.push_bound {
+        if std.sys.Clock.now() >= end { fail invalid("consumer still bound after stop") }
+        wait_ms(15)?
+    }
+}
+
+priv fn legacy_queue_error(mut c: Client, js: JetStream, durable: str, group: str, reason: str)
+    needs { Network } fails { Error } {
+    let cfg = ConsumerConfig { durable_name: durable.clone(), filter_subject: "foo", deliver_group: group.clone() }
+    let err = push_rejection(mut c, js, "foo", cfg)?
+    check(err.reason.contains(reason), "expected $reason, got ${err.reason}")?
+}
+
+priv fn legacy_second_member(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let sub = js.managed_push(mut c, "foo", ConsumerConfig {
+        filter_subject: "foo", durable_name: "wq3", deliver_group: "wq3",
+    })?
+    defer release_push(mut c, move sub)
+    for _ in 0..25 {
+        let m = sub.next(mut c, 1000)?
+        m.double_ack(mut c, 1000)?
+    }
+    let ci = js.consumer_info(mut c, sub.consumer)?
+    let other = js.bind_push(mut c, ci.consumer())?
+    defer release_push(mut c, move other)
+    for _ in 0..100 { let _ = js.publish(mut c, "foo", "new")? }
+    let _ = other.next(mut c, 1000)?
+}
+
+priv fn bind_config_failure(settings: [SubscriptionOption], expected: str) fails { Error } {
+    let .Err(e) = try SubscriptionPlan.new(settings) else { fail invalid("unexpected binding option success") }
+    check(e == invalid(expected), "expected $expected, got ${e.reason}")?
+}
+
+// @go test/js.TestJetStreamBindConsumer reject-js
+priv fn legacy_bind_consumer() needs { TestHost } fails { Error } {
+    type_rejected("null_stream_config", "type_mismatch")?
+    type_rejected("duplicate_consumer_name", "argument_arity_mismatch")?
+    type_rejected("duplicate_stream_name", "argument_arity_mismatch")?
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    provide { JetStream.Access(js) } {
+        want_error(try JetStreamManager.create_stream(mut c, .None), .Invalid)?
+    }
+    let si = js.create_stream(mut c, StreamConfig { name: "foo" })?
+    check(si.config.name == "foo", "stream name")?
+    for _ in 0..25 { let _ = js.publish(mut c, "foo", "hi")? }
+    let errors = ""
+    let push = port_consumer("foo", "push")
+    let pull = port_consumer("foo", "pull")
+    bind_config_failure([.Bind(port_consumer("", ""))], "stream name is required")?
+    bind_config_failure([.Bind(port_consumer("foo", ""))], "consumer name is required")?
+    bind_config_failure([.Durable("push2"), .Bind(push.clone())], "duplicate consumer names (push2 and push)")?
+    bind_config_failure([.Stream("foo"), .Bind(port_consumer("foo2", "push"))], "duplicate stream name (foo and foo2)")?
+    let required = SubscriptionPlan.new([.Subject("foo"), .Durable("pull"), .Bind(pull.clone())])?
+    expect_missing(try required.pull(js, mut c))?
+    for name in ["", "foo"] {
+        test_issues(mut errors, "empty name", try legacy_bind_error(mut c, js, port_consumer(name, ""), .Invalid, "empty"))
+    }
+    test_issues(mut errors, "missing push", try legacy_bind_error(mut c, js, push, .NotFound, "consumer"))
+    test_issues(mut errors, "missing pull", try expect_missing(try js.pull_consumer(mut c, pull)))
+    let delivery = inbox(mut c)
+    let _ = js.create_consumer(mut c, "foo", ConsumerConfig { durable_name: "push", deliver_subject: delivery })?
+    let first = js.bind_push(mut c, push)?
+    defer release_push(mut c, move first)
+    legacy_clear_binding(mut c, js, mut first)?
+    let same = SubscriptionPlan.new([.Subject("foo"), .Stream("foo"), .Bind(push.clone())])?
+    let second = same.push(js, mut c)?
+    defer release_push(mut c, move second)
+    test_issues(mut errors, "second bind", try legacy_bind_error(mut c, js, push, .Conflict, "already bound"))
+    test_issues(mut errors, "queue on individual", try legacy_queue_error(mut c, js, "push", "wq", "without a deliver group"))
+    legacy_clear_binding(mut c, js, mut second)?
+    let queue = js.managed_push(mut c, "foo", ConsumerConfig { filter_subject: "foo", durable_name: "qpush", deliver_group: "wq1" })?
+    defer release_push(mut c, move queue)
+    test_issues(mut errors, "individual on queue", try legacy_queue_error(mut c, js, "qpush", "", "with a deliver group"))
+    test_issues(mut errors, "wrong group", try legacy_queue_error(mut c, js, "qpush", "wq2", "cannot create a queue subscription"))
+    let _ = js.create_consumer(mut c, "foo", ConsumerConfig { durable_name: "pull" })?
+    let borrowed = required.pull(js, mut c)?
+    check(borrowed.key == pull, "bound wrong pull consumer")?
+    let _ = js.pull_consumer(mut c, pull)?
+    test_issues(mut errors, "pull on push", try want_error(try js.pull_consumer(mut c, push), .Invalid))
+    test_issues(mut errors, "push on pull", try legacy_bind_error(mut c, js, pull, .Invalid, "pull"))
+    let sub = js.managed_push(mut c, "foo", ConsumerConfig { filter_subject: "foo" })?
+    defer release_push(mut c, move sub)
+    let ci = js.consumer_info(mut c, sub.consumer)?
+    test_issues(mut errors, "ephemeral", try legacy_bind_error(mut c, js, ci.consumer(), .Conflict, "already bound"))
+    test_issues(mut errors, "second member", try legacy_second_member(mut c, js))
+    check(errors.is_empty(), errors)?
+}

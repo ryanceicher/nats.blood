@@ -1,0 +1,238 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn ephemeral_pull(mut c: Client, s: Stream, name: str) -> PullConsumer needs { Network } fails { Error } {
+    s.js.bind_pull(s.create_or_update_consumer(mut c, ConsumerConfig { name: name.clone() })?)?
+}
+
+priv fn check_pull_data(batch: MessageBatch, count: u64) fails { Error } {
+    batch.check()?
+    check(batch.messages.len() == count, "expected $count, got ${batch.messages.len()}")?
+    for i in 0..count { check(batch.messages[i].text()? == "m${i + 1}", "order at $i")? }
+}
+
+priv fn late_pull_publish(o: Options, delay: u64) needs { Network } fails { Error } {
+    wait_ms(delay)?
+    let c = connect_with(o)?
+    defer close(move c)
+    push_five(mut c, JetStream {})?
+}
+
+priv fn late_delete(o: Options, key: Consumer, delay: u64) needs { Network } fails { Error } {
+    wait_ms(delay)?
+    let c = connect_with(o)?
+    defer close(move c)
+    let js = JetStream {}
+    js.delete_consumer(mut c, key)?
+}
+
+priv fn fetch_one_by_one(mut c: Client, mut p: PullConsumer) needs { TestHost } fails { Error } {
+    let o = opts()?
+    scope {
+        let publisher = fork { late_pull_publish(o, 10)? }
+        let observed = try {
+            let end = deadline_ms(5000)
+            for i in 1..=5 {
+                let batch = p.fetch(mut c, FetchOptions { wait_ms: remaining_ms(end)? })?
+                batch.check()?
+                check(batch.messages.len() == 1 && batch.messages[0].text()? == "m$i", "fetch 1 at $i")?
+            }
+        }
+        let result = std.tasks.Task.join(move publisher)
+        joined(move result)?
+        joined(move observed)?
+    }
+}
+
+priv fn pull_delete_during(mut c: Client, p: PullConsumer) needs { Network } fails { Error } {
+    push_five(mut c, p.js)?
+    let f = p.js.start_fetch(mut c, p.key, FetchOptions { batch: 10 })?
+    defer release_fetch(mut c, move f)
+    wait_ms(100)?
+    p.js.delete_consumer(mut c, p.key)?
+    for i in 1..=5 {
+        let .Some(m) = f.next(mut c)? else { fail invalid("deleted consumer lost m$i") }
+        check(m.text()? == "m$i", "fetch deletion order")?
+    }
+    want_error(try f.next(mut c), .Deleted)?
+}
+
+priv fn pull_no_wait(mut c: Client, p: PullConsumer, have: bool) needs { Network } fails { Error } {
+    if have { push_five(mut c, p.js)?; wait_ms(50)? }
+    let options = FetchOptions { batch: if have { 10 } else { 5 }, no_wait: true }
+    let f = p.js.start_fetch(mut c, p.key, options)?
+    defer release_fetch(mut c, move f)
+    wait_ms(100)?
+    push_five(mut c, p.js)?
+    let n = 0u64
+    while f.next(mut c)?.is_some() { n += 1 }
+    check(n == (if have { 5 } else { 0 }), "late data included in no-wait batch ($n)")?
+}
+
+priv fn pull_invalid_heartbeat(mut c: Client, mut p: PullConsumer, by_bytes: bool) needs { TestHost } fails { Error } {
+    let request = FetchOptions { batch: if by_bytes { 1000000 } else { 5 }, max_bytes: if by_bytes { 5 } else { 0 },
+                                 wait_ms: 30000, heartbeat_ms: .Some(20000) }
+    want_error(try p.fetch(mut c, request), .Invalid)?
+    request.wait_ms = 3000
+    request.heartbeat_ms = .Some(2000)
+    want_error(try p.fetch(mut c, request), .Invalid)?
+    type_rejected("negative_heartbeat", "type_mismatch")?
+    let limit = if by_bytes { FetchLimit.Bytes(5) } else { FetchLimit.Messages(5) }
+    want_error(try p.fetch_with(mut c, limit, FetchParameters { heartbeat_ms: .Some(-2000) }), .Invalid)?
+}
+
+priv fn deleted_fetch(mut c: Client, mut p: PullConsumer, by_bytes: bool) needs { Network } fails { Error } {
+    if !by_bytes { push_five(mut c, p.js)?; check_pull_data(p.fetch(mut c, FetchOptions { batch: 5 })?, 5)? }
+    let start = deadline_ms(1000)
+    let empty = if by_bytes { p.fetch_bytes(mut c, 5, 200)? } else { p.fetch(mut c, FetchOptions { batch: 5, wait_ms: 200 })? }
+    check_pull_data(empty, 0)?
+    check(std.sys.Clock.now() <= start, "server expiry exceeded 1s")?
+    p.js.delete_consumer(mut c, p.key)?
+    let end = deadline_ms(1000)
+    let result = if by_bytes { try p.fetch_bytes(mut c, 5, 5000) } else { try p.fetch(mut c, FetchOptions { batch: 5 }) }
+    want_error(result, .NoResponders)?
+    check(std.sys.Clock.now() <= end, "deletion not noticed promptly")?
+}
+
+priv fn pull_context(mut c: Client, mut p: PullConsumer) needs { TestHost } fails { Error } {
+    let expiry = deadline_ms(1000)
+    let data = p.fetch_with(mut c, .Messages(1), FetchParameters { context: .Some(.Until(expiry)) })?
+    check_pull_data(data, 0)?
+    check(std.sys.Clock.now() <= expiry, "pull did not expire before deadline")?
+    scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork { let _ = token.wait_timeout(50000000); token.cancel() }
+        let received = try p.fetch_with(mut c, .Messages(1), FetchParameters { context: .Some(.Scoped) })
+        std.tasks.Task.join_ok(move cancel)
+        want_error(received, .Cancelled)?
+    }
+    type_rejected("pull_context_and_timeout", "argument_arity_mismatch")?
+    let conflict = FetchParameters { context: .Some(RequestContext.after_ms(1000)), max_wait_ns: .Some(1000000000) }
+    want_error(try p.fetch_with(mut c, .Messages(1), conflict), .Invalid)?
+    want_error(try p.fetch_with(mut c, .Messages(1), FetchParameters { context: .Some(.Until(0)) }), .Invalid)?
+    want_error(try p.fetch(mut c, FetchOptions { wait_ms: 0 }), .Invalid)?
+}
+
+priv fn fetch_limits(mut c: Client, mut p: PullConsumer, batch: u64, bytes: u64) needs { Network } fails { Error } {
+    let payload = [0u8; 1000]
+    for _ in 0..5 { let _ = p.js.publish(mut c, "FOO.123", payload)? }
+    let page = p.fetch(mut c, FetchOptions { batch, max_bytes: bytes, wait_ms: 1000 })?
+    page.check()?
+    check(page.messages.len() == 2, "expected 2 messages, got ${page.messages.len()}")?
+}
+
+priv fn fetch_count_case(i: u64, cluster: bool) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    if cluster { await_cluster_api(mut c)? }
+    let js = JetStream {}
+    let name = if cluster { "cluster" } else { "foo" }
+    let _ = js.create_stream(mut c, StreamConfig { name: name.clone(), subjects: ["FOO.*"], num_replicas: 1 })?
+    defer { let _ = try js.delete_stream(mut c, name) }
+    let s = js.stream(mut c, name)?
+    let p = ephemeral_pull(mut c, s, if i == 6 || i == 7 { "con" } else { "" })?
+    match i {
+        0 => { push_five(mut c, js)?; check_pull_data(p.fetch(mut c, FetchOptions { batch: 5 })?, 5)? },
+        1 => pull_delete_during(mut c, p)?,
+        2 => fetch_one_by_one(mut c, mut p)?,
+        3 => pull_no_wait(mut c, p, false)?,
+        4 => pull_no_wait(mut c, p, true)?,
+        5 => check_pull_data(p.fetch(mut c, FetchOptions { batch: 5, wait_ms: 50 })?, 0)?,
+        6 => fetch_limits(mut c, mut p, 5, 2500)?,
+        7 => fetch_limits(mut c, mut p, 2, 10000)?,
+        8 => {
+            want_error(try p.fetch_bytes(mut c, 0, 5000), .Invalid)?
+            want_error(try p.fetch_with(mut c, .Messages(5), FetchParameters { max_bytes: .Some(0) }), .Invalid)?
+        },
+        9 => {
+            type_rejected("negative_pull_wait", "type_mismatch")?
+            want_error(try p.fetch_with(mut c, .Messages(5), FetchParameters { max_wait_ns: .Some(-50000000) }), .Invalid)?
+        },
+        10 => deleted_fetch(mut c, mut p, false)?,
+        11 => pull_invalid_heartbeat(mut c, mut p, false)?,
+        _ => pull_context(mut c, mut p)?,
+    }
+}
+
+// @go jetstream/test/pull.TestPullConsumerFetch reject-js
+priv fn js_pull_fetch() needs { TestHost } fails { Error } {
+    let issues = ""
+    for i in 0..13 {
+        let result = try fetch_count_case(i, false)
+        go_row(mut issues, i, result)
+    }
+    check(issues.is_empty(), issues)?
+}
+
+// @go jetstream/test/pull.TestPullConsumerFetch_WithCluster js-cluster
+priv fn js_pull_fetch_cluster() needs { TestHost } fails { Error } {
+    let errors = ""
+    go_row(mut errors, 0, try fetch_count_case(0, true))
+    go_row(mut errors, 1, try fetch_count_case(3, true))
+    check(errors.is_empty(), errors)?
+}
+
+priv fn fetch_bytes_case(i: u64) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    let p = ephemeral_pull(mut c, s, if i < 4 { "con" } else { "" })?
+    if i == 4 { deleted_fetch(mut c, mut p, true)?; return }
+    if i == 5 { pull_invalid_heartbeat(mut c, mut p, true)?; return }
+    if i == 6 {
+        type_rejected("fetch_bytes_twice", "argument_arity_mismatch")?
+        want_error(try p.fetch_with(mut c, .Bytes(5), FetchParameters { max_bytes: .Some(10) }), .Invalid)?
+        return
+    }
+    let data = [0u8; 10]
+    let limit = if i == 2 { 30u64 } else { 1000u64 }
+    if i <= 1 {
+        let _ = p.js.publish(mut c, "FOO.123", data)?
+        let sample = fetch_one(mut c, p)?
+        sample.ack(mut c)?
+        let size = sample.subject.len() + sample.reply.len() + sample.data.len()
+        check(size != 0, "delivery size")?
+        limit = 5 * size - i
+    }
+    for _ in 0..5 { let _ = p.js.publish(mut c, "FOO.123", data)? }
+    let batch = p.fetch_bytes(mut c, limit, if i == 3 { 50 } else { 5000 })?
+    batch.check()?
+    let expected = [5u64, 4, 0, 5]
+    check(batch.messages.len() == expected[i], "got ${batch.messages.len()} with $limit bytes")?
+    for m in move batch.messages { m.ack(mut c)? }
+}
+
+// @go jetstream/test/pull.TestPullConsumerFetchBytes reject-js
+priv fn js_fetch_bytes() needs { TestHost } fails { Error } {
+    let errors = ""
+    for i in 0..7 { go_row(mut errors, i, try fetch_bytes_case(i)) }
+    check(errors.is_empty(), errors)?
+}
+
+// @go jetstream/test/pull.TestPullConsumerNext reject-js
+priv fn js_single_pull() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let p = ephemeral_pull(mut c, s, "")?
+    push_five(mut c, s.js)?
+    for i in 1..=5 { check(p.next_msg(mut c, 5000)?.text()? == "m$i", "next $i")? }
+    row_ok(0)
+    let errors = ""
+    go_row(mut errors, 2, try want_error(try p.next_msg(mut c, 50), .Timeout))
+    let o = opts()?
+    let key = p.key.clone()
+    scope {
+        let task = fork { late_delete(o, key, 100)? }
+        let received = try p.next_msg(mut c, 5000)
+        let deleted = std.tasks.Task.join(move task)
+        joined(move deleted)?
+        go_row(mut errors, 1, try want_error(received, .Deleted))
+    }
+    go_row(mut errors, 3, try {
+        type_rejected("single_max_bytes", "argument_arity_mismatch")?
+        want_error(try p.fetch_with(mut c, .One, FetchParameters { max_bytes: .Some(1024) }), .Invalid)?
+    })
+    check(errors.is_empty(), errors)?
+}

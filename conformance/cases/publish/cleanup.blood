@@ -1,0 +1,127 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn cleanup_resolved(bus: SharedClient, race: bool) needs { TestHost } fails { Error } {
+    let js = JetStream {}
+    let q = js.publish_queue()?
+    defer release_publish_queue(move q)
+    let before = bus.snapshot()?.subscriptions
+    let f = q.publish("FOO", "hello")?
+    defer release_pub_ack(move f)
+    scope {
+        let worker = fork { q.run(bus)? }
+        let attempt = try {
+            let _ = f.wait_ack(5000)?
+            check(bus.snapshot()?.subscriptions == before + 1, "expected one new subscription")?
+            if race {
+                scope {
+                    let cleanup = fork { q.stop() }
+                    let reconnect = try { wait_ms(50)?; bus.force_reconnect(5000)? }
+                    std.tasks.Task.join_ok(move cleanup)
+                    joined(move reconnect)?
+                }
+            }
+        }
+        q.stop()
+        let outcome = std.tasks.Task.join(move worker)
+        joined(move attempt)?
+        joined(move outcome)?
+    }
+    check(bus.snapshot()?.subscriptions == before && q.finished(), "cleanup left an inbox")?
+}
+
+priv fn cleanup_unanswered(bus: SharedClient) needs { TestHost } fails { Error } {
+    let before = bus.snapshot()?.subscriptions
+    let q = JetStream { ack_timeout_ms: .Some(0) }.publish_queue()?
+    defer release_publish_queue(move q)
+    let futures: Vec<PubAckFuture> = []
+    defer std.Vec.drain_with(move futures) { move f => release_pub_ack(move f) }
+    for _ in 0..10 { futures.push(q.publish("FOO", "hello")?) }
+    let log = with_observer(bus, q, false) { try {
+        check(!q.done.wait_cancel(.Some(200000000)) && q.pending() == 10, "unexpected early completion")?
+        check(bus.snapshot()?.subscriptions == before + 1, "missing subscription")?
+        q.stop()
+        q.drain(5000)?
+    } }?
+    check(bus.snapshot()?.subscriptions == before, "leaked subscription after cleanup")?
+    check(log.len() == 10, "expected 10 error callbacks")?
+    for f in mut futures { want_error(try f.wait_ack(200), .Cancelled)? }
+    for row in log { want_error(row.value, .Cancelled)? }
+}
+
+priv fn cleanup_publisher_cases(bus: SharedClient) needs { TestHost } fails { Error } {
+    let js = SharedJetStream {}
+    provide { Messaging.Shared(bus) } {
+        let _ = js.create_stream(stream_spec("TEST", "FOO"))?
+        let issues = ""
+        go_row(mut issues, 0, try cleanup_resolved(bus, false))
+        if legacy_test() { go_row(mut issues, 2, try cleanup_resolved(bus, true)) }
+        js.delete_stream("TEST")?
+        let _ = js.create_stream(StreamConfig { name: "TEST", subjects: ["FOO"], no_ack: true })?
+        go_row(mut issues, 1, try cleanup_unanswered(bus))
+        check(issues.is_empty(), issues)?
+    }
+}
+
+// @go jetstream/test/jetstream.TestJetStreamCleanupPublisher js
+// @go test/js.TestJetStreamCleanupPublisher js
+priv fn js_cleanup_publisher() needs { TestHost } fails { Error } {
+    with_shared(quick_options()?, SharedOptions {}) { bus => cleanup_publisher_cases(bus)? }?
+}
+
+priv fn retry_from_observer(bus: SharedClient, q: PublishQueue, created: std.sync.WaitFlag, retrying: std.sync.WaitFlag,
+                            completed: std.sync.Atomic<u64>) needs { std.sys.Clock } fails { Error } {
+    let error = ""
+    let retries = 0u64
+    q.run_with(bus) { r =>
+        if r.result.is_ok() { let _ = completed.fetch_add(1, .AcqRel) } else {
+            retrying.notify_all()
+            if !created.wait_cancel(.Some(5000000000)) { error = "timed out waiting for stream" }
+            else if r.message() is .Some(m) && retries < 10 {
+                retries += 1
+                let submission = try q.publish_msg(move m)
+                match move submission {
+                    .Ok(next) => release_pub_ack(move next),
+                    .Err(e) => error = e.reason,
+                }
+            } else { error = "missing message or repeated error" }
+        }
+    }?
+    check(error.is_empty() && retries > 0, "retry did not succeed - $error")?
+}
+
+priv fn observer_retries(bus: SharedClient) needs { TestHost } fails { Error } {
+    let q = JetStream { publish_retries: 0, retain_published: true }.publish_queue()?
+    defer release_publish_queue(move q)
+    let created = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move created)
+    let retrying = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move retrying)
+    let n = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move n) }
+    for _ in 0..10 { release_pub_ack(q.publish("FOO.A", "hello")?) }
+    scope {
+        let driver = fork { retry_from_observer(bus, q, created, retrying, n)? }
+        let result = try {
+            check(retrying.wait_cancel(.Some(5000000000)), "error callback not invoked")?
+            provide { Messaging.Shared(bus) } {
+                let js = SharedJetStream {}
+                let _ = js.create_stream(stream_spec("foo", "FOO.*"))?
+                created.notify_all()
+                expect_count(n, 10, 5000)?
+                check(js.stream_info("foo")?.state.messages == 10, "retry lost a publication")?
+            }
+        }
+        created.notify_all()
+        if result.is_err() { q.stop() } else { q.close() }
+        let r = std.tasks.Task.join(move driver)
+        joined(move r)?
+        joined(move result)?
+    }
+}
+
+// @go jetstream/test/publish.TestPublishAsyncRetryInErrHandler js
+// @go test/js.TestPublishAsyncRetryInErrHandler js
+priv fn js_retry_error_callback() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => observer_retries(bus)? }?
+}

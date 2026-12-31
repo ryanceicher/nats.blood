@@ -1,0 +1,103 @@
+namespace natscli
+
+priv fn env_number(key: str, fallback: u64) -> u64 needs { std.sys.Env } fails { nats.Error } {
+    let .Some(value) = std.sys.Env.var(key) else { return fallback }
+    number(value) catch { _ => fail invalid("invalid number for $key") }
+}
+
+// A misspelled TLS switch must fail before the first connection.
+priv fn flag(key: str) -> Option<bool> needs { std.sys.Env } fails { nats.Error } {
+    let .Some(s) = std.sys.Env.var(key) else { return .None }
+    match std.text.ascii_lower_str(s.trim()) {
+        "1" | "true" => .Some(true),
+        "0" | "false" => .Some(false),
+        _ => fail invalid("invalid boolean for $key (expected 0, 1, false or true)"),
+    }
+}
+
+priv fn enabled(key: str) -> bool needs { std.sys.Env } fails { nats.Error } {
+    flag(key)? ?? false
+}
+
+priv fn ws_headers() -> nats.Headers needs { std.sys.Env } fails { nats.Error } {
+    let h = nats.Headers {}
+    let .Some(raw) = std.sys.Env.var("NATS_WS_HEADERS") else { return h }
+    let fields: Map<str, str> = std.json.decode(raw) catch { _ => fail invalid("expected JSON header object") }
+    for key in fields.keys_view() {
+        h.add(key, fields.get(key) ?? "")?
+    }
+    h
+}
+
+priv fn ca_files() -> Vec<str> needs { std.sys.Env } fails { nats.Error } {
+    let .Some(raw) = std.sys.Env.var("NATS_CA_FILES") else { return [] }
+    std.json.decode<Vec<str>>(raw) catch { _ => fail invalid("expected a JSON array of CA paths") }
+}
+
+priv fn cli_options() -> nats.Options needs { std.sys.Env } fails { nats.Error } {
+    let url = std.sys.Env.var("NATS_ADDR") ?? (std.sys.Env.var("NATS_URL") ?? nats.DEFAULT_URL)
+    let creds = nats.expand_credential_path(std.sys.Env.var("NATS_CREDS") ?? "")?
+    let key = nats.expand_credential_path(std.sys.Env.var("NATS_NKEY") ?? "")?
+    let token_file = nats.expand_credential_path(std.sys.Env.var("NATS_TOKEN_FILE") ?? "")?
+    if !token_file.is_empty() && (!creds.is_empty() || !key.is_empty()) {
+        fail invalid("choose a token file or NKey credentials")
+    }
+    let identity: nats.Identity = if !creds.is_empty() && !key.is_empty() {
+        .Files { jwt: creds, seed: key }
+    } else if !creds.is_empty() { .Credentials(creds) }
+    else if !key.is_empty() { .SeedFile(key) }
+    else if !token_file.is_empty() { .TokenFile(token_file) }
+    else { .None }
+    nats.Options {
+        identity,
+        multipath: flag("NATS_MPTCP")?,
+        servers: [url],
+        name: std.sys.Env.var("NATS_NAME") ?? "blood-nats",
+        user: std.sys.Env.var("NATS_USER") ?? "",
+        password: std.sys.Env.var("NATS_PASSWORD") ?? "",
+        token: std.sys.Env.var("NATS_TOKEN") ?? "",
+        websocket: nats.WebSocketOptions {
+            headers: ws_headers()?,
+            proxy_path: std.sys.Env.var("NATS_WS_PATH") ?? "",
+            compression: enabled("NATS_WS_COMPRESSION")?,
+        },
+        tls: nats.TlsOptions {
+            enabled: enabled("NATS_TLS")?,
+            handshake_first: enabled("NATS_TLS_FIRST")?,
+            ca_file: std.sys.Env.var("NATS_CA_FILE") ?? "",
+            ca_files: ca_files()?,
+            require_tls13: enabled("NATS_TLS_13")?,
+            cert_file: std.sys.Env.var("NATS_CERT_FILE") ?? "",
+            key_file: std.sys.Env.var("NATS_KEY_FILE") ?? "",
+            server_name: std.sys.Env.var("NATS_TLS_NAME") ?? "",
+        },
+        permission_err_on_subscribe: true,
+        pedantic: enabled("NATS_PEDANTIC")?,
+        verbose: enabled("NATS_VERBOSE")?,
+        legacy_requests: enabled("NATS_LEGACY_REQUESTS")?,
+        no_echo: enabled("NATS_NO_ECHO")?,
+        inbox_prefix: std.sys.Env.var("NATS_INBOX_PREFIX") ?? "_INBOX",
+        timeout_ms: env_number("NATS_TIMEOUT_MS", 5000)?,
+        connect_timeout_ms: env_number("NATS_CONNECT_TIMEOUT_MS", 2000)?,
+        write_timeout_ms: env_number("NATS_WRITE_TIMEOUT_MS", 5000)?,
+        ping_interval_ms: env_number("NATS_PING_INTERVAL_MS", 120000)?,
+        max_pings: std.num.parse_i64(std.sys.Env.var("NATS_MAX_PINGS") ?? "2") catch {
+            _ => fail invalid("invalid number for NATS_MAX_PINGS"),
+        },
+        write_buffer: env_number("NATS_WRITE_BUFFER", 32768)?,
+        read_buffer: env_number("NATS_READ_BUFFER", 65536)?,
+        max_payload: env_number("NATS_MAX_PAYLOAD", 67108864)?,
+        pending_messages: env_number("NATS_PENDING_MESSAGES", 65536)?,
+        pending_bytes: env_number("NATS_PENDING_BYTES", 67108864)?,
+        max_pending_memory: env_number("NATS_MAX_PENDING_MEMORY", 268435456)?,
+        max_reconnect: env_number("NATS_MAX_RECONNECT", 0)?,
+        reconnect_buffer: env_number("NATS_RECONNECT_BUFFER", 8388608)?,
+        reconnect_wait_ms: env_number("NATS_RECONNECT_WAIT_MS", 2000)?,
+        reconnect_jitter_ms: env_number("NATS_RECONNECT_JITTER_MS", 100)?,
+        reconnect_tls_jitter_ms: env_number("NATS_RECONNECT_TLS_JITTER_MS", 1000)?,
+        retry_on_failed_connect: enabled("NATS_RETRY_ON_FAILED_CONNECT")?,
+        ignore_discovered: enabled("NATS_IGNORE_DISCOVERED")?,
+        ignore_auth_error_abort: enabled("NATS_IGNORE_AUTH_ERROR_ABORT")?,
+        randomize: !enabled("NATS_NO_RANDOMIZE")?,
+    }
+}

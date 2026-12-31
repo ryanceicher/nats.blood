@@ -1,0 +1,34 @@
+namespace nats
+
+pub fn SharedClient.subscribe_with(bus: SharedClient, opts: SubscriptionOptions)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    let .Sid(sid) = call_driver(bus, .Subscribe(opts.clone()), bus.timeout_ms)? else { fail driver_closed() }
+    sid
+}
+
+pub fn SharedClient.subscription_info(bus: SharedClient, sid: u64)
+    -> SubscriptionInfo needs { std.sys.Clock } fails { Error } {
+    let .SubInfo(info) = call_driver(bus, .SubInfo(sid), bus.timeout_ms)? else { fail driver_closed() }
+    info.take()
+}
+
+priv fn retire_scoped(bus: SharedClient, sid: u64) {
+    if bus.is_closed() { return }
+    bus.releases.with { mut queued => queued.pending.push(.Core(sid)) }
+    bus.retiring.store(true, .Release)
+    notify_driver(bus)
+}
+
+/// Wait for the server, run the callback and retire its subscription.
+/// Cleanup after cancellation bypasses the bounded command queue.
+@inline
+pub fn SharedClient.with_subscription<R>(bus: SharedClient, opts: SubscriptionOptions, body: u64 -> R fails E)
+    -> R needs { std.sys.Clock } fails { Error, E } {
+    let sid = bus.subscribe_with(opts)?
+    errdefer retire_scoped(bus, sid)
+    bus.flush()?
+    if bus.subscription_stats(sid)?.denied { fail denied_error() }
+    let value = body(sid)?
+    if (try bus.unsubscribe(sid)) is .Err(e) && e.kind != .NoSubscription { fail e }
+    value
+}

@@ -1,0 +1,70 @@
+namespace natscli
+
+priv const TOPIC: str = "bench.loop"
+
+@inline
+priv fn verify_delivery(msg: nats.Message, sid: u64, data: std.bytes.Bytes, i: u64) fails { nats.Error } {
+    if msg.sid != sid || msg.subject != TOPIC || !std.bytes.eq(msg.data.view_of(), data.view_of()) {
+        fail nats.Error { reason: "invalid delivery at sequence $i" }
+    }
+}
+
+// Reuse one payload. The sequence prefix detects stale, dropped or reordered deliveries.
+priv fn exchange(mut c: nats.Client, sid: u64, mut data: std.bytes.Bytes, first: u64, count: u64, reuse: bool, mut msg: nats.Message)
+    needs { nats.Network } fails { nats.Error } {
+    if sid == 0 {
+        data.put_u64_le(0, first)
+        let response = nats.request(mut c, "bench.echo", data.view_of(), 5000)?
+        if !std.bytes.eq(response.data.view_of(), data.view_of()) {
+            fail invalid("request response mismatch")
+        }
+        return
+    }
+    for i in first..first + count {
+        data.put_u64_le(0, i)
+        nats.publish(mut c, TOPIC, data.view_of())?
+    }
+    for i in first..first + count {
+        data.put_u64_le(0, i)
+        if reuse {
+            nats.next_into(mut c, mut msg)?
+            verify_delivery(msg, sid, data, i)?
+        } else {
+            let owned = nats.next(mut c)?
+            verify_delivery(owned, sid, data, i)?
+        }
+    }
+}
+
+priv fn benchmark(mut c: nats.Client, total: u64, size: u64, batch: u64, mode: str)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let rpc = mode == "rpcbench"
+    let reuse = mode == "bench-into"
+    let sid = if rpc { 0u64 } else { nats.subscribe(mut c, TOPIC)? }
+    nats.flush(mut c)?
+    let data = std.bytes.Bytes.new()
+    data.resize(size, 120)
+    let msg = nats.Message.empty()
+    let warm = std.num.min(1024, 1048576 / size) / batch + 1
+    for i in 0..warm { exchange(mut c, sid, mut data, total + i * batch, batch, reuse, mut msg)? }
+    let samples: Vec<u64> = []
+    if batch == 1 { samples.reserve(total) }
+    let done: u64 = 0
+    let start = std.perf.now_ns()
+    while done < total {
+        let n = std.num.min(batch, total - done)
+        let before = if batch == 1 { std.perf.now_ns() } else { 0 }
+        exchange(mut c, sid, mut data, done, n, reuse, mut msg)?
+        if batch == 1 { samples.push(std.perf.now_ns() - before) }
+        done += n
+    }
+    let elapsed = std.perf.now_ns() - start
+    let p50: u64 = 0
+    let p99: u64 = 0
+    if batch == 1 {
+        samples.sort()
+        p50 = samples[(total - 1) / 2]
+        p99 = samples[(total * 99 - 1) / 100]
+    }
+    std.sys.Stdio.write_out("$done $elapsed $p50 $p99\n")?
+}

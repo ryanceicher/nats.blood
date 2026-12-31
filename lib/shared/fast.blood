@@ -1,0 +1,118 @@
+namespace nats
+
+/// A single fast-ingest batch bound to one connection generation.
+/// Release this handle even after an error. Release cannot roll back data.
+pub linear struct SharedFastBatch {
+    priv state: FastState,
+}
+
+pub fn SharedFastBatch.id(b: SharedFastBatch) -> str { b.state.id.clone() }
+pub fn SharedFastBatch.status(b: SharedFastBatch) -> FastStatus { b.state.status.clone() }
+
+/// Inspect the target stream first. An old server treating these messages
+/// as ordinary publishes could otherwise store data before signaling failure.
+pub fn SharedJetStream.begin_fast(js: SharedJetStream, stream: str, options: FastOptions) -> SharedFastBatch
+    needs { Inboxes, Messaging, std.sys.Random } fails { Error } {
+    let cfg = js.stream_info(stream)?.config
+    check_fast_config(cfg, options)?
+    let id = random_id()?
+    let base = "${Inboxes.new_subject()?}.$id"
+    let box = Inboxes.fast_window(base, fast_capacity(options))?
+    SharedFastBatch { state: fast_state(js.context, move cfg, options, move id, base, box) }
+}
+
+priv fn SharedFastBatch.exchange(mut b: SharedFastBatch, subject: str, data: [u8], headers: Headers, action: FastAction)
+    -> Option<PubAck> needs { Inboxes, std.sys.Clock } fails { Error } {
+    fast_exchange(mut b.state, subject, headers, action) { state, step =>
+        try {
+            let box = state.inbox
+            match step {
+                .Read(until) => .Some(Inboxes.next_before(box, until)?),
+                .Ping(reply) => {
+                    Inboxes.send_on(box, state.last_subject, reply, Headers {}, "")?
+                    .None
+                },
+                .Send(reply) => {
+                    let dest = if action == .End { state.last_subject } else { subject }
+                    Inboxes.send_on(box, dest, reply, headers, data)?
+                    .None
+                },
+            }
+        }
+    }?
+}
+
+pub fn SharedFastBatch.append(mut b: SharedFastBatch, subject: str, data: [u8])
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    let _ = b.exchange(subject, data, Headers {}, .Append)?
+}
+
+pub fn SharedFastBatch.append_with(mut b: SharedFastBatch, subject: str, data: [u8], opts: PublishOptions)
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    let _ = b.exchange(subject, data, batch_headers(opts)?, .Append)?
+}
+
+/// Refresh an active batch and request the latest flow interval.
+/// A ping does not acknowledge messages past the latest completed interval.
+pub fn SharedFastBatch.ping(mut b: SharedFastBatch) needs { Inboxes, std.sys.Clock } fails { Error } {
+    let _ = b.exchange("", "", Headers {}, .Ping)?
+}
+
+pub fn SharedFastBatch.commit(mut b: SharedFastBatch) -> FastResult needs { Inboxes, std.sys.Clock } fails { Error } {
+    let result = b.exchange("", "", Headers {}, .End)?
+    fast_finish(b.state, move result)?
+}
+
+pub fn SharedFastBatch.commit_with(mut b: SharedFastBatch, subject: str, data: [u8], opts: PublishOptions)
+    -> FastResult needs { Inboxes, std.sys.Clock } fails { Error } {
+    let result = b.exchange(subject, data, batch_headers(opts)?, .Commit)?
+    fast_finish(b.state, move result)?
+}
+
+pub fn release_shared_fast(move b: SharedFastBatch) needs { Inboxes } {
+    let SharedFastBatch { state } = b
+    Inboxes.release(state.inbox)
+}
+
+// Flow negotiation, waits, pings and commit still go through fast_exchange.
+// Group only the ordinary appends it would send without reading a reply.
+priv fn shared_fast_prefix(mut b: SharedFastBatch, messages: [Message])
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    errdefer { b.state.status.closed = true }
+    let box = b.state.inbox
+    let i: u64 = 0
+    while i < messages.len() {
+        let end = b.state.status.acknowledged + b.state.status.flow * b.state.options.outstanding
+        let stop = std.num.min(end, messages.len())
+        let n = if stop <= i + 1 { 1u64 }
+                else { staged_count(box, messages[i..stop], b.state.prefix.len() + 28) }
+        if n == 1 {
+            let m = messages[i]
+            let _ = b.exchange(m.subject, m.data.view_of(), m.headers, .Append)?
+        } else {
+            let items: Vec<Message> = Vec.with_capacity(n)
+            for j in i..i + n {
+                let entry = messages[j].clone()
+                entry.reply = fast_reply(b.state, .Append)
+                items.push(entry)
+                b.state.status.sent += 1
+            }
+            send_staged(box, move items)?
+            b.state.last_subject = messages[i + n - 1].subject.clone()
+        }
+        i += n
+    }
+}
+
+pub fn SharedJetStream.publish_fast(js: SharedJetStream, stream: str, messages: [Message], opts: FastOptions)
+    -> FastResult needs { Inboxes, Messaging, std.sys.Clock, std.sys.Random } fails { Error } {
+    fast_input(messages)?
+    let b = js.begin_fast(stream, opts)?
+    defer release_shared_fast(move b)
+    for m in messages { fast_subject(b.state, m.subject, m.headers)? }
+    let last = messages.len() - 1
+    shared_fast_prefix(mut b, messages[0..last])?
+    let m = messages[last]
+    let result = b.exchange(m.subject, m.data.view_of(), m.headers, .Commit)?
+    fast_finish(b.state, move result)?
+}

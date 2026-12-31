@@ -1,0 +1,61 @@
+namespace natscli
+
+priv fn delete_incomplete(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(path)) is .Err(_) { return }
+}
+
+// Both files use exclusive creation. No existing file is opened for writing.
+priv fn backup_files(js: nats.JetStream, mut c: nats.Client, stream: str, path: str, no_consumers: bool)
+    -> nats.StreamSnapshot needs { nats.Network, std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    let sidecar = "$path.json"
+    let meta = std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(sidecar), .CreateNew, 384)?
+    errdefer delete_incomplete(sidecar)
+    let data = {
+        errdefer std.sys.Fs.close_quiet(move meta)
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(path), .CreateNew, 384)?
+    }
+    errdefer delete_incomplete(path)
+    let snapshot = {
+        errdefer std.sys.Fs.close_quiet(move meta)
+        let result = {
+            errdefer std.sys.Fs.close_quiet(move data)
+            let opts = nats.SnapshotOptions { no_consumers }
+            let info = js.snapshot_stream(mut c, stream, opts) { bytes => std.sys.Fs.write_all(data, bytes)? }?
+            std.sys.Fs.sync(data, .Stable)?
+            info
+        }
+        std.sys.Fs.close(move data)?
+        std.sys.Fs.write_all(meta, std.json.encode(result))?
+        std.sys.Fs.sync(meta, .Stable)?
+        result
+    }
+    std.sys.Fs.close(move meta)?
+    snapshot
+}
+
+priv fn read_manifest(path: str) -> nats.StreamSnapshot needs { std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open("$path.json", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let json = std.bytes.Bytes.new()
+    loop {
+        if json.len() > nats.MAX_DATA { fail invalid("snapshot manifest too large") }
+        if std.sys.Fs.read_some_max(fd, mut json, 65536)? == 0 { break }
+    }
+    std.json.decode_bytes<nats.StreamSnapshot>(json.view_of()) catch { _ => fail invalid("invalid snapshot manifest") }
+}
+
+priv fn restore_files(js: nats.JetStream, mut c: nats.Client, path: str)
+    -> nats.StreamInfo needs { nats.Network, std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    let snapshot = read_manifest(path)?
+    let data = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move data)
+    let at: u64 = 0
+    snapshot.verify { buf, limit =>
+        let n = std.sys.Fs.read_at(data, at, limit, mut buf)?
+        at += n
+        n
+    }?
+    js.restore_stream(mut c, snapshot) { buf, limit =>
+        std.sys.Fs.read_some_max(data, mut buf, limit)?
+    }?
+}

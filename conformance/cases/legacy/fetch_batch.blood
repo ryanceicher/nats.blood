@@ -1,0 +1,195 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_send(mut c: Client, js: JetStream, subject: str, count: u64) needs { Network } fails { Error } {
+    for i in 0..count { let _ = js.publish(mut c, subject, "i:$i")? }
+}
+
+priv fn expect_fetch_error(mut c: Client, move outcome: Result<Fetch, Error>, expected: ErrorKind, why: str)
+    fails { Error } {
+    match move outcome {
+        .Ok(f) => { release_fetch(mut c, move f); fail invalid("invalid fetch accepted: $why") },
+        .Err(e) => check(e.kind == expected && e.reason.contains(why), "expected $expected ($why), got ${e.kind} ${e.reason}")?,
+    }
+}
+
+// Publish NEXT directly to the wildcard subscription, before the application
+// has called fetch. Drain must retain all queued data without requesting more.
+priv fn legacy_drain_wildcard(mut c: Client, p: PullConsumer, stream: bool) needs { Network } fails { Error } {
+    let sub = p.subscribe(mut c)?
+    defer release_pull_subscription(mut c, move sub)
+    let ci = p.js.subscription_consumer_info(mut c, sub.sid())?
+    check(ci.consumer() == p.key, "wildcard consumer lookup")?
+    let next = "${p.js.prefix}.CONSUMER.MSG.NEXT.${ci.stream_name}.${ci.name}"
+    publish_request(mut c, next, sub.reply_subject("abc")?, "{\"batch\":10,\"no_wait\":true}")?
+    send_pending(mut c)?
+    wait_ms(100)?
+    sub.drain(mut c)?
+    check(subscription_stats(c, sub.sid())?.queued_data == 10, "messages lost while draining")?
+    let before = stats(c).out_msgs
+    if stream {
+        let f = sub.fetch_batch(mut c, 100, FetchParameters {})?
+        defer release_fetch(mut c, move f)
+        let got = 0u64
+        while f.next(mut c)? is .Some(m) {
+            m.ack(mut c)?
+            got += 1
+        }
+        check(f.finished() && got == 10, "expected ten preloaded messages, got $got")?
+    } else {
+        let batch = sub.fetch(mut c, 100, FetchParameters {})?
+        batch.check()?
+        check(batch.messages.len() == 10, "missing data from drained subscription")?
+        for m in mut batch.messages { m.ack(mut c)? }
+    }
+    check(stats(c).out_msgs - before == 10, "drain issued another NEXT")?
+    let short = FetchParameters { max_wait_ns: .Some(100000000) }
+    if stream {
+        expect_fetch_error(mut c, try sub.fetch_batch(mut c, 10, short), .Closed, "closed")?
+    } else { want_error(try sub.fetch(mut c, 10, short), .Closed)? }
+}
+
+priv fn legacy_drain_buffer(mut c: Client, mut p: PullConsumer, stream: bool) needs { Network } fails { Error } {
+    legacy_send(mut c, p.js, "foo", 100)?
+    legacy_drain_wildcard(mut c, p, stream)?
+    let f = p.start_fetch(mut c, FetchOptions { batch: 10, no_wait: true })?
+    defer release_fetch(mut c, move f)
+    wait_ms(100)?
+    p.drain()
+    f.drain(mut c)?
+    let n = 0u64
+    while n < 100 && f.next(mut c)? is .Some(m) { m.ack(mut c)?; n += 1 }
+    check(f.finished() && n == 10, "expected 10 buffered messages, got $n")?
+    let cfg = FetchOptions { batch: 10, wait_ms: 100 }
+    if stream {
+        let again = try p.start_fetch(mut c, cfg)
+        match move again {
+            .Err(e) => check(e.kind == .NoSubscription || e.kind == .Closed, "wrong error ${e.reason}")?,
+            .Ok(fetch) => { release_fetch(mut c, move fetch); fail invalid("new streaming fetch accepted after drain") },
+        }
+    } else { want_error(try p.fetch(mut c, cfg), .Closed)? }
+}
+
+// @go test/js.TestPullSubscribeFetchDrain js
+priv fn legacy_pull_drain() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let p = ephemeral_pull(mut c, s, "")?
+    legacy_drain_buffer(mut c, mut p, false)?
+}
+
+priv fn legacy_batch_worker(key: Consumer) -> u64 needs { Messaging, Pulls, std.sys.Clock } fails { Error } {
+    let request = SharedJetStream {}.start_fetch(key, FetchOptions { batch: 10 })?
+    defer release_shared_fetch(move request)
+    let n = 0u64
+    while request.next_timeout(1000)?.is_some() { n += 1 }
+    check(request.finished() && n == 10, "streaming batch did not finish after ten messages")?
+    n
+}
+
+priv fn parallel_legacy_pulls(bus: SharedClient, key: Consumer) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let jobs = [1u64, 2, 3]
+        let replies = std.tasks.par_map(jobs) { _ => try legacy_batch_worker(key) }
+        let total = 0u64
+        for result in move replies { total += joined(move result)? }
+        check(total == 30, "three concurrent fetches received $total")?
+    }
+}
+
+priv fn legacy_late_batch(o: Options, key: Consumer, remove: bool) needs { Network } fails { Error } {
+    wait_ms(10)?
+    let c = connect_with(o)?
+    defer close(move c)
+    let js = JetStream {}
+    if remove { js.delete_consumer(mut c, key)? }
+    else { legacy_send(mut c, js, "foo", 5)? }
+}
+
+priv fn read_batch_count(mut c: Client, mut f: Fetch, expected: u64, err: Option<ErrorKind>)
+    needs { Network } fails { Error } {
+    let n = 0u64
+    let result = try {
+        while f.next(mut c)?.is_some() { n += 1 }
+    }
+    check(n == expected && f.finished(), "batch delivered $n, expected $expected")?
+    if err is .Some(kind) { want_error(result, kind)? }
+    else { joined(move result)? }
+}
+
+priv fn legacy_batch_row(row: str) needs { TestHost } fails { Error } {
+    if row == "invalid" {
+        type_rejected("negative_pull_batch", "type_mismatch")?
+        type_rejected("fetch_on_push", "type_mismatch")?
+        type_rejected("pull_context_and_timeout", "argument_arity_mismatch")?
+        type_rejected("pull_without_deadline", "type_mismatch")?
+    }
+    let o = opts()?
+    let c = connect_with(o)?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    defer { let _ = try s.js.delete_stream(mut c, "TEST") }
+    let p = s.js.bind_pull(s.create_consumer(mut c, ConsumerConfig {
+        filter_subject: "foo", durable_name: if row == "delete" { "cons" } else { "" },
+    })?)?
+    if row == "drain" { legacy_drain_buffer(mut c, mut p, true)?; return }
+    let sub = p.subscribe(mut c)?
+    defer release_pull_subscription(mut c, move sub)
+    if row == "invalid" {
+        let sync = s.managed_push(mut c, ConsumerConfig { filter_subject: "foo" })?
+        defer release_push(mut c, move sync)
+        expect_fetch_error(mut c, try sub.fetch_batch(mut c, -1, FetchParameters {}), .Invalid, "positive")?
+        expect_fetch_error(mut c, try s.js.fetch_batch(mut c, sync.sid, 10, FetchParameters {}), .Invalid, "not a pull")?
+        let both = FetchParameters { context: .Some(RequestContext.after_ms(1000)), max_wait_ns: .Some(2000000000) }
+        expect_fetch_error(mut c, try sub.fetch_batch(mut c, 10, both), .Invalid, "cannot specify both")?
+        let bg = FetchParameters { context: .Some(.Background) }
+        expect_fetch_error(mut c, try sub.fetch_batch(mut c, 10, bg), .Invalid, "context requires a deadline")?
+        return
+    }
+    let n = if row == "parallel" { 50u64 } else if row == "subset" { 10u64 } else { 5u64 }
+    legacy_send(mut c, s.js, "foo", n)?
+    if row == "parallel" {
+        with_shared(o, SharedOptions {}) { bus => parallel_legacy_pulls(bus, p.key)? }?
+        return
+    }
+    let cfg = FetchParameters {}
+    let batch = if row == "late read" || row == "subset" { 5i64 } else { 10i64 }
+    if row == "timeout" { cfg.context = .Some(RequestContext.after_ms(500)) }
+    if row == "expiry" { cfg.max_wait_ns = .Some(500000000) }
+    if row == "context" || row == "cancel" { cfg.context = .Some(RequestContext.after_ms(1000)) }
+    let f = sub.fetch_batch(mut c, batch, cfg)?
+    defer release_fetch(mut c, move f)
+    if row == "basic" || row == "context" || row == "delete" {
+        let remove = row == "delete"
+        let key = p.key.clone()
+        scope {
+            let task = fork { legacy_late_batch(o, key, remove)? }
+            let received = try read_batch_count(mut c, mut f, if remove { 5 } else { 10 }, if remove { .Some(.Deleted) } else { .None })
+            joined(std.tasks.Task.join(move task))?
+            joined(move received)?
+        }
+    } else if row == "cancel" {
+        scope {
+            let token = std.tasks.scope_token()
+            let stop = fork { let _ = token.wait_timeout(200000000); token.cancel() }
+            let received = try read_batch_count(mut c, mut f, 5, .Some(.Cancelled))
+            std.tasks.Task.join_ok(move stop)
+            joined(move received)?
+        }
+    } else {
+        if row == "late read" { wait_ms(10)? }
+        read_batch_count(mut c, mut f, 5, .None)?
+    }
+}
+
+// @go test/js.TestPullSubscribeFetchBatch reject-js
+priv fn legacy_fetch_batches() needs { TestHost } fails { Error } {
+    let errors = ""
+    let rows = ["basic", "parallel", "late read", "context", "subset", "timeout", "expiry", "cancel", "delete", "invalid", "drain"]
+    for i in 0..rows.len() {
+        let result = try legacy_batch_row(rows[i])
+        go_row(mut errors, i, result)
+    }
+    check(errors.is_empty(), errors)?
+}

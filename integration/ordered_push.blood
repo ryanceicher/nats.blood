@@ -1,0 +1,124 @@
+namespace verify
+
+priv fn order_heartbeat() -> nats.Headers fails { nats.Error } {
+    let h = nats.Headers { status: 100, description: "Idle Heartbeat" }
+    h.add("Nats-Last-Consumer", "3")?
+    h
+}
+
+priv fn ordered_push_config() -> nats.OrderedConfig {
+    nats.OrderedConfig { filter_subjects: ["op.keep"], name_prefix: "observer" }
+}
+
+priv fn ordered_push_run(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let opts = nats.OrderedPushOptions { heartbeat_ms: 100 }
+    let p = js.ordered_push(mut c, "OP", ordered_push_config(), opts)?
+    defer nats.release_ordered_push(mut c, move p)
+    let original = p.key()
+    let info = js.consumer_info(mut c, original)?
+    expect(info.config.flow_control && info.config.ack_policy == .None, "ordered push configuration")?
+    let .Some(first) = p.next(mut c, 1000)? else { fail invalid("ordered push closed early") }
+    expect(first.text()? == "first" && first.metadata()?.stream_seq == 2, "push filter")?
+    let before = p.sid()
+    nats.publish_headers(mut c, info.config.deliver_subject, "", order_heartbeat()?, "")?
+    let _ = js.publish(mut c, "op.ignore", "unseen")?
+    let _ = js.publish(mut c, "op.keep", "second")?
+    let msg = nats.Message.empty()
+    expect(p.next_into(mut c, mut msg, 1500)? && msg.text()? == "second", "push replay after gap")?
+    expect(p.stream_sequence() == 4 && p.recoveries() == 1 && p.sid() != before, "push recovery state")?
+    expect(js.consumer_names(mut c, "OP")?.len() == 1, "stale push consumer")?
+    nats.force_reconnect(mut c, 1500)?
+    let _ = js.publish(mut c, "op.keep", "third")?
+    expect(p.next_into(mut c, mut msg, 1500)? && msg.text()? == "third", "ordered push reconnect")?
+    js.delete_consumer(mut c, p.key())?
+    let _ = js.publish(mut c, "op.keep", "fourth")?
+    expect(p.next_into(mut c, mut msg, 1500)? && msg.text()? == "fourth", "ordered push deletion")?
+    expect(p.stream_sequence() == 6 && p.recoveries() >= 2, "wrong push cursor after deletion")?
+    let _ = js.publish(mut c, "op.keep", "last")?
+    let n = p.consume(mut c, 1000) { _, m =>
+        expect(m.text()? == "last", "unexpected tail")?
+        .Drain
+    }?
+    expect(n == 1 && p.is_closed(c) && p.next(mut c, 10)?.is_none(), "ordered push drain")?
+}
+
+priv fn scenario_ordered_push(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "OP", subjects: ["op.*"], storage: .Memory })?
+    let _ = js.publish(mut c, "op.ignore", "unseen")?
+    let _ = js.publish(mut c, "op.keep", "first")?
+    ordered_push_run(js, mut c)?
+    expect(js.consumer_names(mut c, "OP")?.is_empty(), "ordered push leaked consumer")?
+    let cfg = nats.OrderedConfig { deliver_policy: .New }
+    let p = js.ordered_push(mut c, "OP", cfg, nats.OrderedPushOptions { heartbeat_ms: 100 })?
+    defer nats.release_ordered_push(mut c, move p)
+    js.delete_consumer(mut c, p.key())?
+    let _ = js.publish(mut c, "op.keep", "before first delivery")?
+    let .Some(msg) = p.next(mut c, 1500)? else { fail invalid("ordered push missed initial position") }
+    expect(msg.text()? == "before first delivery" && p.recoveries() == 1, "new delivery policy moved")?
+}
+
+priv fn shared_ordered_run(js: nats.SharedJetStream, bus: nats.SharedClient)
+    needs { nats.Messaging, nats.Inboxes, std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    let opts = nats.OrderedPushOptions { heartbeat_ms: 100 }
+    let p = js.ordered_push("OP", ordered_push_config(), opts)?
+    defer { let _ = nats.release_shared_ordered_push(move p) }
+    let info = js.consumer_info(p.key())?
+    let .Some(first) = p.next(1000)? else { fail invalid("early shared end") }
+    expect(first.text()? == "first" && p.stream_sequence() == 2, "shared push filter")?
+    // Create a second real push consumer on the same inbox. Its sequence
+    // must never escape to the application or advance the original cursor.
+    let other = js.create_consumer("OP", nats.ConsumerConfig {
+        name: "other", filter_subject: "op.ignore", ack_policy: .None, deliver_subject: info.config.deliver_subject.clone(),
+    })?
+    let until = std.sys.Clock.now() + 1000000000
+    while bus.subscription_stats(p.sid())?.queued_data == 0 {
+        if std.sys.Clock.now() > until { fail invalid("second push consumer did not deliver") }
+    }
+    js.delete_consumer(other.consumer())?
+    let _ = js.publish("op.ignore", "unseen")?
+    let _ = js.publish("op.keep", "second")?
+    let .Some(second) = p.next(1500)? else { fail invalid("no second push message") }
+    expect(second.text()? == "second" && p.stream_sequence() == 4 && p.recoveries() == 1, "shared push gap")?
+    expect(js.consumer_names("OP")?.len() == 1, "old push generation still active")?
+    bus.force_reconnect(1500)?
+    let _ = js.publish("op.keep", "third")?
+    let .Some(third) = p.next(1500)? else { fail invalid("missing shared push after reconnect") }
+    expect(third.text()? == "third" && p.stream_sequence() == 5, "shared push reconnect")?
+    js.delete_consumer(p.key())?
+    let _ = js.publish("op.keep", "last")?
+    let n = p.consume(1500) { msg =>
+        expect(msg.text()? == "last", "missing shared push after consumer deletion")?
+        .Drain
+    }?
+    expect(n == 1 && p.is_closed() && p.stream_sequence() == 6 && p.recoveries() >= 2, "shared drain")?
+}
+
+priv fn shared_ordered_push(bus: nats.SharedClient) needs { std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let _ = js.create_stream(nats.StreamConfig { name: "OP", subjects: ["op.*"], storage: .Memory })?
+        let _ = js.publish("op.ignore", "unseen")?
+        let _ = js.publish("op.keep", "first")?
+        shared_ordered_run(js, bus)?
+        expect(js.consumer_names("OP")?.is_empty(), "ordered push consumer leak")?
+        let cfg = nats.OrderedConfig { deliver_policy: .Last }
+        let p = js.ordered_push("OP", cfg, nats.OrderedPushOptions { heartbeat_ms: 100 })?
+        defer { let _ = nats.release_shared_ordered_push(move p) }
+        let .Some(last) = p.next(1500)? else { fail invalid("missing last") }
+        expect(last.text()? == "last", "unexpected last")?
+        js.delete_consumer(p.key())?
+        let _ = js.publish("op.keep", "deadline")?
+        let end = std.sys.Clock.now() + 1500000000
+        loop {
+            if std.sys.Clock.now() >= end { fail invalid("short timeouts delayed heartbeat detection") }
+            let next = p.next(40) catch {
+                nats.Error { kind: .Timeout, .. } => continue,
+                _ => ?,
+            }
+            let .Some(m) = next else { fail invalid("ordered push stopped early") }
+            expect(m.text()? == "deadline" && p.recoveries() == 1, "short timeout blocked recovery")?
+            break
+        }
+    }
+    expect(bus.snapshot()?.subscriptions == 0, "ordered push inbox leak")?
+}

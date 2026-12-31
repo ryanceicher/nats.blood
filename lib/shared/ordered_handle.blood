@@ -1,0 +1,146 @@
+namespace nats
+
+/// A receipt for one in-flight ordered pull. It is scoped to the private
+/// inbox of that request. Old receipts cannot read or cancel a newer pull.
+@derive(Copy)
+pub struct OrderedRequest {
+    priv inbox: DeliveryInbox,
+}
+
+priv struct OrderedSlot {
+    cursor: OrderedConsumer,
+    pending: Option<RemotePull> = .None,
+    continuous: bool = false,
+}
+
+/// Share a cursor between tasks while keeping at most one outstanding
+/// request. The mutex is only ever acquired with try_with. A competing
+/// operation returns Busy immediately, even during a network round trip.
+pub struct SharedOrderedConsumer {
+    priv slot: std.sync.Mutex<OrderedSlot>,
+}
+
+pub fn OrderedConsumer.share(move p: OrderedConsumer) -> SharedOrderedConsumer {
+    SharedOrderedConsumer { slot: std.sync.Mutex.new(OrderedSlot { cursor: p }) }
+}
+
+priv fn ordered_busy() -> Error {
+    Error { kind: .Busy, reason: "ordered consumer has a concurrent request" }
+}
+
+priv fn ordered_result<T: ?Discard>(move result: Option<Result<T, Error>>) -> T fails { Error } {
+    match move result {
+        .Some(.Ok(value)) => value,
+        .Some(.Err(e)) => fail e,
+        .None => fail ordered_busy(),
+    }
+}
+
+priv fn start_ordered_request(mut slot: OrderedSlot, opts: FetchOptions)
+    -> OrderedRequest needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    if slot.continuous { fail invalid("ordered consumer is already in continuous mode") }
+    ordered_fetch_options(opts)?
+    if slot.pending is .Some(active) {
+        if std.sys.Clock.now() < active.progress.deadline { fail ordered_busy() }
+        // An abandoned batch may have advanced the server. Restart from
+        // the last delivery confirmed by collect, even if it was empty.
+        Pulls.release_pull(active.inbox)
+        slot.pending = .None
+        slot.cursor.needs_reset = true
+    }
+    if slot.cursor.needs_reset { renew_ordered_shared(mut slot.cursor)? }
+    slot.cursor.fetching = true
+    slot.cursor.needs_reset = true
+    let SharedFetch { pull } = Pulls.start_pull(slot.cursor.js, slot.cursor.key(), opts)?
+    let request = OrderedRequest { inbox: pull.inbox }
+    slot.pending = .Some(pull)
+    request
+}
+
+/// Start without waiting for data. Collect or cancel the receipt before
+/// opening another request. An abandoned request expires at its deadline.
+pub fn SharedOrderedConsumer.start_fetch(p: SharedOrderedConsumer, opts: FetchOptions)
+    -> OrderedRequest needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    ordered_result(p.slot.try_with { mut slot => try start_ordered_request(mut slot, opts) })?
+}
+
+pub fn SharedOrderedConsumer.start_with(p: SharedOrderedConsumer, limit: FetchLimit, params: FetchParameters)
+    -> OrderedRequest needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.start_fetch(FetchOptions.checked(limit, params)?)?
+}
+
+priv fn claim_ordered_request(mut slot: OrderedSlot, request: OrderedRequest) -> SharedFetch fails { Error } {
+    if slot.pending is .Some(active) && active.inbox.owner == request.inbox.owner &&
+       active.inbox.sid == request.inbox.sid && active.inbox.epoch == request.inbox.epoch {
+        if slot.pending.take() is .Some(pull) { return SharedFetch { pull } }
+    }
+    fail invalid("stale or foreign ordered request")
+}
+
+priv fn finish_ordered_request(mut slot: OrderedSlot, request: OrderedRequest)
+    -> MessageBatch needs { Messaging, Pulls, std.sys.Clock } fails { Error } {
+    let f = claim_ordered_request(mut slot, request)?
+    defer release_shared_fetch(move f)
+    let page = MessageBatch {}
+    loop {
+        let value = f.next() catch {
+            e => {
+                if page.messages.is_empty() { fail e }
+                page.error = .Some(e)
+                break
+            },
+        }
+        let .Some(m) = value else { break }
+        page.messages.push(move m)
+    }
+    page.bytes = f.bytes()
+    let key = slot.cursor.key()
+    ordered_page(mut slot.cursor, key, move page)?
+}
+
+/// Advance only through the contiguous prefix returned to the application.
+pub fn SharedOrderedConsumer.collect(p: SharedOrderedConsumer, request: OrderedRequest)
+    -> MessageBatch needs { Messaging, Pulls, std.sys.Clock } fails { Error } {
+    ordered_result(p.slot.try_with { mut slot => try finish_ordered_request(mut slot, request) })?
+}
+
+pub fn SharedOrderedConsumer.cancel(p: SharedOrderedConsumer, request: OrderedRequest)
+    needs { Pulls } fails { Error } {
+    ordered_result(p.slot.try_with { mut slot => try {
+        let f = claim_ordered_request(mut slot, request)?
+        release_shared_fetch(move f)
+    } })?
+}
+
+priv fn start_ordered_stream(mut slot: OrderedSlot, opts: ConsumeOptions)
+    -> SharedMessages needs { Messaging, std.sys.Random } fails { Error } {
+    if slot.continuous { fail ordered_busy() }
+    if slot.cursor.fetching { fail invalid("ordered consumer is already in fetch mode") }
+    let chosen = ordered_feed_options(opts)?
+    validate_consume(chosen)?
+    if slot.cursor.needs_reset { renew_ordered_shared(mut slot.cursor)? }
+    let feed = slot.cursor.js.shared().messages(slot.cursor.key(), chosen)?
+    feed.ordered = .Some(slot.cursor.state.clone())
+    feed.initial_pending = slot.cursor.pending
+    feed.backlog = slot.cursor.pending
+    slot.continuous = true
+    feed
+}
+
+/// Transfer delivery and cleanup to a single continuous iterator. This
+/// handle cannot switch back to fetch mode, even after that iterator stops.
+pub fn SharedOrderedConsumer.messages(p: SharedOrderedConsumer, opts: ConsumeOptions)
+    -> SharedMessages needs { Messaging, std.sys.Random } fails { Error } {
+    ordered_result(p.slot.try_with { mut slot => try start_ordered_stream(mut slot, opts) })?
+}
+
+pub fn release_shared_ordered_consumer(move p: SharedOrderedConsumer) -> Option<Error> needs { Messaging, Pulls } {
+    let SharedOrderedConsumer { slot } = p
+    let OrderedSlot { cursor, pending, continuous } = std.sync.Mutex.into_inner(move slot)
+    if pending is .Some(active) { Pulls.release_pull(active.inbox) }
+    let OrderedConsumer { js, cache, .. } = cursor
+    if !continuous && (try js.shared().delete_consumer(cache.consumer())) is .Err(e) && !e.is_not_found() {
+        return .Some(e)
+    }
+    .None
+}

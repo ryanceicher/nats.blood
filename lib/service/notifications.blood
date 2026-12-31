@@ -1,0 +1,102 @@
+namespace nats
+
+// Offer a pending-limit transition to its owner first. The driver never
+// blocks on application code. If the observer is absent or saturated,
+// group_delivery reports the overflow to a worker on the next read.
+priv fn dispatch_service_overflow(listeners: Listeners, group: u64, sid: u64, reason: str) -> bool {
+    listeners.state.with_mutex { mut set =>
+        let queued = false
+        for target in set.items {
+            if !set.service_errors || target.service_group != group || !set.services.contains(group) { continue }
+            let e = Event { kind: .SlowConsumer, sid, detail: reason.clone(), cause: .Some(.SlowConsumer) }
+            queued = target.sink.try_send(move e).is_ok()
+            break
+        }
+        queued
+    }
+}
+
+// Stop can race the connection's close notification or a worker's exit.
+// Never execute a hook under the pool or the listener registry lock.
+priv fn finish_pool(pool: ServicePool) needs { ServiceHooks } {
+    let notify = pool.state.with { mut state =>
+        let first = !state.service.stopped && state.service.registered
+        state.stopped = true
+        state.service.stopped = true
+        first
+    }
+    if notify {
+        let snapshot = service_snapshot(pool)
+        defer discard_snapshot(move snapshot)
+        ServiceHooks.stopped(snapshot)
+    }
+}
+
+/// Dedicated queue for a service's connection notifications. Start run()
+/// in one scoped task. Stop and join the task before releasing the observer
+/// and its pool. Hooks execute outside all client and pool locks.
+pub struct ServiceObserver {
+    priv events: EventListener,
+    priv anchor: DeliveryInbox,
+    priv started: std.sync.Atomic<bool>,
+    priv finished: std.sync.WaitFlag,
+}
+
+/// Register the observer before starting workers. Its hooks can run while
+/// every endpoint handler is busy. Only one observer may own the routes.
+pub fn ServicePool.observe(pool: ServicePool, bus: SharedClient) -> ServiceObserver fails { Error } {
+    pool.observe_with_capacity(bus, 64)?
+}
+
+pub fn ServicePool.observe_with_capacity(pool: ServicePool, bus: SharedClient, capacity: u64)
+    -> ServiceObserver fails { Error } {
+    check_pool_owner(pool, bus)?
+    if pool.stopped() { fail invalid("service stopped") }
+    let events = add_group_listener(bus.listeners, EventFilter { kinds: [.Closed], capacity }, pool.anchor.sid)?
+    ServiceObserver {
+        events, anchor: pool.anchor, started: std.sync.Atomic.new<bool>(false), finished: std.sync.WaitFlag.new(),
+    }
+}
+
+pub fn ServiceObserver.stop(observer: ServiceObserver) { observer.events.stop() }
+
+pub fn ServiceObserver.run(observer: ServiceObserver, pool: ServicePool, bus: SharedClient)
+    needs { ServiceHooks } fails { Error } {
+    check_pool_owner(pool, bus)?
+    if observer.anchor.owner != pool.anchor.owner || observer.anchor.sid != pool.anchor.sid {
+        fail invalid("observer belongs to another service")
+    }
+    let (_, first) = observer.started.compare_exchange(false, true, .AcqRel, .Acquire)
+    if !first {
+        if observer.finished.is_set() { return }
+        fail invalid("observer already started")
+    }
+    defer observer.finished.notify_all()
+    // Drain accepted notifications on shutdown, including cancellation.
+    loop {
+        let result = observer.events.queue.recv_timeout(10000000)
+        match move result {
+            .Ok(e) => {
+                if e.kind == .Closed { halt_pool(pool, bus); finish_pool(pool); return }
+                if e.error() is .Some(error) { worker_read_error(pool, error) }
+                broadcast(observer.events.listeners, e)
+            },
+            .Err(.Closed) => return,
+            .Err(.Timeout) => {
+                if std.tasks.scope_cancelled() || pool.stopped() { observer.stop() }
+            },
+        }
+    }
+}
+
+pub fn release_service_observer(move observer: ServiceObserver) {
+    let ServiceObserver { events, started, finished, .. } = observer
+    std.sync.WaitFlag.close(move finished)
+    let _ = std.sync.Atomic.into_inner(move started)
+    events.stop()
+    // If a caller never started its worker, do not suppress user events.
+    while events.try_next() is .Some(e) {
+        if e.kind == .SlowConsumer { broadcast(events.listeners, e) }
+    }
+    release_listener(move events)
+}

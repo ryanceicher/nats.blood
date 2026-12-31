@@ -1,0 +1,79 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn verify_ordered_config(mut c: Client, s: Stream, row: u64) needs { Network } fails { Error } {
+    let options = OrderedConfig {}
+    let expected = ConsumerConfig {
+        ack_policy: .None, max_deliver: -1, max_waiting: 512,
+        inactive_threshold: 300000000000, num_replicas: 1, mem_storage: true,
+    }
+    if row > 0 { options.inactive_threshold = 10000000000; expected.inactive_threshold = 10000000000 }
+    if row >= 2 {
+        let by_time = row == 4 || row == 6
+        options.deliver_policy = if by_time { .ByStartTime } else { .ByStartSequence }
+        expected.deliver_policy = options.deliver_policy
+        if !by_time || row == 6 { options.opt_start_seq = 10 }
+        if by_time || row == 5 { options.opt_start_time = .Some("0001-01-01T00:00:00Z") }
+        if by_time { expected.opt_start_time = .Some("0001-01-01T00:00:00Z") }
+        else { expected.opt_start_seq = 10 }
+    }
+    if row >= 3 {
+        options.filter_subjects = ["foo.a", "foo.b"]
+        options.replay_policy = .Original
+        options.headers_only = true
+        if row <= 4 { options.metadata.insert("foo", "a") }
+        expected.filter_subjects = ["foo.a", "foo.b"]
+        expected.headers_only = true
+    }
+    let p = s.ordered_consumer(mut c, options)?
+    defer release_ordered(mut c, move p)
+    let got = p.cached_info().config
+    expected.name = got.name.clone()
+    if row == 3 || row == 4 { check(got.metadata.get_view("foo") == .Some("a"), "consumer metadata")? }
+    expected.metadata = got.metadata.clone()
+    check(got.replay_policy == expected.replay_policy, "wanted ${expected.replay_policy} replay, got ${got.replay_policy}")?
+    check(std.json.encode(got) == std.json.encode(expected), "unexpected consumer configuration ${std.json.encode(got)}")?
+}
+
+// @go jetstream/test/ordered.TestOrderedConsumerConfig js
+priv fn js_ordered_cfg() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let issues = ""
+    for i in 0..7 { go_row(mut issues, i, try verify_ordered_config(mut c, s, i)) }
+    check(issues.is_empty(), issues)?
+}
+
+@derive(Copy, std.Json)
+priv struct ObservedHeartbeat { expires: u64 = 0, idle_heartbeat: u64 = 0 }
+
+priv fn ordered_heartbeat(mut c: Client, s: Stream, row: u64) needs { Network } fails { Error } {
+    let sid = subscribe(mut c, "$$JS.API.CONSUMER.MSG.NEXT.foo.>")?
+    defer { let _ = try unsubscribe(mut c, sid) }
+    flush(mut c)?
+    let p = s.ordered_consumer(mut c, OrderedConfig {})?
+    let cfg = ConsumeOptions {}
+    if row == 1 || row == 4 { cfg.fetch.heartbeat_ms = .Some(10000) }
+    if row == 2 { cfg.fetch.wait_ms = 8000 }
+    let feed = p.into_messages(mut c, cfg)?
+    defer release_messages(mut c, move feed)
+    if row < 3 { want_error(try feed.consume(mut c, 10) { _conn, _m => .Continue }, .Timeout)? }
+    else { want_error(try feed.next(mut c, 10), .Timeout)? }
+    let m = next_for(mut c, sid, 5000)?
+    let req = decode_json<ObservedHeartbeat>(m.data.view_of())?
+    let hb = if row == 2 { 4000000000u64 } else if row == 1 || row == 4 { 10000000000u64 } else { 5000000000u64 }
+    check(req.idle_heartbeat == hb, "wanted heartbeat $hb ns, got ${req.idle_heartbeat} ns")?
+    if row == 0 { check(req.expires == 30000000000, "default expiry ${req.expires} ns")? }
+    if row == 2 { check(req.expires == 8000000000, "short expiry ${req.expires} ns")? }
+}
+
+// @go jetstream/test/ordered.TestOrderedConsumerHeartbeat js
+priv fn js_ordered_heartbeats() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let issues = ""
+    for i in 0..5 { go_row(mut issues, i, try ordered_heartbeat(mut c, s, i)) }
+    check(issues.is_empty(), issues)?
+}

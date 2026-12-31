@@ -1,0 +1,162 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_drain_sub(mut c: Client, js: JetStream, name: str) -> PushSubscription needs { Network } fails { Error } {
+    js.managed_push(mut c, "TEST", ConsumerConfig { durable_name: name.clone(), filter_subject: "drain" })?
+}
+
+priv fn legacy_drain_one(mut c: Client, mut sub: PushSubscription, first: bool, until: u64) needs { Network } fails { Error } {
+    loop {
+        if !first && !is_subscribed(c, sub.sid) { return }
+        let m = sub.next(mut c, remaining_ms(until)?)?
+        m.double_ack(mut c, 250)?
+        if first { return }
+    }
+}
+
+// @go test/js.TestJetStream_Drain js
+priv fn legacy_ack_during_drain() needs { TestHost } fails { Error } {
+    let conn = open_test()?
+    defer close(move conn)
+    let js = JetStream { timeout_ms: 250 }
+    let _ = js.create_stream(mut conn, stream_spec("TEST", "drain"))?
+    legacy_send(mut conn, js, "drain", 500)?
+    let a = legacy_drain_sub(mut conn, js, "A")?
+    defer release_push(mut conn, move a)
+    let b = legacy_drain_sub(mut conn, js, "B")?
+    defer release_push(mut conn, move b)
+    let c = legacy_drain_sub(mut conn, js, "C")?
+    defer release_push(mut conn, move c)
+    let d = legacy_drain_sub(mut conn, js, "D")?
+    defer release_push(mut conn, move d)
+    let until = deadline_ms(2000)
+    legacy_drain_one(mut conn, mut a, true, until)?
+    legacy_drain_one(mut conn, mut b, true, until)?
+    legacy_drain_one(mut conn, mut c, true, until)?
+    legacy_drain_one(mut conn, mut d, true, until)?
+    let end = deadline_ms(10000)
+    start_drain(mut conn)?
+    legacy_drain_one(mut conn, mut a, false, end)?
+    legacy_drain_one(mut conn, mut b, false, end)?
+    legacy_drain_one(mut conn, mut c, false, end)?
+    legacy_drain_one(mut conn, mut d, false, end)?
+    finish_drain(mut conn)?
+    check(status(conn) == .Closed, "connection still open")?
+}
+
+priv fn blocked_delivery(worker: SharedManagedPush, ready: std.sync.WaitFlag, wake: std.sync.WaitFlag)
+    -> u64 needs { Inboxes, Messaging, PushEvents, std.sys.Clock } fails { Error } {
+    worker.consume(2000) { m =>
+        check(m.text()? == "hi", "unexpected delivery during drain")?
+        ready.notify_all()
+        check(wake.wait_cancel(.Some(3000000000)), "callback was never released")?
+        .Continue
+    }?
+}
+
+priv fn shared_delete_drain(bus: SharedClient)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { Error } {
+    let events = bus.watch_events(EventFilter { kinds: [.ServerError] })?
+    defer release_listener(move events)
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    let wake = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move wake)
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let w = js.managed_push("TEST", ConsumerConfig { filter_subject: "foo", durable_name: "dur" })?
+        defer release_managed_push(move w)
+        scope {
+            let work = fork { blocked_delivery(w, ready, wake)? }
+            let action = try {
+                check(ready.wait_cancel(.Some(2000000000)), "callback never started")?
+                w.drain()?
+                js.delete_consumer(w.key())?
+                check(!w.is_closed() && events.try_next().is_none(), "cleanup ran before handler finished")?
+            }
+            wake.notify_all()
+            let outcome = std.tasks.Task.join(move work)
+            joined(move action)?
+            want_error(outcome, .NotFound)?
+            let event = await_kind(events, .ServerError, 1000)?
+            check(event.sid == w.sid() && event.detail.contains("consumer not found") && w.is_closed(),
+                  "missing consumer error reported for the wrong subscription or before cleanup")?
+        }
+    }
+}
+
+// @go test/js.TestJetStreamDrainFailsToDeleteConsumer js
+priv fn legacy_delete_during_drain() needs { TestHost } fails { Error } {
+    legacy_queued_delete()?
+    with_shared(opts()?, SharedOptions {}) { bus => shared_delete_drain(bus)? }?
+}
+
+priv fn legacy_queued_delete() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let _ = s.js.publish(mut c, "foo", "hi")?
+    let sub = s.js.managed_push(mut c, "TEST", ConsumerConfig { durable_name: "dur", filter_subject: "foo" })?
+    defer release_push(mut c, move sub)
+    // Keep a delivery buffered so the drain starts before the application
+    // finishes processing it. An independent delete wins the race.
+    pending_exact(mut c, sub.sid, 1, 2000)?
+    sub.drain(mut c)?
+    s.js.delete_consumer(mut c, sub.consumer)?
+    let result = try sub.consume(mut c, 1000) { _conn, _m => .Continue }
+    if result is .Err(e) {
+        check(e.reason.contains("consumer not found"), "unexpected drain failure ${e.reason}")?
+        return
+    }
+    let end = deadline_ms(1000)
+    while std.sys.Clock.now() < end {
+        while next_event(mut c) is .Some(e) {
+            if e.detail.contains("consumer not found") { return }
+        }
+        if (try pump(mut c, end)) is .Err(err) && err.kind != .Timeout {
+            check(err.reason.contains("consumer not found"), "unexpected error ${err.reason}")?
+            return
+        }
+    }
+    fail invalid("drain did not report a missing consumer")
+}
+
+priv fn legacy_cancel_push(mut c: Client, js: JetStream, cancel: bool)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    let sub = js.managed_push(mut c, "TEST", ConsumerConfig { filter_subject: "bar" })?
+    defer release_push(mut c, move sub)
+    if cancel {
+        let got = 0u64
+        scope {
+            let token = std.tasks.scope_token()
+            let outcome = try sub.consume(mut c, 3000) { _conn, _m =>
+                got += 1
+                if got == 50 { token.cancel() }
+                .Continue
+            }
+            if outcome is .Err(e) && e.kind != .Cancelled { fail e.clone() }
+            check(token.is_cancelled(), "callback never canceled its context")?
+        }
+        check(got >= 50, "canceled before 50 deliveries")?
+    } else { sub.unsubscribe(mut c)? }
+    let end = deadline_ms(2000)
+    loop {
+        let info = try js.consumer_info(mut c, sub.consumer)
+        if info.is_err() { expect_missing(info)?; return }
+        if std.sys.Clock.now() >= end { fail invalid("consumer still active after two seconds") }
+        wait_ms(15)?
+    }
+}
+
+// @go test/js.TestJetStreamSubscribeContextCancel js
+priv fn legacy_cancel_subscription() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "TEST", subjects: ["foo", "bar", "baz", "foo.*"] })?
+    for _ in 0..100 { let _ = js.publish(mut c, "bar", "foo")? }
+    let errors = ""
+    go_row(mut errors, 0, try legacy_cancel_push(mut c, js, true))
+    go_row(mut errors, 1, try legacy_cancel_push(mut c, js, false))
+    check(errors.is_empty(), errors)?
+}

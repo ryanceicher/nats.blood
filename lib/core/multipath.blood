@@ -1,0 +1,63 @@
+namespace nats
+
+// Linux UAPI linux/in.h and linux/tcp.h. The Blood standard library
+// exposes socket and getsockopt but not these two protocol constants.
+priv const IPPROTO_MPTCP: i32 = 262
+priv const TCP_IS_MPTCP: i32 = 43
+
+/// Opt into Linux Multipath TCP for this scope, including reconnects.
+/// Unsupported hosts use TCP. A peer without MPTCP support negotiates a
+/// regular TCP connection. The original host remains the TLS identity.
+pub layer Dialer.Multipath(enabled: bool): Dialer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, Native } {
+    fn connect(host: str, port: u16, deadline_ns: u64) -> Dialed fails { Error } {
+        dial_routes(host, port, deadline_ns, 0, enabled)?
+    }
+
+    fn configured(host: str, port: u16, deadline_ns: u64, policy: TcpDialer, requested: Option<bool>)
+        -> Dialed fails { Error } {
+        dial_routes(host, port, deadline_ns, policy.fallback_delay_ms, requested ?? enabled)?
+    }
+    fn routes(host: str, port: u16, _deadline_ns: u64, requested: Option<bool>) -> Option<TcpRoutes> fails { Error } {
+        .Some(TcpRoutes { targets: addresses(host, port)?, multipath: requested ?? enabled })
+    }
+}
+
+priv fn start_multipath(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart
+    needs { std.sys.Net, Native } fails { Error } {
+    let family = if addr.is_v6() { std.os.AF_INET6 } else { std.os.AF_INET }
+    let flags = std.os.SOCK_STREAM | std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC
+    let raw = Native.socket(family, flags, IPPROTO_MPTCP) catch {
+        _ => fail Error { kind: .Unsupported, reason: "multipath socket unavailable" }
+    }
+    let fd = std.os.from_raw(raw)
+    errdefer std.sys.Net.close_quiet(move fd)
+    let (name, n) = std.os.sockaddr_encode(addr)
+    if (try Native.connect(raw, name, n)) is .Err(e) {
+        if e.code != std.os.EINPROGRESS && e.code != std.os.EINTR {
+            fail network_error(std.sys.io_of(e.code, ""))
+        }
+        return .InProgress { fd }
+    }
+    std.sys.Net.connect_finish(fd) catch { e => fail network_error(e) }
+    .Connected { fd }
+}
+
+priv fn query_multipath(fd: std.os.Fd) -> Option<bool> needs { Native } {
+    if !(std.os.target() is .Linux) { return .None }
+    let value = std.os.SockValue { bytes: [0; 128] }
+    let size = std.os.SockLen { len: 4 }
+    loop {
+        let result = try Native.getsockopt(fd.borrow().raw_fd(), std.os.IPPROTO_TCP, TCP_IS_MPTCP, mut value, mut size)
+        match result {
+            .Ok(_) => return .Some(std.bytes.load_u32_le(value.bytes, 0) != 0),
+            .Err(e) => { if e.code != std.os.EINTR { return .None } },
+        }
+    }
+}
+
+/// None when disconnected or when the kernel cannot report the protocol.
+pub fn multipath_tcp(c: Client) -> Option<bool> {
+    if c.status != .Connected && c.status != .Draining { return .None }
+    c.wire.stream.socket.multipath
+}

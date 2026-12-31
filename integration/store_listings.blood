@@ -1,0 +1,46 @@
+namespace verify
+
+priv fn list_stores(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    // Streams on matching subjects are not necessarily bucket backing streams.
+    let _ = js.create_stream(mut c, nats.StreamConfig {
+        name: "RESERVED", storage: .Memory, subjects: [r"$KV.skip.>", r"$O.skip.C.>"],
+    })?
+    for i in 0..258 {
+        let _ = js.create_key_value(mut c, nats.KeyValueConfig { bucket: "cache_$i", storage: .Memory })?
+    }
+    for i in 0..3 {
+        let _ = js.create_object_store(mut c, nats.ObjectStoreConfig { bucket: "data_$i", storage: .Memory })?
+    }
+    let names = js.iter_key_value_names()?
+    expect(names.buffered() == 0 && !names.is_closed(), "eager bucket names")?
+    expect(names.next(mut c)?.is_some() && names.buffered() >= 257, "missing bucket name page")?
+    names.stop()
+    expect(names.buffered() == 0 && names.is_closed() && names.next(mut c)?.is_none(), "name iterator did not stop")?
+    let kv = js.iter_key_value_stores()?
+    expect(kv.buffered() == 0, "eager store list")?
+    let seen: Map<str, bool> = Map.new()
+    while kv.next(mut c)? is .Some(bucket) {
+        expect(bucket.bucket.starts_with("cache_") && bucket.history == 1 && kv.buffered() < 256, "invalid KV status")?
+        seen.insert(bucket.bucket, true)
+    }
+    expect(seen.len() == 258 && kv.is_closed() && kv.missing() == 0, "wrong bucket count")?
+    let objects = js.iter_object_stores()?
+    let .Some(first) = objects.next(mut c)? else { fail invalid("missing object store") }
+    expect(first.bucket.starts_with("data_") && objects.collect(mut c)?.len() == 2, "object store tail")?
+    expect(js.object_store_names(mut c)?.len() == 3 && js.key_value_names(mut c)?.len() == 258, "unrelated stream leaked")?
+}
+
+priv fn list_shared_stores(js: nats.SharedJetStream) needs { nats.Messaging } fails { nats.Error } {
+    let names = js.iter_object_store_names()?
+    expect(names.collect_shared()?.len() == 3 && names.is_closed() && names.missing() == 0, "shared store names")?
+    let stores = js.iter_key_value_stores()?
+    let .Some(key_value) = stores.next_shared()? else { fail invalid("missing KV store") }
+    expect(key_value.bucket.starts_with("cache_") && stores.buffered() == 255, "shared KV first page")?
+    expect(stores.collect_shared()?.len() == 257 && stores.is_closed(), "shared KV tail")?
+    let objects = js.iter_object_stores()?
+    let .Some(first) = objects.next_shared()? else { fail invalid("missing shared objects") }
+    expect(first.bucket.starts_with("data_") && !objects.is_closed(), "invalid shared object store status")?
+    objects.stop()
+    expect(objects.next_shared()?.is_none() && objects.buffered() == 0, "shared status stop")?
+    expect(js.key_value_names()?.len() == 258 && js.object_stores()?.len() == 3, "shared bucket counts")?
+}

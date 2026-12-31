@@ -1,0 +1,123 @@
+namespace nats
+
+/// Choose the caller's absolute deadline or a relative wait, never both.
+@derive(Copy)
+pub struct NextOptions {
+    context: Option<RequestContext> = .None,
+    max_wait_ms: Option<i64> = .None,
+}
+
+priv fn next_deadline(opts: NextOptions) -> u64 needs { std.sys.Clock } fails { Error } {
+    if opts.max_wait_ms is .Some(ms) {
+        if opts.context.is_some() { fail invalid("cannot specify both NextMaxWait and NextContext") }
+        if ms <= 0 { fail invalid("next timeout must be positive") }
+        return deadline_ms(ms.to_u64())
+    }
+    if opts.context.is_none() { return std.u64.MAX }
+    resolve_deadline(opts.context, false)?
+}
+
+pub fn Messages.next_with(mut s: Messages, mut c: Client, opts: NextOptions)
+    -> Option<Message> needs { Network } fails { Error } {
+    let deadline = next_deadline(opts)?
+    let msg = Message.empty()
+    let more = next_until(mut s, mut c, mut msg, deadline, false) catch {
+        e => {
+            if opts.context.is_some() { fail context_error(move e, deadline) }
+            fail e
+        },
+    }
+    if more { .Some(msg) } else { .None }
+}
+
+pub fn SharedMessages.next_with(mut feed: SharedMessages, opts: NextOptions)
+    -> Option<Message> needs { Messaging, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    let deadline = next_deadline(opts)?
+    shared_next_until(mut feed, deadline) catch {
+        e => {
+            if opts.context.is_some() { fail context_error(move e, deadline) }
+            fail e
+        },
+    }
+}
+
+/// Signed sizes allow validation before converting external input to the
+/// unsigned wire representation. One and Bytes cannot take a second cap.
+@derive(Copy)
+pub enum FetchLimit { Messages(i64), Bytes(i64), One }
+
+pub struct FetchParameters {
+    context: Option<RequestContext> = .None,
+    max_wait_ns: Option<i64> = .None,
+    max_bytes: Option<i64> = .None,
+    heartbeat_ms: Option<i64> = .None,
+}
+
+priv fn positive_size(size: i64) -> u64 fails { Error } {
+    if size <= 0 { fail invalid("pull limit must be positive") }
+    size.to_u64()
+}
+
+priv fn resolve_fetch(limit: FetchLimit, params: FetchParameters, legacy: bool, default_ms: u64)
+    -> FetchOptions needs { std.sys.Clock } fails { Error } {
+    let opts = FetchOptions { wait_ms: default_ms }
+    if params.max_bytes is .Some(cap) { opts.max_bytes = positive_size(cap)? }
+    match limit {
+        .Messages(n) => opts.batch = positive_size(n)?,
+        .Bytes(size) => {
+            if opts.max_bytes != 0 { fail invalid("fetch_bytes already specifies a byte limit") }
+            opts.batch = 1000000
+            opts.max_bytes = positive_size(size)?
+        },
+        .One => { if opts.max_bytes != 0 { fail invalid("a single message cannot have a byte limit") } },
+    }
+    if params.heartbeat_ms is .Some(ms) {
+        if ms < 0 { fail invalid("negative pull heartbeat") }
+        opts.heartbeat_ms = .Some(ms.to_u64())
+    }
+    if params.max_wait_ns is .Some(wait) {
+        if params.context.is_some() { fail invalid("cannot specify both FetchMaxWait and FetchContext") }
+        if wait <= 0 { fail invalid("pull wait must be positive") }
+        opts.wait_ms = 1 + (wait.to_u64() - 1) / 1000000
+        if opts.wait_ms > 86400000 { fail invalid("invalid fetch wait") }
+        opts.deadline_ns = std.sys.Clock.now() + wait.to_u64()
+    } else if params.context is .Some(ctx) {
+        if ctx == .Background && legacy { fail invalid("context requires a deadline") }
+        let deadline = resolve_deadline(params.context, false) catch {
+            Error { kind: .DeadlineExceeded, .. } if !legacy => fail invalid("fetch context has expired"),
+            e => fail e,
+        }
+        if deadline != std.u64.MAX {
+            opts.deadline_ns = deadline
+            let budget = remaining_ms(deadline) catch {
+                _ => { if legacy { fail deadline_exceeded() }; fail invalid("fetch context has expired") },
+            }
+            opts.wait_ms = std.num.min(86400000u64, budget)
+        } else if legacy { opts.deadline_ns = deadline_ms(default_ms) }
+    }
+    // Give the server time to end the request before the local cutoff.
+    if opts.deadline_ns != std.u64.MAX && opts.wait_ms >= 10 {
+        opts.wait_ms -= std.num.min(100u64, opts.wait_ms / 10)
+    }
+    let _ = fetch_heartbeat(opts)?
+    opts
+}
+
+/// Validate dynamic options for an ordinary pull or consume operation.
+pub fn FetchOptions.checked(limit: FetchLimit, params: FetchParameters) -> FetchOptions
+    needs { std.sys.Clock } fails { Error } {
+    resolve_fetch(limit, params, false, 30000)?
+}
+
+pub fn PullConsumer.fetch_with(mut p: PullConsumer, mut c: Client, limit: FetchLimit, params: FetchParameters)
+    -> MessageBatch needs { Network } fails { Error } {
+    let opts = resolve_fetch(limit, params, p.subscription, if p.subscription { p.js.timeout_ms } else { 30000 })?
+    p.fetch(mut c, opts) catch {
+        e => {
+            if e.kind == .Timeout && params.context.is_some() && (p.subscription || std.sys.Clock.now() >= opts.deadline_ns) {
+                fail deadline_exceeded()
+            }
+            fail e
+        },
+    }
+}

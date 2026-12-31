@@ -1,0 +1,97 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go micro/test/service.TestAddEndpoint_Options core
+priv fn endpoint_options() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = add_service(mut c, test_service_config())?
+    defer release_service(mut c, move s)
+    for i in 1..3 {
+        let name = "test$i"
+        let ep = EndpointConfig { name: name.clone() }
+        if i == 1 {
+            ep.metadata.insert("hello", "world")
+            ep.metadata.insert("foo", "bar")
+        }
+        ep.metadata.insert("foo", "baz")
+        let _ = s.add_endpoint(mut c, ep)?
+        let result = endpoint_at(s.info(), name)?
+        check_metadata(result.metadata, "foo", "baz")?
+        if i == 1 { check_metadata(result.metadata, "hello", "world")? }
+        let .Some(meta) = result.metadata else { fail invalid("no metadata") }
+        check(meta.len() == 3 - i, "extra metadata fields")?
+    }
+}
+
+priv fn check_order_info(info: ServiceInfo) fails { Error } {
+    check_metadata(info.identity.metadata, "region", "east")?
+    check(info.endpoints.len() == 2, "expected two order endpoints")?
+    let base = endpoint_at(info, "default")?
+    let added = endpoint_at(info, "create")?
+    check_metadata(base.metadata, "owner", "team-d")?
+    check_metadata(added.metadata, "owner", "team-a")?
+    check_metadata(added.metadata, "tier", "gold")?
+    let .Some(fields) = added.metadata else { fail invalid("no endpoint metadata") }
+    check(fields.len() == 2 && !fields.contains("extra"), "caller mutation reached endpoint")?
+}
+
+priv fn change_meta(move data: Option<Map<str, str>>, key: str, value: str) fails { Error } {
+    let .Some(map) = move data else { fail invalid("missing metadata") }
+    map.insert(key.clone(), value.clone())
+    let _ = map.remove("tier")
+}
+
+// @go micro/test/service.TestServiceMetadataImmutable core
+priv fn service_snapshot_copy() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let cfg = ServiceConfig { name: "orders", version: "0.1.0" }
+    cfg.metadata.insert("region", "east")
+    let s = add_service(mut c, cfg)?
+    defer release_service(mut c, move s)
+    let def = default_endpoint("orders.default")
+    def.metadata.insert("owner", "team-d")
+    let _ = s.add_endpoint(mut c, def)?
+    let input: Map<str, str> = Map.new()
+    input.insert("owner", "team-a")
+    let ep = EndpointConfig { name: "create", metadata: input.clone() }
+    ep.metadata.insert("tier", "gold")
+    let _ = s.add_endpoint(mut c, ep)?
+    check(!input.contains("tier"), "incoming map modified")?
+    cfg.metadata.insert("region", "west")
+    def.metadata.insert("owner", "team-x")
+    ep.metadata.insert("owner", "team-b")
+    ep.metadata.insert("extra", "x")
+    let ServiceInfo { identity, endpoints, .. } = s.info()
+    change_meta(move identity.metadata, "region", "west")?
+    while (try endpoints.pop()) is .Ok(endpoint) {
+        change_meta(move endpoint.metadata, "owner", "team-b")?
+    }
+    let stats = s.stats()
+    change_meta(move stats.identity.metadata, "region", "west")?
+    check_order_info(s.info())?
+    for verb in [ServiceVerb.Ping, ServiceVerb.Info, ServiceVerb.Stats] {
+        let sub = control_subject(verb, "orders", "")?
+        let m = query_service(mut c, mut s, sub)?
+        check_metadata(m.decode_json<ServiceIdentity>()?.metadata, "region", "east")?
+        if verb == .Info { check_order_info(m.decode_json<ServiceInfo>()?)? }
+    }
+}
+
+// @go micro/test/service.TestServiceResetKeepsEndpointIdentity core
+priv fn service_reset_identity() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let cfg = ServiceConfig { name: "orders", version: "0.1.0", queue_group: "workers" }
+    let s = add_service(mut c, cfg)?
+    defer release_service(mut c, move s)
+    let _ = s.add_endpoint(mut c, EndpointConfig { name: "add", subject: "orders.add" })?
+    let _ = serve_reply(mut c, mut s, "orders.add", "ok", ServiceReply.new("ok"))?
+    let _ = serve_reply(mut c, mut s, "orders.add", "fail", ServiceReply.error("500", "failed", "")?)?
+    let before = s.stats()
+    check(before.endpoints[0].num_requests == 2 && before.endpoints[0].num_errors == 1, "pre-reset totals")?
+    s.reset()
+    let expected = EndpointStats { name: "add", subject: "orders.add", queue_group: "workers" }
+    check(std.json.encode(s.stats().endpoints[0]) == std.json.encode(expected), "endpoint identity or counters after reset")?
+}

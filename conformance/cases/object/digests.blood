@@ -1,0 +1,48 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/test/object.TestGetObjectDigestValue digest-files
+// @go test/object.TestGetObjectDigestValue legacy-digest-files
+// @go jetstream/test/object.TestDecodeObjectDigest digest-files
+// @go test/object.TestDecodeObjectDigest legacy-digest-files
+priv fn object_digest_vectors() needs { TestHost } fails { Error } {
+    let dir = setting("PORT_DIGEST_FILES")?
+    let ids = ["000100", "001000", "010000", "100000"]
+    let digests = [
+        "SHA-256=IdgP4UYMGt47rgecOqFoLrd24AXukHf5-SVzqQ5Psg8=",
+        "SHA-256=DZj4RnBpuEukzFIY0ueZ-xjnHY4Rt9XWn4Dh8nkNfnI=",
+        "SHA-256=RgaJ-VSJtjNvgXcujCKIvaheiX_6GRCcfdRYnAcVy38=",
+        "SHA-256=yan7pwBVnC1yORqqgBfd64_qAw6q9fNA60_KRiMMooE=",
+    ]
+    for i in 0..ids.len() {
+        let data = port_file("$dir/digester_test_bytes_${ids[i]}.txt")?
+        let hash = std.crypto.Sha256.new()
+        hash.update(data.view_of())
+        if port_id().contains("Decode") {
+            let decoded = decode_object_digest(digests[i])?
+            check(std.bytes.eq(decoded, hash.finish()), "decoded digest ${ids[i]}")?
+        } else {
+            check(object_digest(mut hash) == digests[i], "encoded digest ${ids[i]}")?
+        }
+        row_ok(i)
+    }
+}
+
+// @go jetstream/test/object.TestGetObjectDigestMismatch js
+// @go test/object.TestGetObjectDigestMismatch js
+priv fn object_extra_chunk() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "FOO")?
+    let _ = store.put_bytes(mut c, "A", "abc")?
+    let good = read_object(mut c, store, "A")?
+    check(std.bytes.eq(good.view_of(), "abc"), "unexpected original contents")?
+    let info = store.info(mut c, "A")?
+    let js = JetStream {}
+    let _ = js.publish(mut c, "$$O.FOO.C.${info.nuid}", "123")?
+    let reader = store.open_reader(mut c, "A") catch { e => fail js_diagnostic(move e, "reported at open, Go reports on read") }
+    defer release_reader(mut c, move reader)
+    let result = try { while reader.next_chunk(mut c)?.is_some() { continue } }
+    want_error(result, .DigestMismatch)?
+    check(reader.failure() is .Some(Error { kind: .DigestMismatch, .. }), "digest error missing on reader")?
+}

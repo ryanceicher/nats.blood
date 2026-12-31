@@ -1,0 +1,121 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn cool_service(mut c: Client, subject: str, queue: str) -> MicroService needs { Network } fails { Error } {
+    let cfg = ServiceConfig {
+        name: "CoolAddService", version: "0.1.0", description: "Add things together", queue_group: queue.clone(),
+    }
+    cfg.metadata.insert("basic", "metadata")
+    let s = add_service(mut c, cfg)?
+    errdefer release_service(mut c, move s)
+    let _ = s.add_endpoint(mut c, default_endpoint(subject))?
+    s
+}
+
+priv fn check_cool_identity(id: ServiceIdentity) fails { Error } {
+    check(id.name == "CoolAddService" && id.version == "0.1.0" && !id.id.is_empty(), "service identity")?
+    check_metadata(id.metadata, "basic", "metadata")?
+}
+
+priv fn multi_monitor(mut c: Client, mut services: Vec<MicroService>, verb: ServiceVerb) needs { Network } fails { Error } {
+    let subject = control_subject(verb, "CoolAddService", "")?
+    let reply = inbox(mut c)
+    let sid = subscribe(mut c, reply)?
+    publish_request(mut c, subject, reply, "")?
+    flush(mut c)?
+    for s in mut services { serve_controls(mut c, mut s)? }
+    let ids: Map<str, bool> = Map.new()
+    let total = 0u64
+    for _ in 0..5 {
+        let m = next_for(mut c, sid, 250)?
+        let id = m.decode_json<ServiceIdentity>()?
+        check_cool_identity(id)?
+        ids.insert(id.id.clone(), true)
+        if verb == .Ping {
+            check(m.decode_json<ServicePing>()?.response_type == "io.nats.micro.v1.ping_response", "ping type")?
+        } else {
+            let stats = m.decode_json<ServiceStats>()?
+            check(stats.endpoints.len() == 1, "endpoint count")?
+            total += stats.endpoints[0].num_requests
+        }
+    }
+    want_error(try next_for(mut c, sid, 250), .Timeout)?
+    unsubscribe(mut c, sid)?
+    check(ids.len() == 5, "service fan-out")?
+    if verb == .Stats { check(total == 50, "expected 50 requests across all services, got $total")? }
+}
+
+// @go micro/test/service.TestServiceBasics core
+priv fn micro_service_basics() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let services: Vec<MicroService> = []
+    defer std.Vec.drain_with(move services) { move svc => release_service(mut c, move svc) }
+    for _ in 0..5 { services.push(cool_service(mut c, "svc.add", "q")?) }
+    let rng = std.rand.seeded(11560)
+    for _ in 0..50 {
+        let r = request_async(mut c, "svc.add", Headers {}, "{ \"x\": 22, \"y\": 11 }", 1000)?
+        flush(mut c)?
+        let n = 0u64
+        let bad = rng.below(10) == 0
+        let answer = if bad { ServiceReply.error("500", "Unexpected error!", "")? }
+                     else { wait_ms(5 + rng.below(5))?; ServiceReply.new("42") }
+        for s in mut services {
+            if group_delivery(mut c, service_anchor(s)?)?.is_none() { continue }
+            let req = s.next(mut c, 1000)?
+            s.respond(mut c, move req, answer)?
+            n += 1
+        }
+        check(n == 1, "$n services handled a single queue request")?
+        let reply = finish_request(mut c, r)?
+        if bad { check(reply.service_error() is .Some(ServiceError { code: "500", .. }), "error code")? }
+        else { check(reply.text()? == "42", "addition response")? }
+    }
+    for s in services {
+        let info = s.info()
+        check_cool_identity(info.identity)?
+        check(info.description == "Add things together", "description")?
+    }
+    let subject = control_subject(.Info, "CoolAddService", "")?
+    let query = request_async(mut c, subject, Headers {}, "", 1000)?
+    flush(mut c)?
+    for s in mut services { serve_controls(mut c, mut s)? }
+    let info = finish_request(mut c, query)?.decode_json<ServiceInfo>()?
+    check_cool_identity(info.identity)?
+    multi_monitor(mut c, mut services, .Ping)?
+    multi_monitor(mut c, mut services, .Stats)?
+    services[0].reset()
+    check(services[0].stats().endpoints[0].num_requests == 0, "reset failed")?
+}
+
+// @go micro/test/service.TestCustomQueueGroupMultipleResponses core
+// @go micro/test/service.TestDisableQueueGroup core
+priv fn service_broadcast() needs { TestHost } fails { Error } {
+    let disabled = port_id().ends_with("DisableQueueGroup")
+    let c = open_test()?
+    defer close(move c)
+    let services: Vec<MicroService> = []
+    defer std.Vec.drain_with(move services) { move svc => release_service(mut c, move svc) }
+    let n = if disabled { 10u64 } else { 5u64 }
+    let subject = if disabled { "svc.add" } else { "foo" }
+    for i in 0..n {
+        let queue = if disabled { "" } else { "q-$i" }
+        services.push(cool_service(mut c, subject, queue)?)
+    }
+    let sid = subscribe(mut c, "rply")?
+    publish_request(mut c, subject, "rply", "req")?
+    flush(mut c)?
+    for i in 0..n {
+        if !disabled { wait_ms(10)? }
+        let req = services[i].next(mut c, 1000)?
+        let body = if disabled { "" } else { "$i" }
+        services[i].respond(mut c, move req, ServiceReply.new(body))?
+    }
+    let collected: Map<str, bool> = Map.new()
+    for _ in 0..n {
+        let m = next_for(mut c, sid, 1000)?
+        collected.insert(m.text()?, true)
+    }
+    if !disabled { for i in 0..n { check(collected.contains("$i"), "missing reply $i")? } }
+    want_error(try next_for(mut c, sid, 100), .Timeout)?
+}

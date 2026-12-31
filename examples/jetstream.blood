@@ -1,0 +1,22 @@
+namespace sample
+
+priv fn jetstream(opts: nats.Options) -> str needs { nats.Network } fails { nats.Error } {
+    nats.with_client(opts) { c =>
+        let js = nats.JetStream {}
+        let name = unique_name()?
+        let subject = "orders.$name.created"
+        let stream = nats.StreamConfig { name: name.clone(), subjects: [subject.clone()], storage: .Memory }
+        let _ = js.create_stream(mut c, stream)?
+        errdefer { let _ = try js.delete_stream(mut c, name) }
+
+        let cfg = nats.ConsumerConfig { durable_name: "orders" }
+        let consumer = js.create_consumer(mut c, name, cfg)?.consumer()
+        let pub_opts = nats.PublishOptions { msg_id: "order-42" }
+        let ack = js.publish_with(mut c, subject, "order 42", pub_opts)?
+        let msg = js.next_msg(mut c, consumer, 2000)?
+        let text = msg.text()?
+        msg.double_ack(mut c, 1000)?
+        js.delete_stream(mut c, name)?
+        "Confirmed $text at sequence ${ack.seq}"
+    }?
+}

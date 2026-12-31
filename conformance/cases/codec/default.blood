@@ -1,0 +1,209 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn default_callback(client: EncodedClient, id: str) needs { std.sys.Clock } fails { Error } {
+    let bytes = id.ends_with("Bytes")
+    let raw = id.contains("RawMsg")
+    let subject = if bytes { "enc_bytes" } else if id.ends_with("String") { "enc_string" } else { "cb_args" }
+    let reply = if id.ends_with("CB2") || raw { "foobar" } else { "" }
+    let text = "Hello World!"
+    let sid = client.subscribe(subject)?
+    if bytes {
+        let body = std.bytes.Bytes.new()
+        body.push_str(text)
+        client.publish(subject, Binding.single(move body))?
+    } else if reply.is_empty() {
+        client.publish(subject, Binding.single(text.clone()))?
+    } else { client.publish_request(subject, reply, Binding.single(text.clone()))? }
+    let n = if raw {
+        client.listen_raw(sid, 1000) { mut m =>
+            check(m.subject == subject && m.reply == reply, "callback subject or reply")?
+            check(std.bytes.eq(m.data.view_of(), text), "raw callback body")?
+            Flow.Stop
+        }?
+    } else if bytes {
+        client.listen<std.bytes.Bytes>(sid, 1000) { m, move data =>
+            check(m.subject == subject && m.reply == reply, "byte callback subject or reply")?
+            check(std.bytes.eq(data.view_of(), text) && std.bytes.eq(m.data.view_of(), text), "byte callback body")?
+            Flow.Stop
+        }?
+    } else {
+        client.listen<str>(sid, 1000) { m, move value =>
+            check(m.subject == subject && m.reply == reply, "callback subject or reply")?
+            check(value == text && m.text()? == text, "text callback body")?
+            Flow.Stop
+        }?
+    }
+    check(n == 1, "callback failed")?
+}
+
+// @go test/enc.TestEncBuiltinMarshalString core
+// @go test/enc.TestEncBuiltinMarshalBytes core
+// @go test/enc.TestEncBuiltinExtendedSubscribeCB core
+// @go test/enc.TestEncBuiltinExtendedSubscribeCB2 core
+// @go test/enc.TestEncBuiltinRawMsgSubscribeCB core
+priv fn enc_callback_arguments() needs { TestHost } fails { Error } {
+    let id = port_id()
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let client = EncodedClient.new(.Some(bus), "default")?
+        default_callback(client, id)?
+        check(client.last_error()?.is_none(), "unexpected callback error")?
+    }?
+}
+
+priv fn default_scalar<T: WireValue + std.Portable, R: WireValue + Eq + std.Json + std.Storable>(
+        client: EncodedClient, subject: str, move source: T, expected: R) needs { std.sys.Clock } fails { Error } {
+    let sid = client.subscribe(subject)?
+    client.publish(subject, Binding.single(move source))?
+    let n = client.listen<R>(sid, 1000) { m, move value =>
+        check(value == expected && m.decode_json<R>()? == expected, "encoded number")?
+        Flow.Stop
+    }?
+    check(n == 1, "missing numeric callback")?
+}
+
+priv fn default_scalars(ec: EncodedClient, id: str) needs { std.sys.Clock } fails { Error } {
+    if id.ends_with("Bool") {
+        let sid = ec.subscribe("enc_bool")?
+        let expected = false
+        ec.publish("enc_bool", Binding.single(expected))?
+        let n = ec.listen<bool>(sid, 1000) { m, move value =>
+            check(m.text()? == "$expected" && value == expected && m.decode_json<bool>()? == expected, "encoded boolean")?
+            if expected { Flow.Stop } else {
+                expected = true
+                ec.publish("enc_bool", Binding.single(expected))?
+                Flow.Continue
+            }
+        }?
+        check(n == 2, "expected callbacks for false and true")?
+    } else if id.ends_with("Float32") { default_scalar(ec, "enc_float", 22.0f32, 22.0f32)? }
+    else if id.ends_with("Float64") { default_scalar(ec, "enc_float", 22.22f64, 22.22f64)? }
+    else if id.ends_with("Int32") { default_scalar(ec, "enc_int", 22i64, 22i32)? }
+    else { default_scalar(ec, "enc_int", 22i64, 22i64)? }
+}
+
+// @go test/enc.TestEncBuiltinMarshalInt core
+// @go test/enc.TestEncBuiltinMarshalInt32 core
+// @go test/enc.TestEncBuiltinMarshalInt64 core
+// @go test/enc.TestEncBuiltinMarshalFloat32 core
+// @go test/enc.TestEncBuiltinMarshalFloat64 core
+// @go test/enc.TestEncBuiltinMarshalBool core
+priv fn enc_scalars() needs { TestHost } fails { Error } {
+    let id = port_id()
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let client = EncodedClient.new(.Some(bus), "default")?
+        default_scalars(client, id)?
+        check(client.last_error()?.is_none(), "unexpected async error")?
+    }?
+}
+
+priv fn enc_request_reply(bus: SharedClient, raw: bool) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let client = EncodedClient.new(.Some(bus), "default")?
+    let sid = client.subscribe("help")?
+    scope {
+        let service = fork {
+            let responder = EncodedClient.new(.Some(bus), "default")?
+            responder.listen<str>(sid, 1000) { m, move text =>
+                check(m.subject == "help" && text == "help me" && m.text()? == text, "request body")?
+                responder.publish(m.reply, Binding.single("I can help!"))?
+                .Stop
+            }?
+        }
+        let request = Binding.single("help me")
+        let result = try {
+            if raw {
+                let reply = client.request_raw("help", request, 1000)?
+                check(std.bytes.eq(reply.data.view_of(), "I can help!"), "raw message reply")?
+            } else {
+                let reply = client.request<str, str>("help", request, 1000)?
+                check(reply == "I can help!", "string reply")?
+            }
+        }
+        check(joined(std.tasks.Task.join(move service))? == 1, "expected one request")?
+        joined(move result)?
+    }
+}
+
+// @go test/enc.TestEncBuiltinRequest core
+// @go test/enc.TestEncBuiltinRequestReceivesMsg core
+priv fn enc_default_request() needs { TestHost } fails { Error } {
+    let raw = port_id().ends_with("Msg")
+    with_shared(opts()?, SharedOptions {}) { bus => enc_request_reply(bus, raw)? }?
+}
+
+// @go test/enc.TestEncBuiltinConstructorErrs reject-core
+priv fn enc_constructor_errors() needs { TestHost } fails { Error } {
+    type_rejected("nil_connection", "type_mismatch")?
+    with_test_driver(opts()?) { bus =>
+        want_error(try EncodedClient.new(.None, "default"), .Invalid)?
+        want_error(try EncodedClient.new(.Some(bus), "foo22"), .Invalid)?
+        check(EncodedClient.new(.Some(bus), "default")?.encoding() == .Default, "default codec")?
+        stop_observed(bus)?
+        want_error(try EncodedClient.new(.Some(bus), "default"), .Closed)?
+        want_error(try bus.publish_json("foo", 1i64), .Closed)?
+    }?
+}
+
+// @go test/enc.TestEncBuiltinAsyncMarshalErr core
+priv fn enc_decode_failure_event() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let ec = EncodedClient.new(.Some(bus), "default")?
+        let sid = ec.subscribe("err_marshall")?
+        ec.publish("err_marshall", Binding.single("Hello World!"))?
+        ec.publish("err_marshall", Binding.single(22i64))?
+        let count = ec.listen<i64>(sid, 1000) { msg, move value =>
+            check(msg.sid == sid && value == 22, "decoder dispatched invalid input")?
+            Flow.Stop
+        }?
+        check(count == 1 && ec.last_error()?.is_none(), "decode failure poisoned subscription")?
+        let errors = 0u64
+        while bus.next_event() is .Some(e) {
+            if e.sid == sid && e.cause == .Some(.Decode) { errors += 1 }
+        }
+        check(errors == 1, "expected one listener decode error")?
+    }?
+}
+
+// @go test/enc.TestEncBuiltinEncodeNil core
+priv fn enc_nil_payload() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let ec = EncodedClient.new(.Some(bus), "default")?
+        let sid = ec.subscribe("foo")?
+        let source = Binding.single<Option<str>>(.None)
+        check(Encoding.Default.encode(source)?.len() == 0, "nil default value")?
+        ec.publish("foo", source)?
+        let n = ec.listen<Option<str>>(sid, 1000) { msg, move value =>
+            check(msg.data.len() == 0 && value.is_none(), "empty message payload")?
+            Flow.Stop
+        }?
+        check(n == 1, "missing nil callback")?
+    }?
+}
+
+// @go test/enc.TestEncBuiltinDecodeDefault reject-unit
+priv fn enc_unknown_destination() needs { TestHost } fails { Error } {
+    check(std.bytes.eq(json_bytes(22i64).view_of(), "22"), "default number encoding")?
+    type_rejected("decode", "type_argument")?
+    let ch = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move ch)
+    let target = Binding.channel(ch)
+    let data = Encoding.Default.encode(Binding.single(22i64))?
+    want_error(try Encoding.Default.decode_into(data.view_of(), mut target), .Decode)?
+    check(ch.len() == 0, "decoded into channel")?
+    let number = Binding.single(0i64)
+    Encoding.Default.decode_into(data.view_of(), mut number)?
+    check(number.value()? == 22, "default decode")?
+}
+
+// @go test/enc.TestEncDrainSupported core
+priv fn enc_drain() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let ec = EncodedClient.new(.Some(bus), "default")?
+        ec.publish("enc_int", Binding.single(22i64))?
+        ec.flush_timeout(1000)?
+        ec.drain(1000)?
+        let until = deadline_ms(1000)
+        while !bus.is_closed() { let _ = remaining(until)?; wait_ms(1)? }
+        check(ec.last_error()?.is_none(), "drain failed")?
+    }?
+}

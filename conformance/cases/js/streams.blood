@@ -1,0 +1,255 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/test/jetstream.TestCreateStream js-control
+priv fn js_stream_create() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, stream_spec("foo", "FOO.123"))?
+    row_ok(0)
+    for reserved in [false, true] {
+        let cfg = if reserved { stream_spec("foo_meta1", "FOO.meta1") } else { stream_spec("foo_meta", "FOO.meta") }
+        let key = if reserved { "_nats_version" } else { "name" }
+        let expected = if reserved { "2.10.0" } else { "test" }
+        cfg.metadata.insert("foo", "bar")
+        cfg.metadata.insert(key.clone(), expected.clone())
+        let info = js.create_stream(mut c, cfg)?
+        check(info.config.metadata.get_view("foo") == .Some("bar") &&
+              info.config.metadata.get_view(key) == .Some(expected), "metadata $key")?
+        row_ok(if reserved { 2 } else { 1 })
+    }
+    let defaults = JetStream {}
+    let _ = defaults.create_stream(mut c, stream_spec("foo_empty_ctx", "FOO.ctx"))?
+    row_ok(3)
+    for bad in ["foo.123", ""] {
+        want_error(try js.create_stream(mut c, stream_spec(bad, "FOO.123")), .Invalid)?
+        row_ok(if bad.is_empty() { 5 } else { 4 })
+    }
+    api_failure(try js.create_stream(mut c, stream_spec("foo", "BAR.123")), .Conflict, 10058)?
+    row_ok(6)
+    js_timeout() { short => try short.create_stream(mut c, stream_spec("foo", "BAR.123")) }?
+    row_ok(7)
+}
+
+priv fn stream_subject(mut c: Client, js: JetStream, name: str, subject: str) needs { Network } fails { Error } {
+    let info = js.stream_info(mut c, name)?
+    check(info.config.subjects.len() == 1 && info.config.subjects[0] == subject, "expected $name to bind $subject")?
+}
+
+// @go jetstream/test/jetstream.TestCreateOrUpdateStream js-control
+priv fn js_stream_upsert() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let defaults = JetStream {}
+    let _ = js.create_or_update_stream(mut c, stream_spec("foo", "FOO.1"))?
+    row_ok(0)
+    let _ = defaults.create_or_update_stream(mut c, stream_spec("foo-o", "FOO.12"))?
+    row_ok(1)
+    want_error(try js.create_or_update_stream(mut c, stream_spec("foo.123", "FOO-123")), .Invalid)?
+    row_ok(2)
+    want_error(try js.create_or_update_stream(mut c, stream_spec("", "FOO-1234")), .Invalid)?
+    row_ok(3)
+    let _ = js.create_or_update_stream(mut c, stream_spec("foo", "BAR-123"))?
+    stream_subject(mut c, js, "foo", "BAR-123")?
+    row_ok(4)
+    js_timeout() { short => try short.create_or_update_stream(mut c, stream_spec("foo", "BAR-1234")) }?
+    row_ok(5)
+    let _ = defaults.create_or_update_stream(mut c, stream_spec("sample-foo-1", "SAMPLE-FOO-123"))?
+    stream_subject(mut c, defaults, "sample-foo-1", "SAMPLE-FOO-123")?
+    row_ok(6)
+    want_error(try js.create_or_update_stream(mut c, stream_spec("sample-foo.123", "SAMPLE-FOO-1234")), .Invalid)?
+    row_ok(7)
+    want_error(try js.create_or_update_stream(mut c, stream_spec("", "SAMPLE-FOO-123")), .Invalid)?
+    row_ok(8)
+    js_timeout() { short => try short.create_or_update_stream(mut c, stream_spec("sample-foo-2", "SAMPLE-FOO-123456")) }?
+    row_ok(9)
+}
+
+// @go jetstream/test/jetstream.TestUpdateStream js-control
+priv fn js_stream_update() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let _ = test_stream(mut c, "foo", "FOO.123")?
+    let js = JetStream { timeout_ms: 10000 }
+    let defaults = JetStream {}
+    let _ = js.update_stream(mut c, stream_spec("foo", "BAR.123"))?
+    stream_subject(mut c, js, "foo", "BAR.123")?
+    row_ok(0)
+    let _ = defaults.update_stream(mut c, stream_spec("foo", "FOO.123"))?
+    stream_subject(mut c, defaults, "foo", "FOO.123")?
+    row_ok(1)
+    let cfg = stream_spec("foo", "BAR.123")
+    cfg.metadata.insert("foo", "bar")
+    cfg.metadata.insert("name", "test")
+    let _ = js.update_stream(mut c, cfg)?
+    stream_subject(mut c, js, "foo", "BAR.123")?
+    let updated = js.stream_info(mut c, "foo")?.config.metadata
+    check(updated.get_view("foo") == .Some("bar") && updated.get_view("name") == .Some("test"), "metadata update")?
+    row_ok(2)
+    for bad in ["foo.123", ""] {
+        want_error(try js.update_stream(mut c, stream_spec(bad, "FOO.123")), .Invalid)?
+        row_ok(if bad.is_empty() { 4 } else { 3 })
+    }
+    api_failure(try js.update_stream(mut c, stream_spec("bar", "FOO.123")), .NotFound, 10059)?
+    row_ok(5)
+    js_timeout() { short => try short.update_stream(mut c, stream_spec("foo", "FOO.123")) }?
+    row_ok(6)
+}
+
+// @go jetstream/test/jetstream.TestStream js-control
+priv fn js_stream_lookup() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let _ = test_stream(mut c, "foo", "FOO.123")?
+    let js = JetStream { timeout_ms: 10000 }
+    let index = 0u64
+    for context in [js.clone(), JetStream {}] {
+        let s = context.stream(mut c, "foo")?
+        check(s.cached_info().config.name == "foo", "cached stream identity")?
+        row_ok(index)
+        index += 1
+    }
+    for bad in ["foo.123", ""] {
+        want_error(try js.stream(mut c, bad), .Invalid)?
+        row_ok(if bad.is_empty() { 3 } else { 2 })
+    }
+    api_failure(try js.stream(mut c, "bar"), .NotFound, 10059)?
+    row_ok(4)
+    js_timeout() { short => try short.stream(mut c, "foo") }?
+    row_ok(5)
+}
+
+// @go jetstream/test/jetstream.TestDeleteStream js
+priv fn js_stream_delete() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let _ = test_stream(mut c, "foo", "FOO.123")?
+    let _ = test_stream(mut c, "bar", "BAR.123")?
+    let js = JetStream { timeout_ms: 20000 }
+    js.delete_stream(mut c, "foo")?
+    row_ok(0)
+    let defaults = JetStream {}
+    defaults.delete_stream(mut c, "bar")?
+    row_ok(1)
+    for bad in ["foo.123", ""] {
+        want_error(try js.delete_stream(mut c, bad), .Invalid)?
+        row_ok(if bad.is_empty() { 3 } else { 2 })
+    }
+    api_failure(try js.delete_stream(mut c, "foo"), .NotFound, 10059)?
+    row_ok(4)
+}
+
+// @go jetstream/test/jetstream.TestStreamNameBySubject js-control
+priv fn js_name_lookup() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let _ = test_stream(mut c, "foo", "FOO.*")?
+    let _ = test_stream(mut c, "bar", "BAR.ABC")?
+    let js = JetStream {}
+    let errors = ""
+    let long = JetStream { timeout_ms: 10000 }
+    go_row(mut errors, 0, try { check(long.stream_name_by_subject(mut c, "FOO.123")? == "foo", "explicit subject")? })
+    go_row(mut errors, 1, try { check(js.stream_name_by_subject(mut c, "FOO.123")? == "foo", "default context")? })
+    go_row(mut errors, 2, try { check(js.stream_name_by_subject(mut c, "BAR.*")? == "bar", "wildcard")? })
+    go_row(mut errors, 3, try { let _ = js.stream_name_by_subject(mut c, ">")? })
+    go_row(mut errors, 4, try expect_missing(try js.stream_name_by_subject(mut c, "BAR.XYZ")))
+    go_row(mut errors, 5, try want_error(try js.stream_name_by_subject(mut c, "FOO.>.123"), .Invalid))
+    go_row(mut errors, 6, try js_timeout() { short => try short.stream_name_by_subject(mut c, "FOO.123") })
+    check(errors.is_empty(), errors)?
+}
+
+priv fn list_size(js: JetStream, mut c: Client, names: bool, filter: str) -> u64
+    needs { Network } fails { Error } {
+    let n: u64 = 0
+    if names {
+        let list = js.iter_stream_names(filter)?
+        while list.next(mut c)?.is_some() { n += 1 }
+    } else {
+        let list = js.iter_streams(filter)?
+        while list.next(mut c)?.is_some() { n += 1 }
+    }
+    n
+}
+
+// @go jetstream/test/jetstream.TestListStreams js-control
+// @go jetstream/test/jetstream.TestStreamNames js-control
+priv fn js_stream_pages() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let names = port_id().ends_with("StreamNames")
+    let js = JetStream { timeout_ms: 10000 }
+    let defaults = JetStream {}
+    let total: u64 = if names { 500 } else { 260 }
+    check(list_size(js, mut c, names, "")? == 0, "empty account")?
+    row_ok(2)
+    let context = if names { js.clone() } else { defaults.clone() }
+    for i in 0..total {
+        if i == 100 {
+            check(list_size(context, mut c, names, "FOO.500")? == 0, "unmatched filter")?
+            row_ok(4)
+        }
+        let _ = defaults.create_stream(mut c, stream_spec("foo$i", "FOO.$i"))?
+        if i == 259 {
+            check(list_size(defaults, mut c, names, "FOO.123")? == 1, "subject filter")?
+            row_ok(3)
+        }
+    }
+    check(list_size(js, mut c, names, "")? == total, "incomplete stream listing")?
+    row_ok(0)
+    check(list_size(defaults, mut c, names, "")? == total, "listing with default deadline")?
+    row_ok(1)
+    js_timeout() { short => try list_size(short, mut c, names, "") }?
+    row_ok(5)
+}
+
+// @go test/js.TestJetStreamTransform js
+// @go jetstream/test/jetstream.TestJetStreamTransform js
+priv fn js_transform_source() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = js.create_stream(mut c, StreamConfig {
+        name: "ORIGIN", subjects: ["test"], storage: .Memory,
+        subject_transform: .Some(SubjectTransform { src: ">", dest: "transformed.>" }),
+    })?
+    publish(mut c, "test", "1")?
+    let _ = js.create_stream(mut c, StreamConfig {
+        name: "SOURCING", storage: .Memory,
+        sources: [StreamSource {
+            name: "ORIGIN", subject_transforms: [SubjectTransform { src: ">", dest: "fromtest.>" }],
+        }],
+    })?
+    if legacy_test() {
+        let push = js.subscribe_push(mut c, "SOURCING", ConsumerConfig { filter_subject: "fromtest.>", mem_storage: true })?
+        defer release_push(mut c, move push)
+        check(push.next(mut c, 1000)?.subject == "fromtest.transformed.test", "push transform")?
+        return
+    }
+    let consumer = js.create_consumer(mut c, "SOURCING", ConsumerConfig { filter_subject: "fromtest.>", mem_storage: true })?
+    let m = js.next_msg(mut c, consumer.consumer(), 5000)?
+    check(m.subject == "fromtest.transformed.test", "two subject transforms")?
+}
+
+// @go jetstream/test/jetstream.TestStreamSourceWithConsumer js
+priv fn js_sourced_consumer() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "UP", "up")?
+    let _ = s.create_or_update_consumer(mut c, ConsumerConfig {
+        durable_name: "C", deliver_subject: "deliver", ack_policy: .FlowControl, idle_heartbeat: 1000000000,
+    })?
+    let js = JetStream {}
+    let _ = js.create_stream(mut c, StreamConfig {
+        name: "DOWN", sources: [StreamSource {
+            name: "UP", consumer: .Some(StreamConsumerSource { name: "C", deliver_subject: "deliver" }),
+        }],
+    })?
+    let _ = js.publish(mut c, "up", "hello")?
+    let end = deadline_ms(5000)
+    while js.stream_info(mut c, "DOWN")?.state.messages != 1 {
+        let _ = remaining_ms(end)?
+        wait_ms(100)?
+    }
+}

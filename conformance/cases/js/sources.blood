@@ -1,0 +1,158 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn wait_stream_count(mut c: Client, stream: str, expected: u64, timeout_ms: u64) needs { Network } fails { Error } {
+    let js = JetStream {}
+    let end = deadline_ms(timeout_ms)
+    loop {
+        let n = js.stream_info(mut c, stream)?.state.messages
+        if n == expected { return }
+        if std.sys.Clock.now() >= end { fail invalid("stream $stream has $n of $expected messages") }
+        wait_ms(15)?
+    }
+}
+
+priv fn source_cross_domain(mut hub: Client, mut leaf: Client, mirror: bool) needs { Network } fails { Error } {
+    let js = JetStream { timeout_ms: 20000 }
+    let _ = js.create_stream(mut hub, stream_spec("TEST", "foo"))?
+    let _ = js.publish(mut hub, "foo", "msg1")?
+    let _ = js.publish(mut hub, "foo", "msg2")?
+    let source = StreamSource.from_domain("TEST", "HUB")?
+    let cfg = StreamConfig { name: "MIRROR" }
+    if mirror { cfg.mirror = .Some(source) } else { cfg.sources.push(move source) }
+    let before = std.json.encode(cfg)
+    let _ = js.create_stream(mut leaf, cfg)?
+    check(std.json.encode(cfg) == before, "configuration changed")?
+    wait_stream_count(mut leaf, "MIRROR", 2, 5000)?
+    let _ = js.publish(mut leaf, "foo", "msg3")?
+    wait_stream_count(mut leaf, "MIRROR", 3, 5000)?
+    let remote = JetStream.domain("HUB")?
+    let _ = remote.stream(mut leaf, "TEST")?
+    let _ = remote.publish(mut leaf, "foo", "msg4")?
+    let s = remote.stream(mut leaf, "TEST")?
+    check(s.cached_info().state.messages == 4, "remote stream message count")?
+}
+
+// @go jetstream/test/jetstream.TestCreateStreamMirrorCrossDomains js-leaf
+priv fn js_mirror_across_domains() needs { TestHost } fails { Error } {
+    let hub = open_test()?
+    defer close(move hub)
+    let leaf = connect_with(Options { servers: [setting("PORT_LEAF")?] })?
+    defer close(move leaf)
+    source_cross_domain(mut hub, mut leaf, true)?
+    row_ok(0)
+    let js = JetStream {}
+    js.delete_stream(mut leaf, "MIRROR")?
+    js.delete_stream(mut hub, "TEST")?
+    source_cross_domain(mut hub, mut leaf, false)?
+    row_ok(1)
+}
+
+priv fn remote_source_api(info: StreamInfo) -> str fails { Error } {
+    check(info.config.sources.len() == 1, "expected one cross-domain source")?
+    let .Some(ext) = info.config.sources[0].external else { fail invalid("external API missing") }
+    check(!ext.api.is_empty(), "external prefix missing")?
+    ext.api.clone()
+}
+
+// @go jetstream/test/jetstream.TestCreateOrUpdateStreamCrossDomains js-leaf
+priv fn js_upsert_across_domains() needs { TestHost } fails { Error } {
+    let hub = open_test()?
+    defer close(move hub)
+    let _ = test_stream(mut hub, "TEST", "foo")?
+    let leaf = connect_with(Options { servers: [setting("PORT_LEAF")?] })?
+    defer close(move leaf)
+    let js = JetStream {}
+    let cfg = StreamConfig { name: "SOURCE", sources: [StreamSource.from_domain("TEST", "HUB")?] }
+    let _ = js.create_or_update_stream(mut leaf, cfg)?
+    let prefix = remote_source_api(js.stream_info(mut leaf, "SOURCE")?)?
+    cfg.subjects = ["bar"]
+    let _ = js.create_or_update_stream(mut leaf, cfg)?
+    let updated = js.stream_info(mut leaf, "SOURCE")?
+    check(remote_source_api(updated)? == prefix && updated.config.subjects.len() == 1 &&
+          updated.config.subjects[0] == "bar", "updating lost a subject or the external API")?
+}
+
+// @go jetstream/test/jetstream.TestPromoteMirrorToStream js
+priv fn js_promote_mirror() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = test_stream(mut c, "SOURCE", "foo")?
+    for _ in 0..10 { let _ = js.publish(mut c, "foo", "hello")? }
+    let _ = js.create_stream(mut c, StreamConfig {
+        name: "MIRROR", mirror: .Some(StreamSource { name: "SOURCE" }),
+    })?
+    wait_stream_count(mut c, "MIRROR", 10, 5000)?
+    let _ = js.update_stream(mut c, stream_spec("MIRROR", "bar"))?
+    let current = js.stream_info(mut c, "MIRROR")?
+    check(current.config.mirror.is_none() && current.config.subjects.len() == 1 &&
+          current.config.subjects[0] == "bar", "mirror promotion")?
+}
+
+priv fn stream_config_match(mut c: Client, cfg: StreamConfig) needs { Network } fails { Error } {
+    let js = JetStream {}
+    let got = js.create_stream(mut c, cfg)?.config
+    got.metadata = Map.new()
+    // The Go field is a zero-value struct. Blood distinguishes absent and
+    // present, even for the default pair of zero limits.
+    if cfg.consumer_limits.is_none() && got.consumer_limits is .Some(limits) &&
+       limits.inactive_threshold == 0 && limits.max_ack_pending == 0 { got.consumer_limits = .None }
+    check(std.json.encode(got) == std.json.encode(cfg), "config mismatch ${cfg.name} - ${std.json.encode(got)}")?
+}
+
+// @go test/js.TestStreamConfigMatches js
+// @go jetstream/test/jetstream.TestStreamConfigMatches js
+priv fn js_config_roundtrip() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let transform = SubjectTransform { src: ">", dest: "transformed.>" }
+    let base = StreamConfig {
+        name: "stream", max_consumers: 10, max_msgs: 100, max_bytes: 1000, max_age: 100000000000,
+        max_msgs_per_subject: 1000, max_msg_size: 10000, num_replicas: 1, duplicate_window: 10000000000,
+        subject_transform: .Some(transform.clone()),
+    }
+    let cfg = base.clone()
+    cfg.description = "desc"
+    cfg.subjects = ["foo.*"]
+    cfg.retention = .WorkQueue
+    cfg.discard = .New
+    cfg.discard_new_per_subject = true
+    cfg.storage = .Memory
+    cfg.no_ack = true
+    cfg.deny_delete = true
+    cfg.allow_rollup_hdrs = true
+    cfg.compression = .S2
+    cfg.first_seq = 5
+    cfg.republish = .Some(RePublish { src: ">", dest: "RP.>", headers_only: true })
+    cfg.allow_direct = true
+    cfg.consumer_limits = .Some(StreamConsumerLimits { inactive_threshold: 10000000000, max_ack_pending: 500 })
+    stream_config_match(mut c, cfg)?
+    let source = StreamSource { name: "stream", opt_start_seq: 10, subject_transforms: [transform] }
+    let mirror = base.clone()
+    mirror.name = "mirror"
+    mirror.mirror = .Some(source.clone())
+    mirror.mirror_direct = true
+    stream_config_match(mut c, mirror)?
+    base.name = "sourcing"
+    base.subjects = ["BAR"]
+    base.sources = [source]
+    stream_config_match(mut c, base)?
+}
+
+// @go jetstream/test/jetstream.TestConsumerConfigMatches js
+priv fn js_consumer_roundtrip() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "FOO", "foo.*")?
+    let cfg = ConsumerConfig {
+        name: "cons", durable_name: "cons", description: "test", deliver_policy: .ByStartSequence, opt_start_seq: 5,
+        ack_policy: .All, ack_wait: 1000000000, max_deliver: 5, backoff: [1000000000, 2000000000, 3000000000],
+        replay_policy: .Original, sample_freq: "50%", max_waiting: 100, max_ack_pending: 1000, headers_only: true,
+        max_batch: 100, max_expires: 10000000000, max_bytes: 1000, inactive_threshold: 20000000000,
+        num_replicas: 1, mem_storage: true, filter_subjects: ["foo.1", "foo.2"],
+    }
+    let actual = s.create_consumer(mut c, cfg)?.config
+    actual.metadata = Map.new()
+    check(std.json.encode(actual) == std.json.encode(cfg), "consumer config mismatch - ${std.json.encode(actual)}")?
+}

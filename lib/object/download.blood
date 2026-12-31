@@ -1,0 +1,227 @@
+namespace nats
+
+/// A chunk reader verifies length, count and SHA-256 before returning the
+/// last chunk. Treat earlier chunks as provisional until verified is true.
+pub linear struct ObjectReader {
+    info: ObjectInfo,
+    bytes_read: u64 = 0,
+    chunks_read: u64 = 0,
+    verified: bool = false,
+    priv check: ChunkCheck,
+    priv buffer: ReadBuffer = ReadBuffer {},
+    priv feed: Option<Messages>,
+    priv timeout_ms: u64,
+    priv deadline_ns: u64 = std.u64.MAX,
+}
+
+priv struct ChunkCheck {
+    hash: std.crypto.Sha256,
+    subject: str,
+}
+
+priv fn digest_mismatch() -> Error {
+    Error { kind: .DigestMismatch, reason: "object length, chunk count or SHA-256 mismatch" }
+}
+
+pub fn decode_object_digest(digest: str) -> Vec<u8> fails { Error } {
+    if !digest.starts_with("SHA-256=") || digest.len() != 52 { fail digest_mismatch() }
+    let value = digest[8..digest.len()]
+    let bytes = std.enc.base64_decode_vec(value, .Url) catch { _ => fail digest_mismatch() }
+    if bytes.len() != 32 { fail digest_mismatch() }
+    bytes
+}
+
+priv fn check_manifest(info: ObjectInfo) -> ChunkCheck fails { Error } {
+    let subject = chunks_subject(info.bucket, info.nuid)?
+    let hash = std.crypto.Sha256.new()
+    if info.chunks == 0 {
+        if !info.digest.is_empty() && info.digest != object_digest(mut hash) { fail digest_mismatch() }
+    } else {
+        let _ = decode_object_digest(info.digest)?
+    }
+    ChunkCheck { hash, subject }
+}
+
+priv fn chunk_consumer(check: ChunkCheck) -> OrderedConfig {
+    OrderedConfig { filter_subjects: [check.subject.clone()], inactive_threshold: 30000000000 }
+}
+
+priv fn chunk_options(info: ObjectInfo, timeout_ms: u64, prefetch: u64) -> ConsumeOptions {
+    ConsumeOptions {
+        fetch: FetchOptions { batch: 16, wait_ms: timeout_ms }, prefetch, stop_after: info.chunks,
+    }
+}
+
+pub fn ObjectStore.open_reader(store: ObjectStore, mut c: Client, name: str) -> ObjectReader
+    needs { Network } fails { Error } {
+    let info = resolve_object(store, mut c, name)?
+    reader_for_info(store, mut c, move info)?
+}
+
+/// Keep the caller's absolute deadline across metadata lookup and all
+/// subsequent reads. Per-request timeouts still bound an idle server.
+pub fn ObjectStore.open_reader_with_context(store: ObjectStore, mut c: Client, name: str, ctx: Option<RequestContext>)
+    -> ObjectReader needs { Network } fails { Error } {
+    let end = resolve_deadline(ctx, false)?
+    if end == std.u64.MAX { return store.open_reader(mut c, name)? }
+    let timed = store.clone()
+    timed.js.timeout_ms = std.num.min(store.js.timeout_ms, remaining_ms(end) catch { _ => fail deadline_exceeded() })
+    let info = resolve_object(timed, mut c, name) catch { e => fail context_error(move e, end) }
+    timed.js.timeout_ms = std.num.min(timed.js.timeout_ms, remaining_ms(end) catch { _ => fail deadline_exceeded() })
+    let reader = reader_for_info(timed, mut c, move info) catch { e => fail context_error(move e, end) }
+    if std.sys.Clock.now() >= end { release_reader(mut c, move reader); fail deadline_exceeded() }
+    reader.deadline_ns = end
+    reader
+}
+
+priv fn reader_for_info(store: ObjectStore, mut c: Client, move info: ObjectInfo) -> ObjectReader
+    needs { Network } fails { Error } {
+    let check = check_manifest(info)?
+    let timeout_ms = store.js.timeout_ms
+    if info.chunks == 0 { return ObjectReader { info, check, feed: .None, timeout_ms, verified: true } }
+    let cfg = chunk_consumer(check)
+    let opts = chunk_options(info, timeout_ms, 4)
+    let feed = store.js.ordered_messages(mut c, "OBJ_${info.bucket}", cfg, opts)?
+    if feed.initial_pending != info.chunks {
+        release_messages(mut c, move feed)
+        // Report a corrupt body through read, with no chunks exposed.
+        let buffer = ReadBuffer { failure: .Some(digest_mismatch()) }
+        return ObjectReader { info, check, feed: .None, timeout_ms, buffer }
+    }
+    ObjectReader { info, check, feed: .Some(feed), timeout_ms }
+}
+
+priv fn release_reader_feed(mut c: Client, move opt: Option<Messages>) needs { Network } {
+    match move opt {
+        .Some(feed) => release_messages(mut c, move feed),
+        .None => {},
+    }
+}
+
+priv fn reader_delivery(mut r: ObjectReader, mut c: Client) -> Message needs { Network } fails { Error } {
+    let saved = r.feed.take()
+    match move saved {
+        .Some(feed) => {
+            let result = try {
+                if r.deadline_ns == std.u64.MAX { feed.next(mut c, r.timeout_ms)? }
+                else {
+                    let limit = std.num.min(r.deadline_ns, deadline_ms(r.timeout_ms))
+                    let opts = NextOptions { context: .Some(.Until(limit)) }
+                    feed.next_with(mut c, opts) catch {
+                        Error { kind: .DeadlineExceeded, .. } if limit < r.deadline_ns => fail timed_out(),
+                        e => fail e,
+                    }
+                }
+            }
+            let previous = std.mem.replace(mut r.feed, .Some(feed))
+            release_reader_feed(mut c, move previous)
+            match result {
+                .Ok(.Some(m)) => return m,
+                .Ok(.None) => fail digest_mismatch(),
+                .Err(e) => fail e,
+            }
+        },
+        .None => fail digest_mismatch(),
+    }
+}
+
+priv fn verify_chunk(mut check: ChunkCheck, info: ObjectInfo, mut bytes_read: u64, mut chunks_read: u64,
+                     subject: str, data: [u8]) -> bool fails { Error } {
+    if subject != check.subject || data.len() == 0 || bytes_read > info.size ||
+       data.len() > info.size - bytes_read || chunks_read >= info.chunks {
+        fail digest_mismatch()
+    }
+    check.hash.update(data)
+    bytes_read += data.len()
+    chunks_read += 1
+    if chunks_read < info.chunks { return false }
+    if bytes_read != info.size || object_digest(mut check.hash) != info.digest { fail digest_mismatch() }
+    true
+}
+
+priv fn ObjectReader.fill(mut r: ObjectReader, mut c: Client) -> bool
+    needs { Network } fails { Error } {
+    check_read(r.buffer)?
+    if r.verified { return false }
+    if r.deadline_ns != std.u64.MAX && std.sys.Clock.now() >= r.deadline_ns {
+        r.buffer.failure = .Some(deadline_exceeded())
+        fail deadline_exceeded()
+    }
+    if r.buffer.chunk.is_empty() {
+        let delivery = try reader_delivery(mut r, mut c)
+        load_chunk(mut r.buffer, mut r.check, r.info, mut r.chunks_read, move delivery)?
+    }
+    true
+}
+
+/// Return the unconsumed part of the current chunk or the next complete one.
+pub fn ObjectReader.next_chunk(mut r: ObjectReader, mut c: Client) -> Option<std.bytes.Bytes>
+    needs { Network } fails { Error } {
+    if !r.fill(mut c)? { return .None }
+    .Some(take_chunk(mut r.buffer, mut r.bytes_read, mut r.verified))
+}
+
+/// Read at most one chunk into dst. A short read is legal. For a nonempty
+/// destination zero means verified EOF. The remaining bytes of dst are intact.
+pub fn ObjectReader.read(mut r: ObjectReader, mut c: Client, mut dst: [u8]) -> u64
+    needs { Network } fails { Error } {
+    if dst.is_empty() { check_read(r.buffer)?; return 0 }
+    if !r.fill(mut c)? { return 0 }
+    copy_chunk(mut r.buffer, mut r.bytes_read, mut r.verified, mut dst)
+}
+
+/// The first terminal download error, also returned by subsequent reads.
+pub fn ObjectReader.failure(r: ObjectReader) -> Option<Error> { r.buffer.failure.clone() }
+
+pub fn release_reader(mut c: Client, move r: ObjectReader) needs { Network } {
+    let ObjectReader { feed, .. } = r
+    release_reader_feed(mut c, move feed)
+}
+
+pub fn ObjectStore.get_bytes_limited(store: ObjectStore, mut c: Client, name: str, max_size: u64)
+    -> std.bytes.Bytes needs { Network } fails { Error } {
+    let info = resolve_object(store, mut c, name)?
+    if info.size > max_size { fail download_limit() }
+    if can_batch_object(store, info) {
+        let download = new_download(info)?
+        let opts = direct_chunks(download, info)
+        let result = try store.js.scan_direct(mut c, store.stream, opts) { move entry =>
+            accept_chunk(mut download, info, move entry)?
+        }
+        if finish_download(download, info, move result)? { return download.bytes }
+    }
+    let r = reader_for_info(store, mut c, move info)?
+    defer release_reader(mut c, move r)
+    // Avoid reserving an arbitrary amount based on a remote manifest.
+    let out = std.bytes.Bytes.with_capacity(std.num.min(r.info.size, 1048576))
+    while r.next_chunk(mut c)? is .Some(chunk) { out.push_bytes(chunk.view_of()) }
+    out
+}
+
+pub fn ObjectStore.get_bytes(store: ObjectStore, mut c: Client, name: str)
+    -> std.bytes.Bytes needs { Network } fails { Error } {
+    store.get_bytes_limited(mut c, name, std.u64.MAX)?
+}
+
+pub fn ObjectStore.get_string(store: ObjectStore, mut c: Client, name: str)
+    -> str needs { Network } fails { Error } {
+    let bytes = store.get_bytes(mut c, name)?
+    bytes.into_str() catch { _ => fail invalid("object is not UTF-8") }
+}
+
+// A deletion marker has no payload. Never use its NUID to fetch stale
+// chunks, even when the broker still has them after a failed purge.
+priv fn check_tombstone(info: ObjectInfo) fails { Error } {
+    if info.deleted && (info.size != 0 || info.chunks != 0 || !info.digest.is_empty()) {
+        fail digest_mismatch()
+    }
+}
+
+/// Like open_reader, but let a deleted target return its metadata and
+/// immediate EOF. As in nats.go, the option follows object links.
+pub fn ObjectStore.open_reader_including_deleted(store: ObjectStore, mut c: Client, name: str)
+    -> ObjectReader needs { Network } fails { Error } {
+    let info = resolve_object(store, mut c, name, true)?
+    check_tombstone(info)?
+    reader_for_info(store, mut c, move info)?
+}

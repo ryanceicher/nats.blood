@@ -1,0 +1,17 @@
+namespace nats
+
+priv fn checked_client_id(info: ServerInfo) -> u64 fails { Error } {
+    if info.client_id == 0 { fail Error { kind: .Unsupported, reason: "server does not support client IDs" } }
+    info.client_id
+}
+
+/// The identifier is scoped to this connection generation. An older server
+/// can omit it. A reconnect can assign a different identifier.
+pub fn client_id(c: Client) -> u64 fails { Error } {
+    check_open(c)?
+    checked_client_id(c.info)?
+}
+
+pub fn SharedClient.client_id(bus: SharedClient) -> u64 needs { std.sys.Clock } fails { Error } {
+    checked_client_id(bus.server_info()?)?
+}

@@ -1,0 +1,47 @@
+namespace nats
+
+priv fn shared_discover<T: std.Json>(bus: SharedClient, verb: ServiceVerb, name: str, id: str, timeout_ms: u64)
+    -> T needs { std.sys.Clock } fails { Error } {
+    let msg = bus.request(control_subject(verb, name, id)?, "", timeout_ms)?
+    decode_discovery<T>(msg)?
+}
+
+pub fn SharedClient.service_ping(bus: SharedClient, name: str, id: str, timeout_ms: u64)
+    -> ServicePing needs { std.sys.Clock } fails { Error } {
+    shared_discover(bus, .Ping, name, id, timeout_ms)?
+}
+
+pub fn SharedClient.service_info(bus: SharedClient, name: str, id: str, timeout_ms: u64)
+    -> ServiceInfo needs { std.sys.Clock } fails { Error } {
+    shared_discover(bus, .Info, name, id, timeout_ms)?
+}
+
+pub fn SharedClient.service_stats(bus: SharedClient, name: str, id: str, timeout_ms: u64)
+    -> ServiceStats needs { std.sys.Clock } fails { Error } {
+    shared_discover(bus, .Stats, name, id, timeout_ms)?
+}
+
+priv fn shared_discover_many<T: std.Json>(bus: SharedClient, verb: ServiceVerb, name: str, id: str, opts: ReplyOptions)
+    -> Vec<T> needs { std.sys.Clock } fails { Error } {
+    let subject = control_subject(verb, name, id)?
+    let replies = bus.request_replies(subject, Headers {}, "", opts)?
+    defer release_shared_replies(bus, move replies)
+    let results: Vec<T> = []
+    while replies.next(bus)? is .Some(msg) { results.push(decode_discovery<T>(msg)?) }
+    results
+}
+
+pub fn SharedClient.service_pings(bus: SharedClient, name: str, id: str, opts: ReplyOptions)
+    -> Vec<ServicePing> needs { std.sys.Clock } fails { Error } {
+    shared_discover_many(bus, .Ping, name, id, opts)?
+}
+
+pub fn SharedClient.service_infos(bus: SharedClient, name: str, id: str, opts: ReplyOptions)
+    -> Vec<ServiceInfo> needs { std.sys.Clock } fails { Error } {
+    shared_discover_many(bus, .Info, name, id, opts)?
+}
+
+pub fn SharedClient.service_stats_all(bus: SharedClient, name: str, id: str, opts: ReplyOptions)
+    -> Vec<ServiceStats> needs { std.sys.Clock } fails { Error } {
+    shared_discover_many(bus, .Stats, name, id, opts)?
+}

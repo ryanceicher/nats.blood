@@ -1,0 +1,172 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/jetstream.TestPullSubscriptionResetPendingStopAfter
+priv fn js_reset_pending_counts() needs { TestHost } fails { Error } {
+    let stop = [0u64, 800, 450, 450, 450]
+    let delivered = [200u64, 200, 0, 200, 450]
+    let expected = [500u64, 500, 450, 250, 0]
+    for i in 0..5 {
+        let opts = ConsumeOptions { fetch: FetchOptions { batch: 500, max_bytes: 10000 }, stop_after: stop[i] }
+        let pending = bounded_fetch(opts, delivered[i])
+        check(pending.batch == expected[i] && pending.max_bytes == 10000, "row $i reset limits")?
+        row_ok(i)
+    }
+}
+
+@derive(Copy)
+priv struct PendingRow {
+    remaining: u64,
+    expect: u64,
+    left_bytes: u64 = 0,
+    byte_trigger: bool = false,
+    inflight: bool = false,
+    size_limit: bool = false,
+    delivered: u64 = 0,
+    stop: u64 = 0,
+    request: u64 = 0,
+    request_bytes: u64 = 0,
+}
+
+priv fn pending_case(mut c: Client, p: PullConsumer, row: PendingRow) needs { Network } fails { Error } {
+    let max = if row.byte_trigger { 1000000u64 } else { 10u64 }
+    let bytes = if row.byte_trigger || row.size_limit { 1000u64 } else { 0u64 }
+    let opts = ConsumeOptions {
+        fetch: FetchOptions { batch: max, max_bytes: bytes }, stop_after: row.stop,
+        prefetch_mode: .Window, prefetch: if row.byte_trigger { 0 } else { 5 }, prefetch_bytes: if row.byte_trigger { 500 } else { 0 },
+    }
+    let it = p.messages(mut c, opts)?
+    defer release_messages(mut c, move it)
+    it.delivered = row.delivered
+    // Reproduce the pending counters from Go on an actual pull. Blood
+    // stores the batch size and number received instead of a countdown.
+    it.active.progress.batch = max
+    it.active.progress.received = max - row.remaining
+    if bytes != 0 { it.active.progress.bytes = bytes - row.left_bytes }
+    if row.inflight {
+        let old = std.mem.replace(mut it.ahead, .Some(p.js.start_fetch(mut c, p.key, opts.fetch)?))
+        match move old { .Some(prior) => release_fetch(mut c, move prior), .None => {} }
+    }
+    let before = stats(c).out_msgs
+    maybe_prefetch(mut it, mut c)?
+    check(stats(c).out_msgs == before + (if row.request != 0 { 1 } else { 0 }), "wrong pull count")?
+    let pending = row.remaining
+    if !row.inflight && it.ahead is .Some(f) {
+        let size = f.progress.batch
+        let volume = f.progress.max_bytes
+        check(size == row.request && volume == row.request_bytes,
+              "wanted pull ${row.request}/${row.request_bytes}, got $size/$volume")?
+        pending = if row.byte_trigger && row.stop == 0 { size } else { row.remaining + size }
+    }
+    check(pending == row.expect, "pending $pending, expected ${row.expect}")?
+}
+
+// @go jetstream/jetstream.TestPullConsumer_checkPending js
+priv fn js_check_pending() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let p = test_pull(mut c, s, "cons")?
+    let rows = [
+        PendingRow { remaining: 10, expect: 10 },
+        PendingRow { remaining: 4, expect: 10, left_bytes: 400, request: 6 },
+        PendingRow { remaining: 4, expect: 4, inflight: true },
+        PendingRow { remaining: 1000000, expect: 1000000, left_bytes: 400, byte_trigger: true,
+                     request: 1000000, request_bytes: 600 },
+        PendingRow { remaining: 0, expect: 0, left_bytes: 600, byte_trigger: true },
+        PendingRow { remaining: 0, expect: 0, left_bytes: 400, byte_trigger: true, inflight: true },
+        PendingRow { remaining: 4, expect: 6, delivered: 2, stop: 8, request: 2 },
+        PendingRow { remaining: 4, expect: 6, left_bytes: 400, size_limit: true, delivered: 2, stop: 8,
+                     request: 2, request_bytes: 1000 },
+        PendingRow { remaining: 4, expect: 6, left_bytes: 400, byte_trigger: true, delivered: 2, stop: 8,
+                     request: 2, request_bytes: 600 },
+        PendingRow { remaining: 6, expect: 6, stop: 6 },
+    ]
+    let errors = ""
+    for i in 0..rows.len() { go_row(mut errors, i, try pending_case(mut c, p, rows[i])) }
+    check(errors.is_empty(), errors)?
+}
+
+// @go jetstream/jetstream.TestPullConsumer_checkPendingAfterDone js
+priv fn js_no_pull_on_closed() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let p = test_pull(mut c, s, "cons")?
+    let opts = ConsumeOptions { fetch: FetchOptions { batch: 10 }, prefetch: 5 }
+    let it = p.messages(mut c, opts)?
+    defer release_messages(mut c, move it)
+    it.active.progress.received = 6
+    maybe_prefetch(mut it, mut c)?
+    check(it.ahead.is_some(), "expected a queued pull")?
+    // Stop normally discards the queued pull synchronously. Model the
+    // interleaving tested by Go, with a closed feed and a full slot.
+    it.stopped = true
+    let before = stats(c).out_msgs
+    let end = deadline_ms(5000)
+    maybe_prefetch(mut it, mut c)?
+    check(it.next(mut c, 5000)?.is_none() && std.sys.Clock.now() < end &&
+          stats(c).out_msgs == before, "blocked or sent a pull after done")?
+}
+
+// @go jetstream/jetstream.TestHeartbeatMonitorReleasedOnSubscriptionEnd js
+priv fn js_release_heartbeat() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let p = test_pull(mut c, s, "cons")?
+    let opts = ConsumeOptions { fetch: FetchOptions { wait_ms: 7200000, heartbeat_ms: .Some(3600000) } }
+    let it = p.messages(mut c, opts)?
+    defer release_messages(mut c, move it)
+    check(it.active.progress.heartbeat_deadline != std.u64.MAX, "pull deadline never armed")?
+    retire(mut c, it.active.sid)
+    it.stop(mut c)
+    check(!is_subscribed(c, it.active.sid) && it.next(mut c, 10)?.is_none(), "pull remained active")?
+    renew_heartbeat(it.active.progress.heartbeat_ms, mut it.active.progress.heartbeat_deadline)
+    check(it.active.progress.heartbeat_ms == 0 && it.active.progress.heartbeat_deadline == std.u64.MAX,
+          "pull monitor rearmed after stop")?
+    check(c.listeners.state.with_mutex { mut set => set.items.is_empty() }, "pull left a status watcher")?
+    row_ok(0)
+    let push = s.subscribe_push(mut c, ConsumerConfig { idle_heartbeat: 3600000000000 })?
+    defer release_push(mut c, move push)
+    check(push.heartbeat_deadline != std.u64.MAX, "push deadline never armed")?
+    push.drain(mut c)?
+    renew_heartbeat(push.heartbeat_ms, mut push.heartbeat_deadline)
+    check(push.heartbeat_ms == 0 && push.heartbeat_deadline == std.u64.MAX, "push monitor rearmed after drain")?
+    check(c.listeners.state.with_mutex { mut set => set.items.is_empty() }, "push left a status watcher")?
+    check(push.is_closed(c) && !is_subscribed(c, push.sid) && push.next_optional(mut c, 10)?.is_none(),
+          "push remained active")?
+    row_ok(1)
+}
+
+priv fn drain_buffered(r: MessageReceiver) needs { std.sys.Clock } fails { Error } {
+    for _ in 0..50 {
+        let .Some(msg) = r.next(1000)? else { fail invalid("iterator closed early") }
+        check(msg.subject == "foo" && msg.text()? == "x", "wrong buffered delivery")?
+    }
+}
+
+priv fn parallel_drain(r: MessageReceiver) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    scope {
+        let drain = fork { r.drain() }
+        let next = try drain_buffered(r)
+        let _ = std.tasks.Task.join_ok(move drain)
+        joined(move next)?
+    }
+}
+
+priv fn js_race_draining(bus: SharedClient) needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        for _ in 0..2000 {
+            let feed = js.messages(port_consumer("foo", "cons"), ConsumeOptions {})?
+            for _ in 0..50 { feed.queued.push(Message.new("foo", "x")) }
+            with_receiver(feed.receiver(50)) { r => parallel_drain(r)? }?
+        }
+    }
+}
+
+// @go jetstream/jetstream.TestPullSubscriptionDrainConcurrentWithNext core
+priv fn js_drain_during_next() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => js_race_draining(bus)? }?
+}

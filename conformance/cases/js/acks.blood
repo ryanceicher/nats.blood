@@ -1,0 +1,111 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn fetch_one(mut c: Client, p: PullConsumer) -> Message needs { Network } fails { Error } {
+    let batch = p.js.fetch(mut c, p.key, FetchOptions {})?
+    batch.check()?
+    let .Ok(m) = try batch.messages.pop() else { fail invalid("no message") }
+    m
+}
+
+priv fn detail_consumer(mut c: Client, s: Stream) -> PullConsumer needs { Network } fails { Error } {
+    s.js.bind_pull(s.create_or_update_consumer(mut c, ConsumerConfig {
+        durable_name: "cons", description: "test consumer",
+    })?)?
+}
+
+// @go jetstream/test/message.TestMessageDetails js
+priv fn js_message_details() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let p = detail_consumer(mut c, s)?
+    let _ = s.js.publish_with(mut c, "FOO.1", "msg", PublishOptions { msg_id: "123" })?
+    let m = fetch_one(mut c, p)?
+    let meta = m.metadata()?
+    check(m.text()? == "msg" && m.subject == "FOO.1" && m.headers.get("Nats-Msg-Id") == "123", "message fields")?
+    check(meta.consumer == "cons" && meta.stream == "foo", "message metadata")?
+}
+
+priv fn ack_variant(i: u64, expected: str) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    let p = detail_consumer(mut c, s)?
+    let _ = s.js.publish(mut c, "FOO.1", "msg")?
+    let m = fetch_one(mut c, p)?
+    if i == 1 {
+        m.ack(mut c)?
+        want_error(try m.ack(mut c), .AlreadyAcked)?
+        return
+    }
+    let sid = subscribe(mut c, m.reply)?
+    match i {
+        0 => m.ack(mut c)?,
+        2 => m.double_ack(mut c, 5000)?,
+        3 => m.nak(mut c)?,
+        4 => m.nak_with_delay_ns(mut c, 123)?,
+        5 => m.term(mut c)?,
+        6 => m.term_with_reason(mut c, "with reason")?,
+        _ => m.in_progress(mut c)?,
+    }
+    let observed = next_for(mut c, sid, 5000)?.text()?
+    check(observed == expected, "expected '$expected', got '$observed'")?
+}
+
+// @go jetstream/test/message.TestAckVariants js
+priv fn js_ack_variants() needs { TestHost } fails { Error } {
+    let expected = ["+ACK", "", "+ACK", "-NAK", "-NAK {\"delay\": 123}", "+TERM", "+TERM with reason", "+WPI"]
+    let errors = ""
+    for i in 0..expected.len() { go_row(mut errors, i, try ack_variant(i, expected[i])) }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn api_error_identity(legacy: bool) needs { TestHost } fails { Error } {
+    let c = connect_with(Options { servers: [setting("PORT_DISABLED")?] })?
+    defer close(move c)
+    let result = try JetStream {}.account_info(mut c)
+    api_failure(result, .Unsupported, 10039)?
+    let .Err(e) = result else { fail invalid("account should be disabled") }
+    let desc = "jetstream not enabled for account"
+    let target = Error { kind: .Unsupported, reason: desc.clone(), code: 503, err_code: 10039 }
+    check(e == target && e.matches(target), "API error identity")?
+    let wrapped = e.with_context("custom error")
+    check(wrapped.matches(target) && wrapped.cause == e, "wrapped API identity")?
+    let .Some(api) = e.api_error() else { fail invalid("missing API error") }
+    check(api.code == 503 && api.err_code == 10039 && api.description == desc &&
+          wrapped.api_error() == .Some(api.clone()), "lost API code or description")?
+    let text = if legacy { "nats: jetstream not enabled for account" }
+               else { "nats: API error: code=503 err_code=10039 description=jetstream not enabled for account" }
+    check((if legacy { e.legacy_message() } else { e.message() }) == text, "wrong error text")?
+    check((if legacy { api.as_error().legacy_message() } else { api.message() }) == text, "wrong API text")?
+    let custom = ApiFailure { code: 0, err_code: 10039 }
+    check(custom.as_error().matches(target), "API code did not match")?
+    custom.err_code = 1
+    check(!custom.as_error().matches(target) && custom.as_error().api_error().is_some(), "custom API identity")?
+}
+
+priv fn local_error_identity() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let local = try JetStream {}.create_stream(mut c, StreamConfig { name: "" })
+    want_error(local, .Invalid)?
+    let .Err(e) = local else { fail invalid("empty name") }
+    let target = Error { kind: .Invalid, reason: "stream name is required" }
+    let wrapped = e.with_context("custom error")
+    check(e == target && e.matches(target) && wrapped.matches(target) && wrapped.cause == e, "local identity")?
+    check(e.api_error().is_none() && wrapped.api_error().is_none() && e.err_code == 0 && e.code == 0,
+          "local error acquired API fields")?
+    check(e.message() == "nats: stream name is required" && wrapped.message() == "custom error: nats: stream name is required",
+          "unexpected empty stream diagnostic - ${e.reason}")?
+}
+
+// @go test/js.TestJetStreamErrors js-availability
+// @go jetstream/test/errors.TestJetStreamErrors js-availability
+priv fn js_error_fields() needs { TestHost } fails { Error } {
+    let issues = ""
+    go_row(mut issues, 0, try api_error_identity(legacy_test()))
+    go_row(mut issues, 1, try local_error_identity())
+    check(issues.is_empty(), issues)?
+}

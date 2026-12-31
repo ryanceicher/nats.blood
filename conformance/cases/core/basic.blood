@@ -1,0 +1,497 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn descriptor_count() -> u64 needs { std.sys.Fs } fails { Error } {
+    let .Ok(entries) = try std.sys.Fs.list("/proc/self/fd") else { fail invalid("cannot inspect descriptors") }
+    entries.len()
+}
+
+priv fn live_threads() -> u64 needs { std.sys.Fs } fails { Error } {
+    let .Ok(entries) = try std.sys.Fs.list("/proc/self/task") else { fail invalid("cannot inspect task count") }
+    entries.len()
+}
+
+@derive(Copy)
+priv struct PortResources { threads: u64, descriptors: u64 }
+
+priv fn resource_baseline() -> PortResources needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    // Start the lazy process-wide task pool before opening any client.
+    scope {
+        let a = fork { wait_ms(10)? }
+        let b = fork { wait_ms(10)? }
+        let c = fork { wait_ms(10)? }
+        let d = fork { wait_ms(10)? }
+        let ra = std.tasks.Task.join(move a)
+        let rb = std.tasks.Task.join(move b)
+        let rc = std.tasks.Task.join(move c)
+        let rd = std.tasks.Task.join(move d)
+        joined(move ra)?
+        joined(move rb)?
+        joined(move rc)?
+        joined(move rd)?
+    }
+    PortResources { threads: live_threads()?, descriptors: descriptor_count()? }
+}
+
+priv fn check_released(before: PortResources, label: str) needs { std.sys.Fs } fails { Error } {
+    check_descriptors(before.descriptors, label)?
+    for _ in 0..40 {
+        if live_threads()? <= before.threads { return }
+        wait_ms(5)?
+    }
+    fail invalid("$label (threads before ${before.threads}, after ${live_threads()?})")
+}
+
+// All driver and callback tasks are explicitly joined before measuring.
+// @go test/basic.TestCloseLeakingGoRoutines core
+priv fn close_tasks() needs { TestHost } fails { Error } {
+    let before = resource_baseline()?
+    with_shared(opts()?, SharedOptions {}) { bus => bus.flush()?; bus.stop(); bus.stop() }?
+    check_released(before, "leak on close")?
+}
+
+// @go test/basic.TestLeakingGoRoutinesOnFailedConnect closed-port
+priv fn failed_connection_tasks() needs { TestHost } fails { Error } {
+    let before = resource_baseline()?
+    let result = try with_shared(opts()?, SharedOptions {}) { _bus => () }
+    want_error(result, .Disconnected)?
+    check_released(before, "leak after failed dial")?
+}
+
+// @go test/basic.TestTLSConnectionStateNonTLS core
+priv fn non_tls() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    check(tls_state(c).is_none(), "TLS state on plain connection")?
+}
+
+// Blood returns Closed from getters on a stopped driver. It cannot return
+// stale connection metadata through a consumed linear connection.
+priv fn stopped_info(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    bus.stop()
+    want_error(try bus.server_info(), .Closed)?
+    want_error(try bus.snapshot(), .Closed)?
+}
+
+// @go test/basic.TestConnectedServer core
+priv fn connected_server() needs { TestHost } fails { Error } {
+    let expected = "nats://${setting("NATS_ADDR")?}"
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let info = bus.server_info()?
+        check(bus.snapshot()?.url == expected && !info.id.is_empty() && !info.name.is_empty(), "identity")?
+        check(!info.jetstream && !info.system_account, "expected plain non-system server")?
+        stopped_info(bus)?
+    }?
+}
+
+// @go test/basic.TestConnectedClusterName cluster
+priv fn connected_cluster_name() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        check(bus.server_info()?.cluster == "LOCAL", "cluster name")?
+        stopped_info(bus)?
+    }?
+}
+
+// @go test/basic.TestConnectedDomain domain
+priv fn connected_domain() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        check(bus.server_info()?.domain == "ABC", "configured domain")?
+        stopped_info(bus)?
+    }?
+    let c = connect_url(setting("PORT_GLOBAL")?)?
+    defer close(move c)
+    check(server_info(c).domain == "", "unconfigured domain")?
+    row_ok(0)
+}
+
+// @go test/basic.TestConnectedServerJetStream js
+priv fn connected_js() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let i = server_info(c)
+    check(i.jetstream && i.api_level > 0, "JetStream API level")?
+}
+
+priv fn user_options(user: str) -> Options needs { std.sys.Env } fails { Error } {
+    let o = quick_options()?
+    o.user = user.clone()
+    o.password = "pass"
+    o
+}
+
+// @go test/basic.TestIsSystemAccount accounts
+priv fn system_account() needs { TestHost } fails { Error } {
+    for user in ["sys", "app"] {
+        let c = connect_with(user_options(user)?)?
+        defer close(move c)
+        flush(mut c)?
+        check(server_info(c).system_account == (user == "sys"), "account type $user")?
+    }
+}
+
+// @go test/basic.TestRemoteAccount accounts
+priv fn remote_account() needs { TestHost } fails { Error } {
+    for name in ["APP", "SYS", r"$G"] {
+        let o = if name == r"$G" { Options { servers: [setting("PORT_GLOBAL")?] } }
+                else { user_options(std.text.ascii_lower_str(name))? }
+        with_shared(o, SharedOptions {}) { bus =>
+            bus.flush()?
+            let info = bus.server_info()?
+            check(info.account == name && info.system_account == (name == "SYS"), "remote account $name")?
+            stopped_info(bus)?
+        }?
+        row_ok(if name == "APP" { 0 } else if name == "SYS" { 1 } else { 2 })
+    }
+}
+
+// @go test/basic.TestRemoteAccountKeptAcrossAsyncInfo account-cluster
+priv fn account_across_info() needs { TestHost } fails { Error } {
+    let c = connect_with(user_options("sys")?)?
+    defer close(move c)
+    flush(mut c)?
+    check(server_info(c).account == "SYS" && server_info(c).system_account, "original account")?
+    control("start 1")?
+    let end = deadline_ms(5000)
+    while servers(c).len() != 2 { pump(mut c, end)? }
+    check(server_info(c).account == "SYS" && server_info(c).system_account, "account lost on gossip")?
+}
+
+// @go test/basic.TestRemoteAccountRefreshedOnReconnect account-switch
+priv fn account_on_reconnect() needs { TestHost } fails { Error } {
+    let o = user_options("app")?
+    with_shared(o, SharedOptions {}) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        bus.flush()?
+        check(bus.server_info()?.account == "APP1", "first binding")?
+        control("rebind")?
+        let _ = await_kind(events, .Reconnected, 3000)?
+        bus.flush()?
+        check(bus.server_info()?.account == "APP2", "account not refreshed")?
+    }?
+}
+
+// @go test/basic.TestMultipleClose core
+priv fn multiple_close() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => ten_closes(bus)? }?
+}
+
+priv fn ten_closes(bus: SharedClient) needs { std.tasks.Tasks } fails { Error } {
+    let group = [0u64; 10]
+    std.tasks.par_for(group) { _i => bus.stop() }
+    check(bus.is_closed(), "ten concurrent closes")?
+}
+
+// @go test/basic.TestBadOptionTimeoutConnect core
+priv fn bad_connect_timeout() needs { TestHost } fails { Error } {
+    let o = opts()?
+    let original = o.connect_timeout_ms
+    let .Err(problem) = try o.apply([.Some(.Timeout(-1))]) else { fail invalid("negative timeout accepted") }
+    check(problem.kind == .Invalid && problem.reason.contains("invalid") &&
+          o.connect_timeout_ms == original, "negative timeout mutated options or returned the wrong error")?
+    o.connect_timeout_ms = 0
+    check(connect_failure(o)?.kind == .Invalid, "bad connect timeout")?
+}
+
+// @go test/basic.TestSimplePublish core
+priv fn simple_publish() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    publish(mut c, "foo", "Hello World")?
+    flush(mut c)?
+}
+
+// @go test/basic.TestSimplePublishNoData core
+priv fn publish_empty() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    publish(mut c, "foo", "")?
+    flush(mut c)?
+}
+
+// @go test/basic.TestPublishDoesNotFailOnSlowConsumer core
+priv fn slow_consumer_publish() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    set_pending_limits(mut c, sid, PendingLimits { messages: 1, bytes: 1000 })?
+    for _ in 0..10 { publish(mut c, "foo", "Hello")? }
+    flush(mut c)?
+    check(subscription_stats(c, sid)?.dropped == 9, "slow consumer must drop nine")?
+}
+
+priv fn check_descriptors(before: u64, label: str) needs { std.sys.Fs } fails { Error } {
+    for _ in 0..40 {
+        if descriptor_count()? <= before { return }
+        wait_ms(5)?
+    }
+    fail invalid("$label (before $before, after ${descriptor_count()?})")
+}
+
+priv fn callback_once(bus: SharedClient, reply: bool, flush_inside: bool)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    let m = Message.new("foo", if reply { "Hello" } else { "Hello World" })
+    if reply { m.reply = "bar" }
+    scope {
+        let worker = fork {
+            bus.listen(sid, 1000) { mut msg =>
+                check(msg.sid == sid && msg.subject == "foo", "callback subscription")?
+                if reply { check(msg.reply == "bar" && msg.text()? == "Hello", "reply subject")? }
+                else { check(msg.text()? == "Hello World", "callback data")? }
+                if flush_inside { bus.flush()? }
+                .Stop
+            }?
+        }
+        let sent = try bus.publish_msg(move m)
+        let calls = std.tasks.Task.join(move worker)
+        joined(move sent)?
+        check(joined(move calls)? == 1, "one callback")?
+    }
+}
+
+priv layer CoreDelivery: PushHandler {
+    fn installed() -> bool { true }
+    fn handle(mut message: Message) -> Flow fails { Error } {
+        check(message.sid != 0 && message.subject == "foo" && message.text()? == "Hello World", "callback message")?
+        .Stop
+    }
+}
+
+priv fn optional_callback(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    provide { PushHandler.Missing } {
+        invalid_slot(try bus.as_ref().serve("foo", 1000), "message handler required")?
+        check(bus.snapshot()?.subscriptions == 0, "missing handler installed a subscription")?
+    }
+    let events = bus.watch_events(EventFilter { kinds: [.SubscriptionActive] })?
+    defer release_listener(move events)
+    scope {
+        let worker = fork {
+            provide { CoreDelivery } { bus.as_ref().serve("foo", 1000)? }
+        }
+        let work = try {
+            let _ = await_kind(events, .SubscriptionActive, 1000)?
+            bus.publish("foo", "Hello World")?
+        }
+        let served = std.tasks.Task.join(move worker)
+        joined(move work)?
+        check(joined(move served)? == 1, "wrong callback count")?
+    }
+}
+
+// @go test/basic.TestAsyncSubscribe reject-core
+priv fn async_subscribe() needs { TestHost } fails { Error } {
+    type_rejected("nil_callback", "type_mismatch")?
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        optional_callback(bus)?
+        callback_once(bus, false, false)?
+    }?
+}
+
+priv fn release_subscriber(bus: SharedClient, stop: bool) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    let seen = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move seen)
+    scope {
+        let worker = fork {
+            bus.listen(sid, 2000) { mut m =>
+                check(m.text()? == "hello", "delivery before close")?
+                seen.notify_all()
+                .Continue
+            }?
+        }
+        let action = try {
+            bus.publish("foo", "hello")?
+            check(seen.wait_timeout(1000000000), "missing callback")?
+            if stop { bus.stop() } else { bus.unsubscribe(sid)? }
+        }
+        let done = std.tasks.Task.join(move worker)
+        joined(move action)?
+        if stop { want_error(done, .Closed)? }
+        else { check(joined(move done)? == 1 && bus.snapshot()?.subscriptions == 0, "listener released")? }
+    }
+}
+
+// @go test/basic.TestAsyncSubscribeRoutineLeakOnUnsubscribe core
+priv fn unsubscribe_releases_listener() needs { TestHost } fails { Error } {
+    let before = resource_baseline()?
+    with_shared(opts()?, SharedOptions {}) { bus => release_subscriber(bus, false)? }?
+    check_released(before, "unsubscribe with live callback")?
+}
+
+// @go test/basic.TestAsyncSubscribeRoutineLeakOnClose core
+priv fn close_releases_listener() needs { TestHost } fails { Error } {
+    let before = resource_baseline()?
+    with_shared(opts()?, SharedOptions {}) { bus => release_subscriber(bus, true)? }?
+    check_released(before, "close with live callback")?
+}
+
+// @go test/basic.TestSyncSubscribe core
+priv fn sync_subscribe() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    publish(mut c, "foo", "Hello World")?
+    check(next_for(mut c, sid, 1000)?.text()? == "Hello World", "sync delivery")?
+}
+
+priv fn sync_reply(text: str) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    let msg = Message.new("foo", text)
+    msg.reply = "bar"
+    publish_msg(mut c, msg)?
+    let got = next_for(mut c, sid, 1000)?
+    check(got.text()? == text && got.reply == "bar", "payload and reply")?
+}
+
+// @go test/basic.TestPubSubWithReply core
+priv fn pubsub_reply() needs { TestHost } fails { Error } { sync_reply("Hello World")? }
+
+// @go test/basic.TestSyncReplyArg core
+priv fn sync_reply_arg() needs { TestHost } fails { Error } { sync_reply("Hello")? }
+
+// @go test/basic.TestReplyArg core
+priv fn async_reply_arg() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => callback_once(bus, true, false)? }?
+}
+
+// @go test/basic.TestMsgRespond core
+priv fn msg_respond() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let m = Message.empty()
+    let .Err(unbound) = try respond(mut c, m, "") else { fail invalid("unbound message allowed a response") }
+    let sid = subscribe(mut c, "req")?
+    m.sid = sid
+    let .Err(no_reply) = try respond(mut c, m, "") else { fail invalid("response without a reply subject") }
+    let req = request_async(mut c, "req", Headers {}, "help", 50)?
+    let _ = listen(mut c, sid, 500) { mut client, mut msg =>
+        respond(mut client, msg, "42")?
+        .Stop
+    }?
+    check(finish_request(mut c, req)?.text()? == "42", "response")?
+    check(unbound.kind != no_reply.kind || unbound.reason != no_reply.reason || unbound.code != no_reply.code,
+          "unbound message and missing reply subject both reported '${no_reply.reason}'")?
+}
+
+// @go test/basic.TestFlush core
+priv fn flush_publications() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        for _ in 0..10000 { bus.publish("flush", "Hello World")? }
+        check((try bus.flush_timeout(0)).is_err(), "zero timeout")?
+        bus.flush()?
+        check(bus.snapshot()?.buffered == 0, "unflushed bytes")?
+        bus.stop()
+        want_error(try bus.snapshot(), .Closed)?
+    }?
+}
+
+// @go test/basic.TestQueueSubscriber core
+priv fn queue_subscriber() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let a = queue_subscribe(mut c, "foo", "bar")?
+    let b = queue_subscribe(mut c, "foo", "bar")?
+    publish(mut c, "foo", "Hello World")?
+    flush(mut c)?
+    check(subscription_stats(c, a)?.queued + subscription_stats(c, b)?.queued == 1, "one delivery")?
+    let _ = next(mut c)?
+    for _ in 0..1000 { publish(mut c, "foo", "Hello World")? }
+    flush(mut c)?
+    let left = subscription_stats(c, a)?.queued
+    let right = subscription_stats(c, b)?.queued
+    check(left + right == 1000 && left >= 350 && left <= 650, "queue distribution $left and $right")?
+}
+
+// @go test/basic.TestUnsubscribe core
+priv fn unsubscribe_callback() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    for _ in 0..20 { publish(mut c, "foo", "hello")? }
+    flush(mut c)?
+    let received: u64 = 0
+    let count = listen(mut c, sid, 1000) { mut client, mut m =>
+        received += 1
+        if received == 10 { unsubscribe(mut client, m.sid)? }
+        .Continue
+    }?
+    check(count == 10 && received == 10 && !is_subscribed(c, sid), "unsubscribe at ten")?
+}
+
+// @go test/basic.TestDoubleUnsubscribe core
+priv fn double_unsubscribe() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    unsubscribe(mut c, sid)?
+    want_error(try unsubscribe(mut c, sid), .NoSubscription)?
+}
+
+// @go test/basic.TestFlushInCB core
+priv fn flush_in_callback() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => callback_once(bus, false, true)? }?
+}
+
+priv fn flush_close_race(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    for _ in 0..1000 { bus.publish("foo", "Hello")? }
+    scope {
+        let closing = fork { bus.stop() }
+        let outcome = try bus.flush()
+        std.tasks.Task.join_ok(move closing)
+        if outcome.is_err() { want_error(outcome, .Closed)? }
+    }
+}
+
+// @go test/basic.TestReleaseFlush core
+priv fn release_flush() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => flush_close_race(bus)? }?
+}
+
+// @go test/basic.TestInbox
+priv fn default_inbox() needs { std.sys.Random } fails { Error } {
+    let value = new_inbox(Options {}.inbox_prefix)?
+    check(value.starts_with("_INBOX.") && value.len() > 7, "inbox prefix")?
+    validate_subject(value, false)?
+}
+
+// @go test/basic.TestStats core
+priv fn basic_stats() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let data = "The quick brown fox jumped over the lazy dog"
+    for _ in 0..10 { publish(mut c, "foo", data)? }
+    check(stats(c).out_msgs == 10 && stats(c).out_bytes == 10 * data.len(), "outgoing stats")?
+    let a = subscribe(mut c, "foo")?
+    let _ = subscribe(mut c, "foo")?
+    for _ in 0..10 { publish(mut c, "foo", data)? }
+    flush(mut c)?
+    let _ = listen(mut c, a, 500) { mut _client, mut _msg => .Stop }?
+    check(stats(c).in_msgs == 20 && stats(c).in_bytes == 20 * data.len(), "incoming stats")?
+}
+
+priv fn race_stats(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    scope {
+        let worker = fork { bus.publish("foo", "Hello World")? }
+        let concurrent = try bus.stats()
+        joined(std.tasks.Task.join(move worker))?
+        check(joined(move concurrent)?.out_msgs <= 1 && bus.stats()?.out_msgs == 1, "racing stats")?
+    }
+}
+
+// @go test/basic.TestRaceSafeStats core
+priv fn race_safe_stats() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => race_stats(bus)? }?
+}
+
+// @go test/basic.TestBadSubject core
+priv fn bad_subject() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    for subject in ["", "foo bar"] { want_error(try publish(mut c, subject, "Hello World"), .Invalid)? }
+    let m = Message.new("foo", "Hello World")
+    m.reply = "bar baz"
+    want_error(try publish_msg(mut c, m), .Invalid)?
+}

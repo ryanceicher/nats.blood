@@ -1,0 +1,76 @@
+namespace nats
+
+/// Object operations use the Messaging layer in scope. The bucket remains
+/// a value callers can borrow from concurrent tasks.
+pub struct SharedObjectStore {
+    priv store: ObjectStore,
+}
+
+pub fn SharedObjectStore.bucket(o: SharedObjectStore) -> str { o.store.bucket.clone() }
+pub fn ObjectStore.shared(store: ObjectStore) -> SharedObjectStore { SharedObjectStore { store: store.clone() } }
+
+/// Select the stream leader for metadata and use ordered chunk reads.
+/// The original handle and the shared driver's other callers are unaffected.
+pub fn SharedObjectStore.leader_reads(o: SharedObjectStore) -> SharedObjectStore {
+    SharedObjectStore { store: o.store.leader_reads() }
+}
+
+priv fn shared_store(s: SharedJetStream, info: StreamInfo) -> SharedObjectStore {
+    SharedObjectStore { store: open_store(s.context, info) }
+}
+
+pub fn SharedJetStream.object_store(s: SharedJetStream, bucket: str) -> SharedObjectStore
+    needs { Messaging } fails { Error } {
+    check_bucket(bucket)?
+    shared_store(s, s.stream_info("OBJ_$bucket")?)
+}
+
+pub fn SharedJetStream.create_object_store(s: SharedJetStream, cfg: ObjectStoreConfig)
+    -> SharedObjectStore needs { Messaging } fails { Error } {
+    shared_store(s, s.create_stream(object_config(cfg)?)?)
+}
+
+pub fn SharedJetStream.update_object_store(s: SharedJetStream, cfg: ObjectStoreConfig)
+    -> SharedObjectStore needs { Messaging } fails { Error } {
+    shared_store(s, s.update_stream(object_config(cfg)?)?)
+}
+
+pub fn SharedJetStream.create_or_update_object_store(s: SharedJetStream, cfg: ObjectStoreConfig)
+    -> SharedObjectStore needs { Messaging } fails { Error } {
+    shared_store(s, s.create_or_update_stream(object_config(cfg)?)?)
+}
+
+pub fn SharedJetStream.delete_object_store(s: SharedJetStream, bucket: str)
+    needs { Messaging } fails { Error } {
+    check_bucket(bucket)?
+    s.delete_stream("OBJ_$bucket")?
+}
+
+pub fn SharedObjectStore.status(o: SharedObjectStore) -> ObjectStoreStatus needs { Messaging } fails { Error } {
+    store_status(o.store.js.shared().stream_info(o.store.stream)?)
+}
+
+pub fn SharedObjectStore.seal(o: SharedObjectStore) needs { Messaging } fails { Error } {
+    let js = o.store.js.shared()
+    let info = js.stream_info(o.store.stream)?
+    info.config.sealed = true
+    let _ = js.update_stream(info.config)?
+}
+
+pub fn SharedJetStream.iter_object_store_names(s: SharedJetStream) -> BucketNames fails { Error } {
+    s.context.iter_object_store_names()?
+}
+
+pub fn SharedJetStream.iter_object_stores(s: SharedJetStream) -> Stores<ObjectStoreStatus> fails { Error } {
+    s.context.iter_object_stores()?
+}
+
+pub fn SharedJetStream.object_store_names(s: SharedJetStream) -> Vec<str> needs { Messaging } fails { Error } {
+    let names = s.iter_object_store_names()?
+    names.collect_shared()?
+}
+
+pub fn SharedJetStream.object_stores(s: SharedJetStream) -> Vec<ObjectStoreStatus> needs { Messaging } fails { Error } {
+    let stores = s.iter_object_stores()?
+    stores.collect_shared()?
+}

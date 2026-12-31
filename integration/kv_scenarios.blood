@@ -1,0 +1,101 @@
+namespace verify
+
+priv fn scenario_kv(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let cfg = nats.KeyValueConfig { bucket: "orders", storage: .Memory, history: 4, allow_msg_ttl: true }
+    let kv = js.create_key_value(mut c, cfg)?
+    expect(kv.status(mut c)?.history == 4, "KV history limit")?
+    let a = kv.create(mut c, "east.one", "v1")?
+    let result = try kv.create(mut c, "east.one", "clash")
+    expect(result is .Err(nats.Error { kind: .Conflict, .. }), "duplicate key create")?
+    let b = kv.update(mut c, "east.one", "v2", a)?
+    let mismatch = try kv.update(mut c, "east.one", "stale", a)
+    expect(mismatch is .Err(nats.Error { kind: .Conflict, .. }), "CAS mismatch")?
+    let old = kv.get_revision(mut c, "east.one", a)?
+    expect(old.text()? == "v1" && old.created.ns > 0 && old.revision == a, "prior revision")?
+    expect(kv.get(mut c, "east.one")?.text()? == "v2", "latest revision")?
+    let wrong = try kv.get_revision(mut c, "other", a)
+    expect(wrong is .Err(nats.Error { kind: .NotFound, .. }), "mixed key revisions")?
+    let conflict = try kv.delete_with(mut c, "east.one", nats.DeleteOptions { revision: .Some(a) })
+    expect(conflict is .Err(nats.Error { kind: .Conflict, .. }), "delete CAS")?
+    let del = kv.delete_with(mut c, "east.one", nats.DeleteOptions { revision: .Some(b) })?
+    let gone = try kv.get(mut c, "east.one")
+    expect(gone is .Err(nats.Error { kind: .Deleted, .. }), "deleted key")?
+    let d = kv.create(mut c, "east.one", "v3")?
+    expect(d > del, "recreate after deletion")?
+    let p = kv.purge(mut c, "east.one")?
+    expect(p > d && kv.status(mut c)?.values == 1, "KV purge did not roll up")?
+    let _ = kv.create_with_ttl(mut c, "east.one", "now", "30s")?
+    expect(js.key_value_names(mut c)?.contains("orders"), "KV names")?
+    expect(js.key_value_stores(mut c)?.len() == 1, "KV stores")?
+    cfg.history = 6
+    let changed = js.update_key_value(mut c, cfg)?
+    expect(changed.status(mut c)?.history == 6, "KV bucket update")?
+    expect(js.key_value(mut c, "orders")?.get(mut c, "east.one")?.text()? == "now", "bind bucket")?
+    js.delete_key_value(mut c, "orders")?
+    let missing = try js.key_value(mut c, "orders")
+    expect(missing is .Err(nats.Error { kind: .NotFound, .. }), "bucket not found")?
+}
+
+
+priv fn scenario_kv_watch(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let kv = js.create_key_value(mut c, nats.KeyValueConfig { bucket: "names", storage: .Memory, history: 5 })?
+    let w = kv.watch_all(mut c, nats.WatchOptions {})?
+    defer nats.release_watcher(mut c, move w)
+    expect(w.next(mut c, 50)? is .Ready, "empty snapshot")?
+    expect(kv.keys_filtered(mut c, [])?.is_empty(), "empty keys")?
+    expect((try kv.keys(mut c)) is .Err(nats.Error { kind: .NotFound, .. }), "missing no-keys error")?
+    let a = kv.put(mut c, "east.one", "hello")?
+    let b = kv.put(mut c, "east.one", "world")?
+    let _ = kv.put(mut c, "west.two", "day")?
+    let _ = kv.put(mut c, "north.three", "night")?
+    let _ = kv.delete(mut c, "west.two")?
+    for i in 1..=5 {
+        let .Entry(entry) = w.next(mut c, 1000)? else { fail invalid("repeated Ready event") }
+        expect(entry.revision == i && entry.created.ns > 0, "watch order")?
+        if i == a { expect(entry.text()? == "hello", "watch data")? }
+        if i == 5 { expect(entry.operation == .Delete, "delete marker")? }
+    }
+    let history = kv.history(mut c, "east.one")?
+    expect(history.len() == 2 && history[0].revision == a && history[1].revision == b, "history revisions")?
+    let keys = kv.keys(mut c)?
+    expect(keys.len() == 2 && !keys.contains("west.two"), "deleted key in list")?
+    let filtered = kv.keys_filtered(mut c, ["east.*", "west.*"])?
+    expect(filtered.len() == 1 && filtered[0] == "east.one", "filtered watch")?
+    let resumed = kv.watch(mut c, "east.>", nats.WatchOptions { resume_from_revision: b, meta_only: true })?
+    defer nats.release_watcher(mut c, move resumed)
+    let .Entry(last) = resumed.next(mut c, 1000)? else { fail invalid("missing resumed entry") }
+    expect(last.revision == b && last.value.len() == 0, "resume or meta-only")?
+    expect(resumed.next(mut c, 1000)? is .Ready, "resume boundary")?
+    expect(kv.purge_deletes(mut c, 0)? == 1, "purge deleted history")?
+    expect(kv.entry(mut c, "west.two", 0)?.operation == .Delete, "marker removed too early")?
+    expect(kv.purge_deletes(mut c, -1)? == 1, "purge marker")?
+    let missing = try kv.entry(mut c, "west.two", 0)
+    expect(missing is .Err(nats.Error { kind: .NotFound, .. }), "marker still present")?
+    let updates = kv.watch(mut c, "east.*", nats.WatchOptions { updates_only: true })?
+    defer nats.release_watcher(mut c, move updates)
+    let _ = kv.purge(mut c, "east.one")?
+    let .Entry(purged) = updates.next(mut c, 500)? else { fail invalid("unexpected Ready event") }
+    expect(purged.operation == .Purge && purged.key == "east.one", "purge update")?
+}
+
+priv fn scenario_kv_interop(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let kv = js.key_value(mut c, "from_go")?
+    expect(kv.status(mut c)?.info.config.metadata.get_cloned("source") == .Some("Go"), "Go bucket metadata")?
+    let initial = kv.get(mut c, "item.1")?
+    expect(initial.value.len() == 5 && initial.value.view_of()[1] == 255, "Go KV binary")?
+    let _ = kv.update(mut c, "item.1", "updated", initial.revision)?
+    let _ = kv.create(mut c, "item.2", "recreated")?
+    let cfg = nats.KeyValueConfig { bucket: "from_blood", history: 4, compression: true }
+    let other = js.create_key_value(mut c, cfg)?
+    let _ = other.create(mut c, "binary", initial.value.view_of())?
+    let _ = other.delete(mut c, "binary")?
+    let _ = other.create(mut c, "binary", "final")?
+    let _ = other.put(mut c, "other", "")?
+}
+
+priv fn scenario_kv_verify(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let other = js.key_value(mut c, "from_blood")?
+    expect(other.get(mut c, "binary")?.text()? == "from Go", "Go CAS update")?
+    expect(other.entry(mut c, "other", 0)?.operation == .Purge, "Go purge marker")?
+    expect(other.history(mut c, "binary")?.len() == 4, "Go and Blood history")?
+}

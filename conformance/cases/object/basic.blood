@@ -1,0 +1,130 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn test_store(mut c: Client, bucket: str) -> ObjectStore needs { Network } fails { Error } {
+    let js = JetStream {}
+    js.create_object_store(mut c, ObjectStoreConfig { bucket: bucket.clone() })?
+}
+
+priv fn random_blob(n: u64) -> std.bytes.Bytes needs { std.sys.Random } fails { Error } {
+    let .Ok(raw) = try std.sys.Random.bytes(n) else { fail invalid("could not generate $n bytes") }
+    std.bytes.Bytes.from_vec(move raw)
+}
+
+priv fn read_object(mut c: Client, store: ObjectStore, key: str) -> std.bytes.Bytes
+    needs { Network } fails { Error } {
+    let reader = store.open_reader_with_context(mut c, key, .Some(.Background))?
+    defer release_reader(mut c, move reader)
+    check(reader.failure().is_none(), "initial reader error")?
+    let data = std.bytes.Bytes.new()
+    while reader.next_chunk(mut c)? is .Some(chunk) { data.push_bytes(chunk.view_of()) }
+    check(reader.info.size == data.len() && reader.failure().is_none(), "reader size or error")?
+    data
+}
+
+priv fn reader_error(mut c: Client, store: ObjectStore, key: str) -> Error needs { Network } fails { Error } {
+    let result = try store.open_reader(mut c, key)
+    match move result {
+        .Err(e) => e,
+        .Ok(reader) => { release_reader(mut c, move reader); fail invalid("unexpected object - $key") },
+    }
+}
+
+// @go jetstream/test/object.TestObjectBasics js
+// @go test/object.TestObjectBasics reject-js
+priv fn object_basics() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: if legacy_test() { 10000 } else { 5000 } }
+    if legacy_test() {
+        type_rejected("nil_object_config", "type_mismatch")?
+        let .Err(e) = try js.create_object_store_with(mut c, .None) else { fail invalid("accepted absent object config") }
+        check(e.kind == .Invalid && e.reason == "object store configuration required", "missing config diagnostic")?
+    }
+    let cfg = ObjectStoreConfig { bucket: "notok!", description: "testing" }
+    want_error(try js.create_object_store(mut c, cfg), .Invalid)?
+    cfg.bucket = "OBJS"
+    let store = js.create_object_store(mut c, cfg)?
+    let data = random_blob(16 * 1024 * 1024 + 22)?
+    let start = (std.sys.Clock.wall().ns + 500000000) / 1000000000
+    let _ = store.put_bytes(mut c, "BLOB", data.view_of())?
+    let info = store.info(mut c, "BLOB")?
+    check(!info.nuid.is_empty(), "object NUID missing")?
+    let stamp = (parse_time(info.mtime)?.ns + 500000000) / 1000000000
+    check(stamp == start || stamp == start + 1, "modification time $stamp vs $start")?
+    store.seal(mut c)?
+    check(js.stream_info(mut c, "OBJ_OBJS")?.config.sealed, "stream not sealed")?
+    let status = store.status(mut c)?
+    check(status.sealed && status.size > 0 && status.config().storage == .File &&
+          status.config().description == "testing", "sealed store status")?
+    if legacy_test() {
+        let first = store.open_reader(mut c, "BLOB")?
+        defer release_reader(mut c, move first)
+        check(first.failure().is_none(), "default reader")?
+    }
+    let copy = read_object(mut c, store, "BLOB")?
+    check(std.bytes.eq(copy.view_of(), data.view_of()), "16 MiB round trip")?
+    check(reader_error(mut c, store, "FOO")?.is_not_found(), "missing object")?
+    check(reader_error(mut c, store, "")?.kind == .Invalid, "empty object name")?
+    want_error(try store.put_bytes(mut c, "", data.view_of()), .Invalid)?
+    js.delete_object_store(mut c, "OBJS")?
+    if legacy_test() {
+        let missing = reader_error(mut c, store, "BLOB")?
+        check(missing.is_not_found(), "read after store removal expected StreamNotFound, got ${missing.kind} - ${missing.reason}")?
+    } else { expect_missing(try js.object_store(mut c, "BLOB"))? }
+}
+
+// @go jetstream/test/object.TestDefaultObjectStatus js
+// @go test/object.TestDefaultObjectStatus js
+priv fn object_default_status() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let store = js.create_object_store(mut c, ObjectStoreConfig { bucket: "OBJS", description: "testing" })?
+    let data = random_blob(1024 * 1024 + 22)?
+    let _ = store.put_bytes(mut c, "BLOB", data.view_of())?
+    check(store.status(mut c)?.info.config.name == "OBJ_OBJS", "wrong backing JetStream stream")?
+}
+
+// @go jetstream/test/object.TestObjectDeleteMarkers js
+// @go test/object.TestObjectDeleteMarkers js
+priv fn object_markers() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "OBJS")?
+    let _ = store.put_bytes(mut c, "A", repeated("A", 100))?
+    store.delete(mut c, "A")?
+    check(store.status(mut c)?.info.state.messages == 1, "expected one delete marker")?
+    expect_missing(try store.info(mut c, "A"))?
+    check(reader_error(mut c, store, "A")?.is_not_found(), "read deleted object")?
+    check(store.info_including_deleted(mut c, "A")?.deleted, "tombstone missing")?
+    let deleted = store.open_reader_including_deleted(mut c, "A")?
+    defer release_reader(mut c, move deleted)
+    check(deleted.info.deleted, "tombstone reader")?
+}
+
+// @go jetstream/test/object.TestObjectMultiWithDelete js
+// @go test/object.TestObjectMultiWithDelete js
+priv fn object_multiple_delete() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "2OD")?
+    let _ = store.put_bytes(mut c, "A", repeated("A", 2000000))?
+    let before = store.status(mut c)?.info.state.messages
+    let b = repeated("B", 3000000)
+    let _ = store.put_bytes(mut c, "B", b)?
+    let data = store.get_bytes(mut c, "B")?
+    check(std.bytes.eq(data.view_of(), b), "B contents")?
+    store.delete(mut c, "B")?
+    check(store.status(mut c)?.info.state.messages == before + 1, "delete failed to remove all B chunks")?
+}
+
+// @go jetstream/test/object.TestObjectNames js
+// @go test/object.TestObjectNames js
+priv fn object_names() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "OBJS")?
+    for name in ["BLOB.txt", "foo bar", ".*<>:\"/\\|?&"] { let _ = store.put_bytes(mut c, name, "A")? }
+    want_error(try store.put_bytes(mut c, "", "A"), .Invalid)?
+}

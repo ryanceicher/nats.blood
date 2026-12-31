@@ -1,0 +1,163 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn connect_ok(o: Options) needs { Network } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    flush(mut c)?
+}
+
+// @go test/auth.TestAuth auth
+priv fn password_auth() needs { TestHost } fails { Error } {
+    let e = connect_failure(opts()?)?
+    let host = setting("NATS_ADDR")?
+    let url = "nats://derek:foo@$host"
+    connect_ok(Options { servers: [url.clone()] })?
+    connect_ok(Options { servers: [host.clone()], user: "derek", password: "foo" })?
+    connect_ok(Options { servers: [url.clone()], user: "foo", password: "bar" })?
+    check(e.kind == .Authentication && std.text.ascii_lower_str(e.reason).contains("authorization violation"),
+          "expected authorization violation")?
+}
+
+// @go test/auth.TestAuthFailNoDisconnectErrCB auth
+priv fn initial_auth_error() needs { TestHost } fails { Error } {
+    let bus = SharedClient.new(16, 1000)?
+    defer release_shared(move bus)
+    let events = bus.watch_events(EventFilter { kinds: [.Disconnected] })?
+    defer release_listener(move events)
+    want_error(try bus.run(opts()?), .Authentication)?
+    check(events.pending() == 0, "disconnect reported before connected")?
+}
+
+priv fn auth_failover(o: Options, target: str) needs { TestHost } fails { Error } {
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("stop 0")?
+        let _ = await_kind(events, .Reconnected, 3000)?
+        check(!bus.is_closed() && bus.snapshot()?.address == target, "wrong endpoint after reconnect")?
+    }?
+}
+
+// @go test/auth.TestAuthFailAllowReconnect auth-three
+priv fn auth_try_next_server() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.servers.push(setting("PORT_ADDR_1")?)
+    let target = setting("PORT_ADDR_2")?
+    o.servers.push(target.clone())
+    o.max_reconnect = 10
+    o.reconnect_wait_ms = 100
+    auth_failover(o, target)?
+}
+
+priv const TEST_TOKEN: str = "S3Cr3T0k3n!"
+
+priv layer PortToken: Login {
+    fn read(_identity: Identity, _url: str) -> LoginValue fails { Error } { .Token(TEST_TOKEN) }
+}
+
+// @go test/auth.TestTokenHandlerReconnect open-token
+priv fn auth_token_retry() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    let target = setting("PORT_ADDR_1")?
+    o.servers.push(target.clone())
+    o.identity = .Login("token")
+    o.max_reconnect = 10
+    o.reconnect_wait_ms = 100
+    provide { PortToken } { auth_failover(o, target)? }
+}
+
+priv fn check_token_options(host: str, cb: bool) needs { Network } fails { Error } {
+    let token_url = "nats://$TEST_TOKEN@$host"
+    let o = Options { servers: [host.clone()] }
+    check(connect_failure(o)?.kind == .Authentication, "accepted anonymous connection")?
+    connect_ok(Options { servers: [token_url.clone()] })?
+    if cb { o.identity = .Login("token") }
+    else { o.token = TEST_TOKEN }
+    connect_ok(o)?
+    for before in [true, false] {
+        let both = Options { servers: [host.clone()] }
+        if before { both.token = TEST_TOKEN }
+        both.identity = .Login("token")
+        if !before { both.token = TEST_TOKEN }
+        check(connect_failure(both)?.kind == .Invalid, "mixed token and handler should fail")?
+    }
+    o.servers = [token_url.clone()]
+    if cb { check(connect_failure(o)?.kind == .Invalid, "handler plus token URL")? }
+    else { o.token = "badtoken"; connect_ok(o)? }
+}
+
+// @go test/auth.TestTokenAuth token
+// @go test/auth.TestTokenHandlerAuth token
+priv fn token_auth() needs { TestHost } fails { Error } {
+    let host = setting("NATS_ADDR")?
+    let handler = port_id().ends_with("HandlerAuth")
+    provide { PortToken } { check_token_options(host, handler)? }
+}
+
+// @go test/auth.TestPermViolation permissions
+priv fn permission_violation() needs { TestHost } fails { Error } {
+    let o = Options { servers: ["nats://ivan:pwd@${setting("NATS_ADDR")?}"] }
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter { kinds: [.ServerError] })?
+        defer release_listener(move events)
+        bus.publish("Bar", "fail")?
+        let _ = bus.subscribe("Foo")?
+        for verb in ["publish", "subscription"] {
+            let e = await_kind(events, .ServerError, 2000)?
+            let lower = std.text.ascii_lower_str(e.detail)
+            let subject = if verb == "publish" { "Bar" } else { "Foo" }
+            check(e.cause == .Some(.Permission) && lower.contains("permissions") &&
+                  lower.contains(verb) && e.detail.contains(subject), "unexpected permission error - ${e.detail}")?
+        }
+        check(!bus.is_closed(), "permission error closed connection")?
+    }?
+}
+
+// @go test/auth.TestConnectMissingCreds missing-creds
+priv fn missing_creds_pool() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    // A loopback-only refusal substitutes for TEST-NET in the second slot.
+    o.servers.push(setting("PORT_REFUSED")?)
+    o.identity = .Credentials("missing")
+    let err = connect_failure(o)?
+    check(err.reason.contains("no such file") || err.kind == .NotFound, "lost missing credential error - ${err.reason}")?
+}
+
+priv layer PortUser(changed: std.sync.Atomic<u64>): Login {
+    fn read(_identity: Identity, _url: str) -> LoginValue fails { Error } {
+        if changed.load(.Acquire) != 0 { return .User { name: "dd", password: "bar" } }
+        .User { name: "pp", password: "foo" }
+    }
+}
+
+priv fn dynamic_user(o: Options, changed: std.sync.Atomic<u64>) needs { TestHost } fails { Error } {
+    provide { PortUser(changed) } {
+        let both = o.clone()
+        both.user = "pp"
+        both.password = "foo"
+        check(connect_failure(both)?.kind == .Invalid, "handler and fixed user")?
+        let bad = o.clone()
+        bad.servers = ["nats://bad:bad@${o.servers[0]}"]
+        let denied = connect_failure(bad)?
+        with_test_driver(o) { bus =>
+            let events = bus.watch_events(EventFilter {})?
+            defer release_listener(move events)
+            changed.store(1, .Release)
+            control("new-login")?
+            let _ = await_kind(events, .Reconnected, 4000)?
+            bus.flush()?
+        }?
+        check(denied.kind == .Authentication, "URL user info should take precedence over callback")?
+    }
+}
+
+// @go test/auth.TestUserInfoHandler change-login
+priv fn userinfo_handler() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.identity = .Login("credentials")
+    o.reconnect_wait_ms = 100
+    let changed = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move changed) }
+    dynamic_user(o, changed)?
+}

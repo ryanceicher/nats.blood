@@ -1,0 +1,242 @@
+namespace nats
+
+@derive(Copy)
+priv enum Until {
+    Message { sid: u64, request: bool, limit: u64 },
+    Pong(u64),
+    Reconnect(u64),
+    Callbacks { order: u64, generation: u64 },
+    Inbox { box: DeliveryInbox, limit: u64 },
+    Group(DeliveryInbox),
+    Pair { box: DeliveryInbox, other: u64 },
+}
+
+priv enum Scheduled {
+    Ready(Answer),
+    Request(Request),
+    Pull(Fetch),
+    Started(RemotePull),
+    Waiting(Until),
+}
+
+priv linear struct Waiter {
+    condition: Until,
+    deadline: u64,
+    generation: u64,
+    sink: ReplyPort,
+}
+
+priv linear struct PendingJobs {
+    calls: Vec<Waiter> = [],
+    requests: Vec<RequestSlot> = [],
+    positions: Map<u64, u64> = Map.new(),
+    earliest: u64 = std.u64.MAX,
+    pulls: Vec<PullWaiter> = [],
+    handover: u64 = 0,
+}
+
+priv fn fail_waiters(bus: SharedClient, move waiting: PendingJobs) {
+    let PendingJobs { calls, requests, pulls, .. } = waiting
+    std.Vec.drain_with(move pulls) { move entry =>
+        let PullWaiter { fetch, sink, .. } = entry
+        let Fetch { .. } = fetch
+        answer_pull(move sink, "", .Some(stopped(bus)))
+    }
+    std.Vec.drain_with(move requests) { move slot =>
+        let RequestSlot { sink, .. } = slot
+        let _ = answer(move sink, .Err(stopped(bus)))
+    }
+    fail_calls(bus, move calls)
+}
+
+priv fn fail_calls(bus: SharedClient, move calls: Vec<Waiter>) {
+    std.Vec.drain_with(move calls) { move entry =>
+        let Waiter { sink, .. } = entry
+        let _ = answer(move sink, .Err(stopped(bus)))
+    }
+}
+
+priv fn complete_message(move m: Message, request: bool) -> Result<Answer, Error> {
+    if request && m.headers.status == 503 && m.data.len() == 0 {
+        return .Err(Error { kind: .NoResponders, code: 503, reason: "no responders available for request" })
+    }
+    .Ok(.Message(m))
+}
+
+priv enum Completion {
+    Waiting,
+    Sent,
+    Flushed,
+    Failed(Error),
+}
+
+// A timer or cancellation may win after the driver's initial abandoned()
+// check. Decide under the same lock as take_answer before removing anything
+// from the subscription. A losing reader leaves the message for its successor.
+priv fn deliver_locked(cell: ReplyCell, mut c: Client, index: u64, request: bool) -> Completion {
+    cell.slot.with { mut slot =>
+        if cell.ready.is_set() { return .Sent }
+        if !c.callbacks.is_empty() && c.subs.values_view()[index].stats.listening {
+            let sid = c.subs.keys_view()[index]
+            if c.subs.values_view()[index].pending.front() is .Some(first) {
+                let order = first.order
+                callback_position(mut c, sid, order)
+            }
+        }
+        if take_queued_at(mut c, index) is .Some(m) {
+            if !c.consumer_routes.is_empty() { update_priority_credit(mut c, m) }
+            slot = .Some(complete_message(move m, request))
+            cell.ready.notify_all()
+            .Sent
+        } else { .Waiting }
+    }
+}
+
+priv fn completion(mut c: Client, entry: Waiter, now: u64) -> Completion {
+    if abandoned(entry.sink) { return .Sent }
+    if now >= entry.deadline { return .Failed(timed_out()) }
+    let lost = c.stats.reconnects != entry.generation || c.status == .Disconnected
+    match entry.condition {
+        .Callbacks { order, generation } => {
+            if callbacks_ready(c, order, generation) { return .Flushed }
+        },
+        .Reconnect(target) => {
+            if c.status == .Connected && (target == 0 || c.stats.reconnects != entry.generation) { return .Flushed }
+            if c.status == .Closed || c.status == .Draining { return .Failed(driver_closed()) }
+        },
+        .Pong(target) => {
+            if !lost && c.pong_received >= target { return .Flushed }
+            if lost { return .Failed(Error { kind: .Disconnected, reason: "flush interrupted" }) }
+        },
+        .Group(group) => {
+            let next = try group_delivery(mut c, group)
+            match move next {
+                .Err(e) => return .Failed(e.clone()),
+                .Ok(.None) => return .Waiting,
+                .Ok(.Some(i)) => return entry.sink.cell.with { cell => deliver_locked(cell, mut c, i, false) },
+            }
+        },
+        .Pair { box, other } => {
+            if (try check_inbox(c, box)) is .Err(e) { return .Failed(e) }
+            let second = box
+            second.sid = other
+            if (try check_inbox(c, second)) is .Err(e) { return .Failed(e) }
+            if pair_index(c, box.sid, other) is .Some(i) {
+                return entry.sink.cell.with { cell => deliver_locked(cell, mut c, i, false) }
+            }
+        },
+        .Inbox { box, limit } => {
+            if (try check_inbox(c, box)) is .Err(e) { return .Failed(e) }
+            if pending_index(c, box.sid) is .Some(i) {
+                if limit > 0 {
+                    return entry.sink.cell.with { cell => deliver_batch(cell, mut c, i, limit) }
+                }
+                return entry.sink.cell.with { cell => deliver_locked(cell, mut c, i, false) }
+            }
+        },
+        .Message { sid, request, limit } => {
+            // A batch can overflow after admission. Count the notification
+            // only when the reader wins its race with cancellation.
+            if !request && unreported_drop(c, sid) is .Some(e) {
+                if signal_answer(entry.sink, .Err(e)) { mark_drop_reported(mut c, sid) }
+                return .Sent
+            }
+            if pending_index(c, sid) is .Some(i) {
+                if limit > 0 {
+                    return entry.sink.cell.with { cell => deliver_batch(cell, mut c, i, limit) }
+                }
+                return entry.sink.cell.with { cell => deliver_locked(cell, mut c, i, request) }
+            }
+            if (try permission_check(c, sid)) is .Err(e) { return .Failed(e) }
+            if lost && request { return .Failed(Error { kind: .Disconnected, reason: "request interrupted" }) }
+            if !can_wait(c, sid) { return .Failed(no_subscription()) }
+        },
+    }
+    .Waiting
+}
+
+// A queue per subscription already lives on the linear client. Scan only
+// active waiters, preserving FIFO for two tasks waiting on the same SID.
+priv fn settle(bus: SharedClient, mut c: Client, mut waiting: PendingJobs) -> u64 needs { Network } {
+    let timer = settle_requests(bus, c, mut waiting)
+    if !waiting.calls.is_empty() { timer = std.num.min(timer, settle_calls(mut c, mut waiting.calls)) }
+    if waiting.handover != 0 {
+        let live = for waiter in waiting.calls {
+            if waiter.condition is .Reconnect(_) { break true }
+        } else { false }
+        if !live { waiting.handover = 0 }
+    }
+    if waiting.pulls.is_empty() { return timer }
+    std.num.min(timer, settle_pulls(mut c, mut waiting.pulls))
+}
+
+// Visit in admission order. Move each survivor at most once, then release
+// the completed ports together. Repeated front removals would shift the
+// same tail for every reply in a burst or every call lost on disconnect.
+@inline
+priv fn retain_calls(mut waiting: Vec<Waiter>, keep: (Waiter) -> bool) {
+    let live = 0u64
+    for i in 0..waiting.len() {
+        if !keep(waiting[i]) { continue }
+        if live != i { waiting.swap(live, i) }
+        live += 1
+    }
+    while waiting.len() > live {
+        if move waiting.try_pop() is .Some(done) {
+            let Waiter { sink, .. } = done
+            release_port(move sink)
+        }
+    }
+}
+
+priv fn settle_calls(mut c: Client, mut waiting: Vec<Waiter>) -> u64 needs { std.sys.Clock } {
+    let until = std.u64.MAX
+    let now = std.sys.Clock.now()
+    retain_calls(mut waiting) { w =>
+        let result = completion(mut c, w, now)
+        if result is .Waiting {
+            until = std.num.min(until, w.deadline)
+            true
+        } else {
+            if w.condition is .Message { sid, request: true, .. } { retire(mut c, sid) }
+            match result {
+                .Failed(e) => { let _ = signal_answer(w.sink, .Err(e)) },
+                .Flushed => { let _ = signal_answer(w.sink, .Ok(.Done)) },
+                .Sent | .Waiting => {},
+            }
+            false
+        }
+    }
+    until
+}
+
+// A delivery that would otherwise be dropped can go to an already
+// waiting Core reader. Claim the reply under the same lock as cancellation.
+// Protocol inboxes and callbacks have their own flow control.
+priv fn offer_waiter(mut calls: Vec<Waiter>, mut msg: Message, internal: bool) -> bool needs { std.sys.Clock } {
+    for i in 0..calls.len() {
+        let .Message { sid, request, limit } = calls[i].condition else { continue }
+        if request != internal || (sid != 0 && sid != msg.sid) { continue }
+        if std.sys.Clock.now() >= calls[i].deadline { continue }
+        let accepted = calls[i].sink.cell.with { cell => offer_locked(cell, mut msg, request, limit) }
+        if accepted {
+            if move calls.try_remove(i) is .Some(done) {
+                let Waiter { sink, .. } = done
+                release_port(move sink)
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn offer_locked(cell: ReplyCell, mut msg: Message, request: bool, limit: u64) -> bool {
+    cell.slot.with { mut slot =>
+        if cell.ready.is_set() { return false }
+        let m = std.mem.replace(mut msg, Message.empty())
+        if limit == 0 { slot = .Some(complete_message(move m, request)) }
+        else { slot = .Some(.Ok(.Deliveries([m]))) }
+        cell.ready.notify_all()
+        true
+    }
+}

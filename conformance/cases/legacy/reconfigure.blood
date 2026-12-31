@@ -1,0 +1,104 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_setting(mut cfg: ConsumerConfig, name: str, changed: bool) needs { std.sys.Clock } fails { Error } {
+    if name == "description" { cfg.description = if changed { "b" } else { "a" } }
+    else if name == "deliver policy" { cfg.deliver_policy = if changed { .Last } else { .All } }
+    else if name == "optional start sequence" {
+        cfg.deliver_policy = .ByStartSequence
+        cfg.opt_start_seq = if changed { 10 } else { 1 }
+    } else if name == "optional start time" {
+        cfg.deliver_policy = .ByStartTime
+        cfg.opt_start_time = .Some(future_timestamp(if changed { -7200000 } else { 0 })?)
+    } else if name == "ack wait" { cfg.ack_wait = if changed { 15000000000 } else { 10000000000 } }
+    else if name == "max deliver" { cfg.max_deliver = if changed { 5 } else { 3 } }
+    else if name == "replay policy" { cfg.replay_policy = if changed { .Instant } else { .Original } }
+    else if name == "max waiting" { cfg.max_waiting = if changed { 20 } else { 10 } }
+    else if name == "max ack pending" { cfg.max_ack_pending = if changed { 20 } else { 10 } }
+    else if name == "ack policy" { cfg.ack_policy = if changed { .None } else { .All } }
+    else if name == "rate limit" { cfg.rate_limit_bps = if changed { 100 } else { 10 } }
+    else if name == "flow control" { cfg.flow_control = changed }
+    else if name == "heartbeat" { cfg.idle_heartbeat = if changed { 20000000000 } else { 10000000000 } }
+    else { fail invalid("unknown setting $name") }
+}
+
+priv fn legacy_change_cfg(mut c: Client, js: JetStream, field: str, push: bool, omit: bool)
+    needs { Network } fails { Error } {
+    let name = random_id()?
+    let a = ConsumerConfig { durable_name: name.clone(), filter_subject: "foo" }
+    if push { a.deliver_subject = inbox(mut c); a.filter_subject = "" }
+    legacy_setting(mut a, field, omit && field == "optional start sequence")?
+    if omit {
+        let original = js.managed_pull(mut c, "TEST", a)?
+        defer { let _ = try js.delete_consumer(mut c, original.key) }
+        let plan = SubscriptionPlan.new([.Subject("foo"), .Durable(name.clone())])?
+        let inherited = plan.pull(js, mut c)?
+        check(inherited.key == original.key && inherited.cached_info().created == original.cached_info().created,
+              "recreated consumer on omitted $field")?
+        if field == "replay policy" || field == "optional start sequence" {
+            let explicit: SubscriptionOption = if field == "replay policy" { .Replay(.Instant) } else { .Delivery(.All) }
+            let strict = SubscriptionPlan.new([.Subject("foo"), .Durable(name.clone()), explicit])?
+            want_error(try strict.pull(js, mut c), .Conflict)?
+        }
+        return
+    }
+    let first = js.create_consumer(mut c, "TEST", a)?
+    defer { let _ = try js.delete_consumer(mut c, first.consumer()) }
+    let b = a.clone()
+    legacy_setting(mut b, field, true)?
+    if push {
+        let e = push_rejection(mut c, js, "TEST", b)?
+        check(e.reason.contains(field), e.reason)?
+    } else {
+        let .Err(e) = try js.managed_pull(mut c, "TEST", b) else { fail invalid("changed $field") }
+        check(e.reason.contains(field), e.reason)?
+    }
+}
+
+priv fn legacy_default_setting(mut c: Client, js: JetStream, name: str, changed: bool)
+    needs { Network } fails { Error } {
+    let cfg = ConsumerConfig { durable_name: random_id()?, filter_subject: "foo" }
+    let first = js.managed_pull(mut c, "TEST", cfg)?
+    defer { let _ = try js.delete_consumer(mut c, first.key) }
+    if name == "policy" { cfg.deliver_policy = if changed { .New } else { .All } }
+    if name == "ack wait" { cfg.ack_wait = if changed { 31000000000 } else { 30000000000 } }
+    if name == "replay policy" { cfg.replay_policy = if changed { .Original } else { .Instant } }
+    if name == "max waiting" { cfg.max_waiting = if changed { 513 } else { 512 } }
+    if name == "ack pending" { cfg.max_ack_pending = if changed { 2 } else { 65536 } }
+    let result = try js.managed_pull(mut c, "TEST", cfg)
+    if changed {
+        let .Err(e) = result else { fail invalid("changed $name") }
+        check(e.reason.contains(name), e.reason)?
+    } else { let _ = joined(move result)? }
+}
+
+// @go test/js.TestJetStreamSubscribe_ConfigCantChange js
+priv fn legacy_reconfigure() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, stream_spec("TEST", "foo"))?
+    let errors = ""
+    let i = 0u64
+    for field in ["description", "deliver policy", "optional start sequence", "optional start time", "ack wait",
+                  "max deliver", "replay policy", "max waiting", "max ack pending"] {
+        go_row(mut errors, i, try legacy_change_cfg(mut c, js, field, false, false))
+        go_row(mut errors, 13 + i, try legacy_change_cfg(mut c, js, field, false, true))
+        i += 1
+    }
+    for field in ["ack policy", "rate limit", "flow control", "heartbeat"] {
+        go_row(mut errors, i, try legacy_change_cfg(mut c, js, field, true, false))
+        i += 1
+    }
+    i = 0
+    for field in ["policy", "ack wait", "replay policy", "max waiting", "ack pending"] {
+        go_row(mut errors, 22 + i, try legacy_default_setting(mut c, js, field, false))
+        go_row(mut errors, 27 + i, try legacy_default_setting(mut c, js, field, true))
+        i += 1
+    }
+    let ci = js.create_consumer(mut c, "TEST", ConsumerConfig { durable_name: "BindDurable", deliver_subject: "bar" })?
+    let bind = SubscriptionPlan.new([.Subject("foo"), .Bind(ci.consumer())])?
+    let sub = bind.push(js, mut c)?
+    defer release_push(mut c, move sub)
+    check(errors.is_empty(), errors)?
+}

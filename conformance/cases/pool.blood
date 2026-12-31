@@ -1,0 +1,178 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn update_topology(mut c: Client, urls: Vec<str>) fails { Error } {
+    c.info = parse_info("{\"connect_urls\":${std.json.encode(urls)}}", c.info)?
+    discover(mut c)
+}
+
+priv fn incoming_info(mut c: Client, raw: str) fails { Error } {
+    incomplete(raw)?
+    let pos: u64 = 0
+    let msg = Message.empty()
+    let .Some(.Info { json }) = decode(raw, mut pos, mut msg)? else { fail invalid("expected INFO") }
+    check(pos == raw.len(), "complete INFO")?
+    c.info = parse_info(json, c.info)?
+    discover(mut c)
+}
+
+// @go nats.TestAsyncINFO core
+priv fn async_info() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    c.options.randomize = false
+    for raw in ["INFO {}\r\n", "INFO  {}\r\n", "INFO {} \r\n", "INFO { \"server_id\": \"test\"  }   \r\n",
+                "INFO {\"connect_urls\":[]}\r\n"] { incoming_info(mut c, raw)? }
+    for raw in ["IxNFO {}\r\n", "INxFO {}\r\n", "INFxO {}\r\n", "INFOx {}\r\n", "INFO{}\r\n", "INFO {}"] {
+        check((try incoming_info(mut c, raw)).is_err(), "accepted $raw")?
+    }
+    let fields = r#"{"server_id":"test","host":"localhost","port":4222,"auth_required":true,"tls_required":true,"max_payload":2097152,"connect_urls":["localhost:5222","localhost:6222"]}"#
+    incoming_info(mut c, "INFO $fields\r\n")?
+    let info = server_info(c)
+    check(info.id == "test" && info.host == "localhost" && info.port == 4222 &&
+        info.auth_required && info.tls_required && info.max_payload == 2097152, "server INFO fields")?
+    check(info.connect_urls == ["localhost:5222", "localhost:6222"], "server INFO URLs")?
+    set_server_pool(mut c, [DEFAULT_URL])?
+    for _ in 0..2 {
+        update_topology(mut c, ["localhost:4222", "localhost:5222"])?
+        check(servers(c) == [DEFAULT_URL, "nats://localhost:4222", "nats://localhost:5222"], "deduplicated INFO")?
+    }
+    update_topology(mut c, ["localhost:4222", "localhost:5222", "localhost:6222"])?
+    check(servers(c).len() == 4 && servers(c).contains("nats://localhost:6222"), "added URL")?
+    c.options.randomize = true
+    c.servers = endpoints(Options { servers: test_servers() })?
+    let before = servers(c)
+    update_topology(mut c, ["impA:4222", "impB:4222", "impC:4222", "impD:4222", "impE:4222",
+                            "impF:4222", "impG:4222", "impH:4222", "impI:4222", "impJ:4222"])?
+    let after = servers(c)
+    check(after[0] == before[0], "gossip moved the first seed")?
+    check(after.len() == before.len() + 10, "discovered server count")?
+    check(after.slice(0, before.len()) != before, "new servers appended without shuffling the pool")?
+}
+
+// @go nats.TestConnServers core
+priv fn conn_servers() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    c.servers = endpoints(Options {})?
+    check(servers(c) == ["nats://127.0.0.1:4222"] && discovered_servers(c).is_empty(), "default URLs")?
+    update_topology(mut c, ["localhost:5222"])?
+    check(servers(c) == [DEFAULT_URL, "nats://localhost:5222"], "full server list")?
+    check(discovered_servers(c) == ["nats://localhost:5222"], "discovered server list")?
+    set_server_pool(mut c, ["nats://user:pass@localhost:4333", "nats://token@localhost:4444"])?
+    check(servers(c) == ["nats://localhost:4333", "nats://localhost:4444"], "server list redaction")?
+}
+
+// @go nats.TestIgnoreDiscoveredServers core
+priv fn ignore_discovered_servers() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.ignore_discovered = true
+    let c = connect_with(o)?
+    defer close(move c)
+    check(servers(c).len() == 1, "one seed")?
+    update_topology(mut c, ["localhost:5222", "localhost:6222"])?
+    check(servers(c).len() == 1 && discovered_servers(c).is_empty(), "ignored gossip")?
+}
+
+// @go nats.TestNoPanicOnSrvPoolSizeChanging wire.shrinking-pool
+priv fn shrinking_server_pool() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    check(status(c) == .Connected && servers(c).len() == 2, "connected after two rejections and pool shrink")?
+}
+
+// @go nats.TestLameDuckMode wire.ldm
+priv fn lame_duck_mode() needs { TestHost } fails { Error } {
+    for with_urls in [false, true] {
+        let c = open_test()?
+        defer close(move c)
+        flush_timeout(mut c, 2000)?
+        check(has_event(mut c, .LameDuck), "missing lame duck callback")?
+        check(has_event(mut c, .Discovered) == with_urls, "discovered callback")?
+        if with_urls { check(discovered_servers(c) == ["nats://127.0.0.1:1234"], "discovered on drain")? }
+        row_ok(if with_urls { 1 } else { 0 })
+    }
+}
+
+// @go nats.TestParseServerURLPreservesTLSName core
+priv fn discovered_tls_name() needs { TestHost } fails { Error } {
+    let c = connect_with(quick_options()?)?
+    defer close(move c)
+    c.current = parse_url("tls://localhost:5222")?
+    for secure in [true, false] {
+        c.servers = [c.current.clone()]
+        c.options.tls.enabled = secure
+        update_topology(mut c, ["127.0.0.1:5224", "other.example.com:5224"])?
+        let expected = if secure { "localhost" } else { "" }
+        check(c.servers.len() == 3, "discovery")?
+        check(c.servers[1].discovered && c.servers[1].tls_name == expected, "gossiped IP")?
+        row_ok(if secure { 0 } else { 2 })
+        check(c.servers[2].discovered && c.servers[2].tls_name == "", "gossiped name")?
+        if secure { row_ok(1) }
+    }
+    let explicit = parse_url("tls://127.0.0.1:5224")?
+    check(!explicit.discovered && explicit.tls_name == "", "explicit IP")?
+    row_ok(3)
+}
+
+// @go nats.TestProcessInfoPropagatesTLSNameFromIPEntry core
+priv fn tls_name_from_ip() needs { TestHost } fails { Error } {
+    let c = connect_with(quick_options()?)?
+    defer close(move c)
+    c.current = parse_url("tls://nats.example.com:4222")?
+    c.servers = [c.current.clone()]
+    c.options.tls.enabled = true
+    update_topology(mut c, ["10.0.0.1:4222", "10.0.0.2:4222"])?
+    for i in 1..3 { check(c.servers[i].tls_name == "nats.example.com", "original name")? }
+    c.current = c.servers[2].clone()
+    update_topology(mut c, ["10.0.0.2:4222", "10.0.0.3:4222"])?
+    check(c.servers[2].host == "10.0.0.3" && c.servers[2].tls_name == "nats.example.com", "transitive TLS name")?
+    c.current = c.servers[2].clone()
+    c.current.tls_name = ""
+    update_topology(mut c, ["10.0.0.3:4222", "10.0.0.4:4222"])?
+    check(c.servers[2].host == "10.0.0.4" && c.servers[2].tls_name == "", "no IP-derived name")?
+}
+
+// @go nats.TestSetServerPoolWithTLSURLAsksForTLS core
+priv fn tls_pool_requested() needs { TestHost } fails { Error } {
+    for secure in [false, true] {
+        let c = open_test()?
+        defer close(move c)
+        let urls: Vec<str> = ["nats://localhost:4222"]
+        if secure { urls.push("tls://localhost:4223") }
+        set_server_pool(mut c, urls)?
+        check(c.options.tls.enabled == secure && wants_tls(c.options.tls) == secure, "TLS mode from URLs")?
+        for ep in c.servers { check((ep.scheme == "tls") == secure, "TLS for whole pool")? }
+        row_ok(if secure { 0 } else { 1 })
+    }
+}
+
+// @go nats.TestSetServerPoolWSSDiscoveredServersUseTLS core
+priv fn wss_discovered_pool() needs { TestHost } fails { Error } {
+    let c = connect_with(quick_options()?)?
+    defer close(move c)
+    c.info.websocket = true
+    set_server_pool(mut c, ["wss://localhost:8443", "ws://localhost:8080"])?
+    c.current = c.servers[1].clone()
+    update_topology(mut c, ["localhost:8081"])?
+    let first = discovered_servers(c)
+    c.current = c.servers[0].clone()
+    update_topology(mut c, ["localhost:8081", "localhost:8082"])?
+    check(first == ["ws://localhost:8081"], "clear WS gossip before WSS")?
+    check(discovered_servers(c) == ["wss://localhost:8081", "wss://localhost:8082"], "upgrade gossip")?
+}
+
+// @go nats.TestSetServerPoolTLSURLKeepsState core
+priv fn tls_pool_keeps_state() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let bad = try set_server_pool(mut c, ["tls://localhost:4223", "ws://localhost:8080"])
+    check(bad.is_err() && !wants_tls(c.options.tls), "mixed transport rejected atomically")?
+    row_ok(0)
+    c.options.tls.server_name = "example"
+    set_server_pool(mut c, ["nats://localhost:4222", "TLS://localhost:4223"])?
+    check(c.options.tls.enabled && c.options.tls.server_name == "example", "custom TLS state")?
+    set_server_pool(mut c, ["nats://localhost:4222"])?
+    check(c.options.tls.enabled, "never downgrade TLS")?
+    row_ok(1)
+}

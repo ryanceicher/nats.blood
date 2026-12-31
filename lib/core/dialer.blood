@@ -1,0 +1,127 @@
+namespace nats
+
+/// A connected TCP descriptor with exclusive ownership. The client switches
+/// it to nonblocking mode, registers it with the poller, and closes it.
+pub linear struct Dialed {
+    fd: std.os.Fd,
+    remote: std.sys.SocketAddr,
+    multipath: Option<bool> = .None,
+    // A local provider can supply a socket independent of the configured URL.
+    in_process: bool = false,
+}
+
+/// Per-connection TCP policy. A copy retains the identity of the configured
+/// dialer. Zero timeout inherits the connection deadline. A negative delay
+/// disables dual-stack racing, zero uses 300 ms and a positive delay starts
+/// the other address family after that many milliseconds.
+@derive(Copy, Eq)
+pub struct TcpDialer {
+    priv identity: u64,
+    timeout_ms: u64,
+    fallback_delay_ms: i64,
+}
+
+pub fn TcpDialer.new(timeout_ms: u64, fallback_delay_ms: i64) -> TcpDialer
+    needs { std.sys.Random } fails { Error } {
+    let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail invalid("system randomness unavailable") }
+    TcpDialer { identity: std.bytes.load_u64_le(bytes, 0), timeout_ms, fallback_delay_ms }
+}
+
+/// The policy installed on this connection, including on subsequent dials.
+pub fn tcp_dialer(c: Client) -> TcpDialer {
+    policy_for(c.options, c.inbox_id)
+}
+
+priv fn policy_for(o: Options, owner: u64) -> TcpDialer {
+    o.dialer ?? TcpDialer { identity: owner, timeout_ms: o.connect_timeout_ms, fallback_delay_ms: 0 }
+}
+
+/// None means the caller left the choice to the dialer. See multipath_tcp
+/// for the result of transport negotiation.
+pub fn requested_multipath(c: Client) -> Option<bool> { c.options.multipath }
+
+/// Ordered TCP targets for the client's connection poller. The first
+/// address determines the preferred family. A stalled connection can
+/// be interrupted by SharedClient.stop on either address family.
+pub struct TcpRoutes {
+    targets: Vec<std.sys.SocketAddr>,
+    multipath: bool = false,
+}
+
+/// Provide a layer to replace address resolution or the TCP connection
+/// step. Use the absolute monotonic deadline for every attempt. TLS and
+/// WebSocket negotiation still use the original server's identity.
+pub shareable service Dialer default Dialer.Tcp {
+    fn connect(host: str, port: u16, deadline_ns: u64) -> Dialed fails { Error };
+    /// Return resolved addresses to delegate TCP setup to the client.
+    /// None selects configured(), which by default calls connect().
+    fn routes(_host: str, _port: u16, _deadline_ns: u64, _requested: Option<bool>) -> Option<TcpRoutes> fails { Error } {
+        .None
+    }
+    fn configured(host: str, port: u16, deadline_ns: u64, _policy: TcpDialer, _multipath: Option<bool>)
+        -> Dialed fails { Error } {
+        Dialer.connect(host, port, deadline_ns)?
+    }
+}
+
+pub layer Dialer.Tcp: Dialer needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, Native } {
+    fn connect(host: str, port: u16, deadline_ns: u64) -> Dialed fails { Error } {
+        dial_tcp(host, port, deadline_ns)?
+    }
+    fn configured(host: str, port: u16, deadline_ns: u64, policy: TcpDialer, multipath: Option<bool>)
+        -> Dialed fails { Error } {
+        dial_routes(host, port, deadline_ns, policy.fallback_delay_ms, multipath ?? false)?
+    }
+    fn routes(host: str, port: u16, _deadline_ns: u64, requested: Option<bool>) -> Option<TcpRoutes> fails { Error } {
+        .Some(TcpRoutes { targets: addresses(host, port)?, multipath: requested ?? false })
+    }
+}
+
+/// The default dialer. Custom layers can delegate to this function with a
+/// different address without recursively calling their own service.
+pub fn dial_tcp(host: str, port: u16, deadline_ns: u64) -> Dialed
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let targets = addresses(host, port)?
+    serial_tcp(targets, deadline_ns)?
+}
+
+priv fn serial_tcp(targets: Vec<std.sys.SocketAddr>, deadline_ns: u64) -> Dialed
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let failure = Error { kind: .Disconnected, reason: "no resolved address" }
+    for i in 0..targets.len() {
+        let addr = targets[i]
+        let ns = remaining(address_deadline(deadline_ns, targets.len() - i)?)?
+        let timeout = std.os.Timespec { sec: (ns / 1000000000).to_i64(), nsec: (ns % 1000000000).to_i64() }
+        let outcome = try std.sys.Net.connect(addr, .Some(timeout))
+        match move outcome {
+            .Ok(fd) => return Dialed { fd, remote: addr, multipath: .Some(false) },
+            .Err(e) => { failure = network_error(e) },
+        }
+    }
+    fail failure
+}
+
+// Reserve time for other resolved addresses if the first route stalls.
+priv fn address_deadline(deadline: u64, left: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    let ns = remaining(deadline)?
+    if left <= 1 { return deadline }
+    deadline - (ns - ns / left)
+}
+
+priv fn socket_name(fd: std.os.Fd) -> str needs { Native } {
+    if std.os.target() is .Windows {
+        // raw_fd() is a table slot on Windows. Pin the SOCKET for getsockname.
+        return std.os.with_win32_socket<str>(fd.borrow(), { socket => socket_text(socket) }) ?? ""
+    }
+    let raw = fd.borrow().raw_fd()
+    if raw < 0 { return "" }
+    socket_text(raw.to_u64())
+}
+
+priv fn socket_text(raw: u64) -> str needs { Native } {
+    let buf = [0u8; 128]
+    let n = Native.local_addr(raw, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+}

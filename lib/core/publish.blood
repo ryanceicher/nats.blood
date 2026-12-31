@@ -1,0 +1,235 @@
+namespace nats
+
+// Keep at most one validated PUB control line, never the payload. Repeated
+// events on the same subject often have a fixed size. The current server's
+// payload limit is still checked on every send, including after reconnect.
+priv struct PublishHeader {
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    subject_len: u64 = 0,
+    size: u64 = 0,
+    validated: str = "",
+    skip_validation: bool = false,
+}
+
+priv fn validate_publication(subject: str, skip: bool) fails { Error } {
+    if !skip { return validate_subject(subject, false)? }
+    if subject.is_empty() || subject.len() > MAX_LINE / 2 - 64 { fail invalid("invalid subject length") }
+    let bytes: [u8] = subject
+    for b in bytes {
+        if b < 32 || b == 127 { fail invalid("control byte in subject") }
+    }
+}
+
+// A request or header-bearing publish needs a fresh control line. Keep
+// the last validated subject so repeated sends only pay a byte comparison.
+priv fn check_publish_subject(mut h: PublishHeader, subject: str) fails { Error } {
+    if !h.validated.is_empty() && subject == h.validated { return }
+    validate_publication(subject, h.skip_validation)?
+    h.validated = subject.clone()
+}
+
+priv fn prepare_pub(mut h: PublishHeader, subject: str, size: u64) fails { Error } {
+    let same_subject = h.subject_len != 0 && subject.len() == h.subject_len &&
+        std.bytes.eq(h.line.view_range(4, 4 + h.subject_len), subject)
+    if same_subject && h.size == size { return }
+    if same_subject {
+        h.line.truncate(5 + h.subject_len)
+    } else {
+        validate_publication(subject, h.skip_validation)?
+        h.line.clear()
+        h.line.push_str("PUB ")
+        h.line.push_str(subject)
+        h.line.push_byte(' ')
+        h.subject_len = subject.len()
+    }
+    h.size = size
+    h.line.push_u64(size)
+    h.line.push_str("\r\n")
+}
+
+priv fn append_control(mut tx: std.bytes.Bytes, subject: str, reply: str, header_size: u64, size: u64) {
+    if header_size > 0 { tx.push_str("HPUB ") } else { tx.push_str("PUB ") }
+    tx.push_str(subject)
+    tx.push_byte(' ')
+    if !reply.is_empty() {
+        tx.push_str(reply)
+        tx.push_byte(' ')
+    }
+    if header_size > 0 {
+        tx.push_u64(header_size)
+        tx.push_byte(' ')
+    }
+    tx.push_u64(size)
+    tx.push_str("\r\n")
+}
+
+priv fn append_body(mut tx: std.bytes.Bytes, data: [u8]) {
+    tx.push_bytes(data)
+    tx.push_str("\r\n")
+}
+
+priv fn queue_offline(mut c: Client, subject: str, reply: str, headers: Option<view Headers>,
+                      length: u64, data: [u8], size: u64) fails { Error } {
+    // Check the entire frame before copying a potentially large payload.
+    let line = std.bytes.Bytes.new()
+    append_control(mut line, subject, reply, length, size)
+    let limit = c.options.reconnect_buffer
+    if c.offline.len() >= limit || (!c.options.allow_final_reconnect_frame &&
+       full(limit, c.offline.len(), line.len() + size + 2)) {
+        fail Error { kind: .ReconnectBuffer, reason: "reconnect buffer full" }
+    }
+    c.offline.push_bytes(line.view_of())
+    if length != 0 && headers is .Some(h) { append_header_block(mut c.offline, h) }
+    append_body(mut c.offline, data)
+    c.offline_max = std.num.max(c.offline_max, size)
+    c.offline_headers = c.offline_headers || length > 0
+}
+
+// A true result commits the caller to appending or sending the payload.
+// Offline publications are queued as complete records here. The reply
+// must be a generated inbox or have passed validate_subject at the API.
+priv fn begin_publish(mut c: Client, subject: str, reply: str, headers: Option<view Headers>, data: [u8]) -> bool fails { Error } {
+    let length = if headers is .Some(h) { checked_header_size(h)? } else { 0u64 }
+    if c.final_ping != 0 { fail Error { kind: .Closed, reason: "final drain in progress" } }
+    let offline = c.status == .Disconnected && c.options.max_reconnect > 0
+    if !offline { check_open(c)? }
+    let size = length + data.len()
+    if size > max_payload(c) || length > MAX_HEADER {
+        fail Error { kind: .MaxPayload, reason: "publication exceeds payload or header limit" }
+    }
+    c.pub_header.skip_validation = c.options.skip_subject_validation
+    if !offline && reply.is_empty() && length == 0 {
+        prepare_pub(mut c.pub_header, subject, size)?
+        c.tx.push_bytes(c.pub_header.line.view_of())
+    } else {
+        check_publish_subject(mut c.pub_header, subject)?
+        if length > 0 && !c.info.headers {
+            fail Error { kind: .Unsupported, reason: "server does not support headers" }
+        }
+        if offline {
+            queue_offline(mut c, subject, reply, headers, length, data, size)?
+        } else {
+            append_control(mut c.tx, subject, reply, length, size)
+            if length != 0 && headers is .Some(h) { append_header_block(mut c.tx, h) }
+        }
+    }
+    c.stats.out_msgs += 1
+    c.stats.out_bytes += size
+    !offline
+}
+
+priv fn enqueue_publish(mut c: Client, subject: str, reply: str, data: [u8]) fails { Error } {
+    if begin_publish(mut c, subject, reply, .None, data)? { append_body(mut c.tx, data) }
+}
+
+priv fn can_send_direct(c: Client, data: [u8]) -> bool {
+    // Plain TCP can borrow the body for vectored writes. TLS and
+    // WebSocket encoders pay for separate prefix and trailer records.
+    let threshold = if c.wire.stream.tls == 0 && !c.wire.ws.active { 65536u64 } else { 131072u64 }
+    data.len() >= threshold && data.len() >= c.options.write_buffer
+}
+
+// A request may add SUB, UNSUB, and PUB to a buffer that already has
+// unrelated messages. Validation and a timeout before writing can undo
+// that suffix. An ambiguous transport failure retires the session instead.
+@derive(Copy)
+priv struct OutputMark {
+    offset: u64,
+    mux: u64,
+    messages: u64,
+    bytes: u64,
+}
+
+priv fn mark_output(c: Client, deadline: u64) -> OutputMark needs { std.sys.Clock } fails { Error } {
+    check_open(c)?
+    if deadline != std.u64.MAX { let _ = remaining(deadline)? }
+    OutputMark { offset: c.tx.len(), mux: c.mux_sid, messages: c.stats.out_msgs, bytes: c.stats.out_bytes }
+}
+
+priv fn rollback_output(mut c: Client, mark: OutputMark) {
+    if c.status != .Connected && c.status != .Draining { return }
+    c.tx.truncate(mark.offset)
+    c.mux_sid = mark.mux
+    c.stats.out_msgs = mark.messages
+    c.stats.out_bytes = mark.bytes
+}
+
+priv fn send_publication(mut c: Client, subject: str, reply: str, headers: Option<view Headers>, data: [u8],
+                         deadline: u64 = std.u64.MAX, immediate: bool = false)
+    needs { Network } fails { Error } {
+    if !begin_publish(mut c, subject, reply, headers, data)? { return }
+    if can_send_direct(c, data) {
+        send_with_tail(mut c, deadline, data)?
+        return
+    }
+    append_body(mut c.tx, data)
+    if immediate || c.tx.len() >= c.options.write_buffer { send_pending_before(mut c, deadline)? }
+}
+
+/// Buffers up to the configured write threshold. next and flush also send
+/// pending bytes. Set write_buffer to zero to send every publication at once.
+pub fn publish(mut c: Client, subject: str, data: [u8]) needs { Network } fails { Error } {
+    send_publication(mut c, subject, "", .None, data)?
+}
+
+pub fn publish_request(mut c: Client, subject: str, reply: str, data: [u8])
+    needs { Network } fails { Error } {
+    if !reply.is_empty() { validate_subject(reply, false)? }
+    send_publication(mut c, subject, reply, .None, data)?
+}
+
+pub fn publish_headers(mut c: Client, subject: str, reply: str, headers: Headers, data: [u8])
+    needs { Network } fails { Error } {
+    publish_headers_before(mut c, subject, reply, headers, data, std.u64.MAX)?
+}
+
+priv fn publish_headers_before(mut c: Client, subject: str, reply: str, headers: Headers, data: [u8], deadline: u64)
+    needs { Network } fails { Error } {
+    if !reply.is_empty() { validate_subject(reply, false)? }
+    publish_core_before(mut c, subject, reply, headers, data, deadline)?
+}
+
+// The command's deadline includes queue time and any synchronous write.
+// post() and the direct APIs have no caller deadline. An offline publish
+// only queues a complete frame and has no socket write to roll back.
+priv fn publish_core_before(mut c: Client, subject: str, reply: str, headers: Headers, data: [u8], deadline: u64)
+    needs { Network } fails { Error } {
+    if deadline == std.u64.MAX { return publish_to_inbox(mut c, subject, reply, headers, data)? }
+    if c.status == .Disconnected {
+        let _ = remaining(deadline)?
+        return publish_to_inbox(mut c, subject, reply, headers, data)?
+    }
+    let mark = mark_output(c, deadline)?
+    errdefer rollback_output(mut c, mark)
+    publish_to_inbox(mut c, subject, reply, headers, data, deadline)?
+}
+
+// A nonempty reply is a generated inbox or a subject validated by the caller.
+// Operations with a deadline must first mark any buffered commands they own.
+priv fn publish_to_inbox(mut c: Client, subject: str, reply: str, headers: Headers, data: [u8],
+                         deadline: u64 = std.u64.MAX, immediate: bool = false) needs { Network } fails { Error } {
+    let block: Option<view Headers> = if headers.is_empty() { .None } else { .Some(headers) }
+    send_publication(mut c, subject, reply, block, data, deadline, immediate)?
+}
+
+pub fn publish_msg(mut c: Client, m: Message) needs { Network } fails { Error } {
+    publish_headers(mut c, m.subject, m.reply, m.headers, m.data.view_of())?
+}
+
+priv fn check_reply(m: Message) fails { Error } {
+    if !m.reply.is_empty() { return }
+    if m.sid == 0 { fail invalid("message is not bound to a subscription") }
+    fail invalid("message has no reply subject")
+}
+
+pub fn respond(mut c: Client, request_msg: Message, data: [u8]) needs { Network } fails { Error } {
+    check_reply(request_msg)?
+    publish(mut c, request_msg.reply, data)?
+    send_pending(mut c)?
+}
+
+pub fn respond_msg(mut c: Client, request_msg: Message, response: Message) needs { Network } fails { Error } {
+    check_reply(request_msg)?
+    publish_headers(mut c, request_msg.reply, response.reply, response.headers, response.data.view_of())?
+    send_pending(mut c)?
+}

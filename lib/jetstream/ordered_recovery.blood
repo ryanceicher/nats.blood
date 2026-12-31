@@ -1,0 +1,54 @@
+namespace nats
+
+// The server counts frames on a particular SID. After a gap it must
+// instead send the remaining number of *accepted* messages. A frame
+// exposing a gap, or one already queued, may need to be sent again.
+priv fn push_remaining(stats: SubscriptionStats, accepted: u64) -> u64 fails { Error } {
+    if stats.draining { fail no_subscription() }
+    if stats.auto_limit == 0 { return 0 }
+    if accepted >= stats.auto_limit { fail no_subscription() }
+    stats.auto_limit - accepted
+}
+
+// Move a live subscription to its new SID. Keep its sink and configured
+// pending limits. Retire the old generation's queue and delivery counters.
+priv fn move_push_sid(mut c: Client, old: u64, subject: str, limit: u64) -> u64 fails { Error } {
+    check_open(c)?
+    let .Some(existing) = c.subs.get_view(old) else { fail no_subscription() }
+    if !existing.push || existing.stats.draining || existing.drain_target != 0 || c.status == .Draining {
+        fail no_subscription()
+    }
+    let .Some(sub) = c.subs.remove(old) else { fail no_subscription() }
+    let _ = c.consumer_routes.remove(old)
+    c.sid += 1
+    let sid = c.sid
+    release_pending(mut c.stats, sub.stats)
+    if sub.output != 0 {
+        c.outputs[sub.output - 1].sid = sid
+    }
+    let stats = SubscriptionStats { limits: sub.stats.limits, auto_limit: limit, channel: sub.output != 0 }
+    c.subs.insert(sid, Subscription {
+        subject: subject.clone(), queue: sub.queue, stats, pending: std.VecDeque.new(),
+        push: true, internal: true, persistent: true, output: sub.output,
+        rendezvous: sub.rendezvous, receiving: sub.receiving,
+    })
+    sid
+}
+
+// Keep UNSUB, SUB, and the remaining limit in one write. Recheck the
+// registration before creating interest on the replacement inbox.
+priv fn rewire_push(mut c: Client, old: u64, sid: u64) -> bool {
+    c.tx.push_str("UNSUB $old\r\n")
+    let .Some(sub) = c.subs.get_view(sid) else { return false }
+    if c.status != .Connected || !sub.push || sub.stats.draining || sub.drain_target != 0 { return false }
+    sub_command(mut c.tx, sub.subject, sub.queue, sid)
+    if sub.stats.auto_limit > 0 { c.tx.push_str("UNSUB $sid ${sub.stats.auto_limit}\r\n") }
+    true
+}
+
+priv fn room_after_drop(stats: SubscriptionStats) -> bool {
+    let max = stats.limits
+    stats.dropped > 0 && !stats.draining &&
+        (max.messages == 0 || stats.queued_data <= max.messages / 2) &&
+        (max.bytes == 0 || stats.queued_data_bytes <= max.bytes / 2)
+}

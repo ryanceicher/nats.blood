@@ -1,0 +1,228 @@
+// Copyright 2016-2023 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Upstream's bench package is separate from the client. This small port of
+// its reporting utilities exists only for the corresponding auxiliary tests.
+@derive(Copy)
+priv struct Measurement {
+    start: u64 = 0,
+    end: u64 = 0,
+    count: u64 = 0,
+    bytes: u64 = 0,
+}
+
+priv fn Measurement.duration(m: Measurement) -> u64 { m.end - m.start }
+priv fn Measurement.seconds(m: Measurement) -> f64 { m.duration().to_f64() / 1000000000.0 }
+priv fn Measurement.rate(m: Measurement) -> u64 { (m.count.to_f64() / m.seconds()).to_u64() }
+priv fn Measurement.throughput(m: Measurement) -> f64 { m.bytes.to_f64() / m.seconds() }
+priv fn Measurement.summary(m: Measurement) -> str { "${m.rate()} msgs/sec ~ ${m.throughput()} B/sec" }
+
+priv fn Measurement.add(mut m: Measurement, item: Measurement) {
+    if m.end == 0 || item.start < m.start { m.start = item.start }
+    m.end = std.num.max(m.end, item.end)
+    m.count += item.count
+    m.bytes += item.bytes
+}
+
+priv struct SampleGroup {
+    items: Vec<Measurement> = [],
+    total: Measurement = Measurement {},
+}
+
+priv fn SampleGroup.add(mut g: SampleGroup, move m: Measurement) {
+    g.total.add(m)
+    g.items.push(move m)
+}
+
+@derive(Copy)
+priv struct RateStats {
+    min: u64 = 0,
+    max: u64 = 0,
+    avg: u64 = 0,
+    dev: f64 = 0.0,
+}
+
+priv fn SampleGroup.rates(g: SampleGroup) -> RateStats {
+    let s = RateStats {}
+    if g.items.is_empty() { return s }
+    s.min = g.items[0].rate()
+    for item in g.items {
+        let rate = item.rate()
+        s.min = std.num.min(rate, s.min)
+        s.max = std.num.max(rate, s.max)
+        s.avg += rate
+    }
+    s.avg = s.avg / g.items.len()
+    for item in g.items {
+        let diff = item.rate().to_f64() - s.avg.to_f64()
+        s.dev += diff * diff
+    }
+    s.dev = (s.dev / g.items.len().to_f64()).sqrt()
+    s
+}
+
+priv struct BenchmarkSamples {
+    id: str,
+    pubs: SampleGroup,
+    subs: SampleGroup,
+    total: Measurement,
+}
+
+priv fn SampleGroup.rows(g: SampleGroup, run: str, prefix: str) -> str {
+    let csv = ""
+    for i in 0..g.items.len() {
+        let m = g.items[i]
+        csv.push("$run,$prefix$i,${m.count},${m.bytes},${m.rate()},${m.throughput()},${m.seconds()}\n")
+    }
+    csv
+}
+
+priv fn BenchmarkSamples.csv(b: BenchmarkSamples) -> str {
+    let csv = "#RunID,ClientID,MsgCount,MsgBytes,MsgsPerSec,BytesPerSec,DurationSecs\n"
+    csv.push(b.subs.rows(b.id, "S"))
+    csv.push(b.pubs.rows(b.id, "P"))
+    csv
+}
+
+priv fn SampleGroup.report(g: SampleGroup, label: str) -> str {
+    if g.items.is_empty() { return "" }
+    let text = "$label stats: ${g.total.summary()}\n"
+    if g.items.len() > 1 {
+        for i in 0..g.items.len() { text.push(" [${i + 1}] ${g.items[i].summary()}\n") }
+        let s = g.rates()
+        text.push(" min ${s.min} | avg ${s.avg} | max ${s.max} | stddev ${s.dev} msgs\n")
+    }
+    text
+}
+
+priv fn BenchmarkSamples.report(b: BenchmarkSamples) -> str {
+    let text = ""
+    if !b.pubs.items.is_empty() && !b.subs.items.is_empty() {
+        text.push("test Pub/Sub stats: ${b.total.summary()}\n")
+    }
+    text.push(b.pubs.report("Pub"))
+    text.push(b.subs.report("Sub"))
+    text
+}
+
+priv fn million(seconds: u64) -> Measurement {
+    let count = seconds * 1000000
+    Measurement { start: 1000, end: 1000 + seconds * 1000000000, count, bytes: count * 8 }
+}
+
+priv fn sample_group(last: u64) -> SampleGroup {
+    let g = SampleGroup {}
+    for i in 1..=last { g.add(million(i)) }
+    g
+}
+
+priv fn sample_benchmark(sub_count: u64, pub_count: u64) -> BenchmarkSamples needs { std.sys.Random } fails { Error } {
+    let id = random_id()?
+    let pubs = SampleGroup {}
+    let subs = SampleGroup {}
+    for _ in 0..sub_count { subs.add(million(1)) }
+    for _ in 0..pub_count { pubs.add(million(1)) }
+    let total = Measurement {}
+    total.add(pubs.total)
+    total.add(subs.total)
+    BenchmarkSamples { id, pubs, subs, total }
+}
+
+priv fn messages_per_client(msgs: u64, clients: u64) -> Vec<u64> {
+    let counts: Vec<u64> = []
+    for i in 0..clients {
+        counts.push(msgs / clients + (if i < msgs % clients { 1u64 } else { 0u64 }))
+    }
+    counts
+}
+
+// @go bench/benchlib.TestDuration
+priv fn sample_duration() fails { Error } {
+    let s = million(1)
+    check(s.end - s.start == s.duration() && s.duration() == 1000000000, "one second")?
+}
+
+// @go bench/benchlib.TestSeconds
+priv fn sample_seconds() fails { Error } {
+    check(million(1).seconds() == 1.0, "one second")?
+}
+
+// @go bench/benchlib.TestRate
+priv fn sample_rate() fails { Error } {
+    check(million(60).rate() == 1000000, "message rate")?
+}
+
+// @go bench/benchlib.TestThoughput
+priv fn sample_throughput() fails { Error } {
+    check(million(60).throughput() == 8000000.0, "bytes per second")?
+}
+
+// @go bench/benchlib.TestStrings
+priv fn sample_strings() fails { Error } {
+    check(!million(60).summary().is_empty(), "nonempty description")?
+}
+
+// @go bench/benchlib.TestGroupDuration
+priv fn group_duration() fails { Error } {
+    let s = sample_group(2).total
+    check(s.end - s.start == s.duration() && s.duration() == 2000000000, "group duration")?
+}
+
+// @go bench/benchlib.TestGroupSeconds
+priv fn group_seconds() fails { Error } {
+    check(sample_group(3).total.seconds() == 3.0, "group seconds")?
+}
+
+// @go bench/benchlib.TestGroupRate
+priv fn group_rate() fails { Error } {
+    check(sample_group(3).total.rate() == 2000000, "group rate")?
+}
+
+// @go bench/benchlib.TestGroupThoughput
+priv fn group_throughput() fails { Error } {
+    check(sample_group(3).total.throughput() == 16000000.0, "group throughput")?
+}
+
+// @go bench/benchlib.TestMinMaxRate
+priv fn group_extrema() fails { Error } {
+    let s = sample_group(3).rates()
+    check(s.min == s.max && s.min == 1000000, "matching extremes")?
+}
+
+// @go bench/benchlib.TestAvgRate
+priv fn group_avg() fails { Error } {
+    let s = sample_group(3).rates()
+    check(s.avg == s.min && s.avg == 1000000, "mean rate")?
+}
+
+// @go bench/benchlib.TestStdDev
+priv fn group_deviation() fails { Error } {
+    check(sample_group(3).rates().dev == 0.0, "identical rates")?
+}
+
+// @go bench/benchlib.TestBenchSetup
+priv fn bench_setup() needs { TestHost } fails { Error } {
+    let b = sample_benchmark(1, 1)?
+    check(!b.id.is_empty() && b.subs.items.len() == 1 && b.pubs.items.len() == 1, "benchmark groups")?
+    check(b.total.count == 2000000 && b.total.bytes == 16000000 && b.total.duration() == 1000000000, "benchmark totals")?
+}
+
+// @go bench/benchlib.TestCsv
+priv fn bench_csv() needs { TestHost } fails { Error } {
+    let lines = sample_benchmark(1, 1)?.csv().split("\n")
+    check(lines.len() == 4 && lines[1].split(",").len() == 7, "CSV rows and fields")?
+}
+
+// @go bench/benchlib.TestBenchStrings
+priv fn bench_strings() needs { TestHost } fails { Error } {
+    check(sample_benchmark(1, 1)?.report().split("\n").len() == 4, "single client report")?
+    check(sample_benchmark(2, 2)?.report().split("\n").len() == 10, "multi client report")?
+}
+
+// @go bench/benchlib.TestMsgsPerClient
+priv fn bench_distribution() fails { Error } {
+    check(messages_per_client(0, 0).is_empty(), "zero clients")?
+    check(messages_per_client(1, 2) == [1, 0], "one job")?
+    check(messages_per_client(2, 2) == [1, 1], "even split")?
+    check(messages_per_client(3, 2) == [2, 1], "uneven split")?
+}

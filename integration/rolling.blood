@@ -1,0 +1,79 @@
+namespace verify
+
+// One driver per initial broker. Each driver learns its two alternate
+// addresses exclusively from INFO and owns a separate durable consumer.
+@derive(std.Json)
+priv struct UpgradeStep {
+    server: str,
+    version: str,
+    sequence: u64,
+    reconnects: u64,
+    notices: u64,
+}
+
+priv fn upgrade_message(js: nats.SharedJetStream, key: nats.Consumer, subject: str, step: u64, previous: u64)
+    -> u64 needs { nats.Messaging, nats.Pulls, std.sys.Clock } fails { nats.Error } {
+    if previous > 0 {
+        let id = "$subject-${step - 1}"
+        let replay = js.publish_with(subject, id, nats.PublishOptions { msg_id: id.clone() })?
+        expect(replay.duplicate && replay.seq == previous, "lost message ID during upgrade")?
+    }
+    let id = "$subject-$step"
+    let ack = js.publish_with(subject, id, nats.PublishOptions { msg_id: id.clone() })?
+    expect(!ack.duplicate && ack.seq > previous, "missing publish receipt during upgrade")?
+    let msg = js.next_msg(key, 4000)?
+    let meta = msg.metadata()?
+    expect(msg.text()? == id && meta.num_delivered == 1, "unexpected delivery during upgrade")?
+    expect(meta.stream_seq == ack.seq && meta.consumer_seq == step + 1, "upgrade sequence gap")?
+    msg.double_ack_shared(3000)?
+    let state = js.consumer_info(key)?
+    expect(state.ack_floor.consumer_seq == step + 1 && state.num_ack_pending == 0, "unconfirmed upgrade delivery")?
+    ack.seq
+}
+
+priv fn upgrade_session(bus: nats.SharedClient, name: str)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { nats.Error, std.sys.IoError } {
+    let js = nats.JetStream { timeout_ms: 4000 }.shared()
+    expect(bus.server_info()?.name == name, "connected to wrong upgrade seed")?
+    let events = bus.watch_events(nats.EventFilter { kinds: [.LameDuck] })?
+    defer nats.release_listener(move events)
+    let control = bus.subscribe("advance.$name")?
+    let subject = "rolling.$name"
+    let cfg = nats.ConsumerConfig { durable_name: name.clone(), filter_subject: subject.clone(), num_replicas: 3 }
+    let key = js.create_consumer("ROLLING", cfg)?.consumer()
+    let seq = upgrade_message(js, key, subject, 0, 0)?
+    bus.flush()?
+    std.sys.Stdio.write_out("ready\n")?
+    let notices = 0u64
+    // Check each two-node quorum and then the fully restored three-node cluster.
+    for step in 1..5 {
+        let request = bus.next_for(control, 60000)?
+        expect(request.text()? == "$step", "unexpected upgrade step")?
+        seq = upgrade_message(js, key, subject, step, seq)?
+        while events.try_next().is_some() { notices += 1 }
+        let info = bus.server_info()?
+        let stats = bus.stats()?
+        expect(stats.dropped == 0 && stats.lost_events == 0, "lost traffic during upgrade")?
+        bus.respond_json(request, UpgradeStep {
+            server: info.name, version: info.version, sequence: seq, reconnects: stats.reconnects, notices,
+        })?
+    }
+    bus.unsubscribe(control)?
+}
+
+priv fn upgrade_worker(bus: nats.SharedClient, name: str)
+    needs { std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    provide { nats.Messaging.Shared(bus) } { upgrade_session(bus, name)? }
+}
+
+priv fn rolling_upgrade() needs { nats.Network, std.tasks.Tasks, std.sys.Env, std.sys.Stdio }
+    fails { nats.Error, std.sys.IoError } {
+    let name = std.sys.Env.var("NATS_WORKER") ?? ""
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        name: "upgrade-$name", max_reconnect: 100, reconnect_wait_ms: 50,
+        reconnect_jitter_ms: 0, randomize: false,
+    }
+    nats.with_shared(opts, nats.SharedOptions {}) { bus => upgrade_worker(bus, name)? }?
+}

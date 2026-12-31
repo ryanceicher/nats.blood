@@ -1,0 +1,280 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// The upstream test spans consumer creation, delivery, and teardown. After
+// checking an expected deletion, clean up any survivors before the next
+// phase so a lifecycle mismatch cannot mask the later delivery checks.
+priv fn legacy_clean_stream(mut c: Client, s: Stream) needs { Network } fails { Error } {
+    for name in s.consumer_names(mut c)? { s.delete_consumer(mut c, name)? }
+}
+
+priv fn legacy_sub_validation(mut c: Client, s: Stream) needs { Network } fails { Error } {
+    let errors = ""
+    let empty = push_rejection(mut c, s.js, "", ConsumerConfig {})?
+    test_issues(mut errors, "missing stream and subject", try check(empty.reason.contains("required"), empty.reason))
+    let sub = s.managed_push(mut c, ConsumerConfig {})?
+    defer release_push(mut c, move sub)
+    let ci = s.js.consumer_info(mut c, sub.consumer)?
+    check(sub.initial_consumer_pending() == 0 && ci.num_pending + ci.delivered.consumer_seq == 0, "expected zero initially pending")?
+    sub.unsubscribe(mut c)?
+    for name in ["heartbeat", "flow control", "invalid name"] {
+        let cfg = ConsumerConfig { filter_subject: "foo", deliver_group: "wq", durable_name: "wq" }
+        if name == "heartbeat" { cfg.idle_heartbeat = 1000000000 }
+        if name == "flow control" { cfg.flow_control = true }
+        if name == "invalid name" { cfg.deliver_group = "bar.baz"; cfg.durable_name = "bar.baz" }
+        let result = try push_rejection(mut c, s.js, "TEST", cfg)
+        if result is .Err(e) { errors.push("$name - ${e.reason} "); legacy_clean_stream(mut c, s)?; continue }
+        let err = joined(move result)?
+        if name == "invalid name" { check(err.kind == .Invalid, "invalid queue accepted")? }
+        else { test_issues(mut errors, name, try check(err.reason.contains(name), err.reason)) }
+    }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn legacy_sub_acks(mut c: Client, s: Stream, key: Consumer, count: u64) needs { Network } fails { Error } {
+    let end = deadline_ms(10000)
+    loop {
+        let ci = s.js.consumer_info(mut c, key)?
+        check(ci.config.ack_policy == .Explicit, "default ack policy")?
+        if ci.delivered.consumer_seq == count && ci.ack_floor.consumer_seq == count { return }
+        if std.sys.Clock.now() >= end {
+            fail invalid("expected $count deliveries and acks, got ${ci.delivered.consumer_seq} and ${ci.ack_floor.consumer_seq}")
+        }
+        wait_ms(100)?
+    }
+}
+
+priv fn legacy_ephemeral_subs(mut c: Client, s: Stream) needs { Network } fails { Error } {
+    let _ = s.js.publish(mut c, "foo", "Hello JS")?
+    let monitor = subscribe(mut c, "ivan")?
+    let first = s.managed_push(mut c, ConsumerConfig { filter_subject: "foo", deliver_subject: "ivan" })?
+    defer release_push(mut c, move first)
+    let delivered = 0u64
+    let receive = try first.consume(mut c, 200) { _conn, msg =>
+        let _ = msg.metadata()?
+        delivered += 1
+        .Continue
+    }
+    want_error(receive, .Timeout)?
+    check(delivered == 1, "expected one delivery on the explicit delivery subject")?
+    let _ = next_for(mut c, monitor, 1000)?
+    let second = s.managed_push(mut c, ConsumerConfig { filter_subject: "foo" })?
+    defer release_push(mut c, move second)
+    pending_exact(mut c, second.sid, 1, 2000)?
+    for _ in 0..10 { let _ = s.js.publish(mut c, "bar", "Hello JS")? }
+    let third = s.managed_push(mut c, ConsumerConfig { filter_subject: "bar" })?
+    defer release_push(mut c, move third)
+    legacy_consumers(mut c, s, 3, 2000)?
+    let ci = s.js.consumer_info(mut c, third.consumer)?
+    check(third.initial_consumer_pending() == 10 && ci.num_pending + ci.delivered.consumer_seq == 10, "expected 10 initially pending")?
+    let seen = 0u64
+    let until = deadline_ms(5000)
+    let result = try third.consume(mut c, 200) { _conn, _msg => seen += 1; .Continue }
+    want_error(result, .Timeout)?
+    check(seen == 10 && third.initial_consumer_pending() == 10 && std.sys.Clock.now() < until, "incomplete callback delivery")?
+    let errors = ""
+    test_issues(mut errors, "callback acknowledgments", try legacy_sub_acks(mut c, s, third.consumer, 10))
+    third.unsubscribe(mut c)?
+    second.unsubscribe(mut c)?
+    first.unsubscribe(mut c)?
+    test_issues(mut errors, "unsubscribe", try legacy_consumers(mut c, s, 0, 2000))
+    check(errors.is_empty(), errors)?
+}
+
+priv fn legacy_durable_subs(mut c: Client, s: Stream) needs { Network } fails { Error } {
+    let errors = ""
+    let cfg = ConsumerConfig { filter_subject: "foo", durable_name: "derek" }
+    let first = s.managed_push(mut c, cfg)?
+    defer release_push(mut c, move first)
+    legacy_consumers(mut c, s, 1, 2000)?
+    let ci = s.js.consumer_info(mut c, first.consumer)?
+    check(ci.config.durable_name == "derek", "wrong durable name")?
+    first.drain(mut c)?
+    flush(mut c)?
+    wait_ms(250)?
+    while first.next_optional(mut c, 500)?.is_some() {}
+    test_issues(mut errors, "durable drain", try legacy_consumers(mut c, s, 0, 2000))
+    legacy_clean_stream(mut c, s)?
+    for i in 1..=2 {
+        let sub = s.managed_push(mut c, cfg)?
+        defer release_push(mut c, move sub)
+        let info = s.js.consumer_info(mut c, sub.consumer)?
+        check(info.config.deliver_subject != ci.config.deliver_subject, "reused delivery subject")?
+        legacy_consumers(mut c, s, 1, 2000)?
+        if i == 1 {
+            let _ = push_rejection(mut c, s.js, "TEST", cfg)?
+            legacy_consumers(mut c, s, 1, 2000)?
+        }
+        sub.unsubscribe(mut c)?
+        test_issues(mut errors, "unsubscribe $i", try legacy_consumers(mut c, s, 0, 2000))
+        legacy_clean_stream(mut c, s)?
+    }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn legacy_queue_subs(mut c: Client, s: Stream) needs { Network } fails { Error } {
+    let cfg = ConsumerConfig { filter_subject: "bar", deliver_group: "v0", durable_name: "v0" }
+    let first = s.managed_push(mut c, cfg)?
+    defer release_push(mut c, move first)
+    pending_exact(mut c, first.sid, 10, 2000)?
+    legacy_consumers(mut c, s, 1, 2000)?
+    cfg.filter_subject = "baz"
+    let _ = push_rejection(mut c, s.js, "TEST", cfg)?
+    cfg.filter_subject = "bar"
+    cfg.deliver_group = "v1"
+    let _ = push_rejection(mut c, s.js, "TEST", cfg)?
+    cfg.deliver_group = "v0"
+    cfg.durable_name = "otherQueueDurable"
+    let second = s.managed_push(mut c, cfg)?
+    defer release_push(mut c, move second)
+    pending_exact(mut c, second.sid, 10, 2000)?
+    legacy_consumers(mut c, s, 2, 2000)?
+    first.unsubscribe(mut c)?
+    second.unsubscribe(mut c)?
+    legacy_consumers(mut c, s, 0, 2000)?
+}
+
+priv fn legacy_pull_validation(mut c: Client, s: Stream) needs { Network } fails { Error } {
+    for ack in [AckPolicy.Explicit, .None] {
+        let info = s.create_consumer(mut c, ConsumerConfig { filter_subject: "bar", ack_policy: ack })?
+        let p = s.js.bind_pull(info)?
+        s.js.delete_consumer(mut c, p.key)?
+    }
+    // Check the local pull-binding guard with Go's exact delivery subject.
+    // Creating that push consumer would instead hit a server-side cycle.
+    let push = ConsumerInfo {
+        stream_name: "TEST", name: "foo", created: "",
+        config: ConsumerConfig { filter_subject: "bar", durable_name: "foo", deliver_subject: "baz" },
+    }
+    want_error(try s.js.bind_pull(push), .Invalid)?
+    let missing = try s.js.managed_pull(mut c, "", ConsumerConfig { durable_name: "rip" })
+    want_error(missing, .Invalid)?
+    let p = test_pull(mut c, s, "rip")?
+    s.js.delete_consumer(mut c, p.key)?
+    let .Err(e) = missing else { fail invalid("empty pull subject accepted") }
+    check(e.reason.contains("required"), "missing stream and subject - ${e.reason}")?
+}
+
+priv fn legacy_pull_subs(mut c: Client, s: Stream) needs { Network, std.tasks.Tasks } fails { Error } {
+    let cfg = ConsumerConfig { durable_name: "rip", filter_subject: "bar" }
+    let p = s.managed_pull(mut c, cfg)?
+    legacy_consumers(mut c, s, 1, 2000)?
+    let page = p.fetch(mut c, FetchOptions { batch: 5 })?
+    page.check()?
+    check(page.messages.len() == 5, "first fetch")?
+    wait_ack_state(mut c, p, 5, 5)?
+    for m in mut page.messages { m.double_ack(mut c, 1000)? }
+    let end = deadline_ms(1000)
+    while s.js.consumer_info(mut c, p.key)?.ack_floor.consumer_seq != 5 { let _ = remaining_ms(end)?; wait_ms(15)? }
+    check(stats(c).pending_msgs == 0, "local pulls still pending")?
+    let rest = p.fetch(mut c, FetchOptions { batch: 10, wait_ms: 2000 })?
+    rest.check()?
+    check(rest.messages.len() == 5, "expected partial fetch of five")?
+    for m in mut rest.messages { m.double_ack(mut c, 1000)? }
+    let errors = ""
+    let mismatch = try s.managed_pull(mut c, ConsumerConfig { durable_name: "rip", filter_subject: "baz" })
+    if mismatch is .Err(err) {
+        test_issues(mut errors, "different filter", try check(err.reason.contains("subject"), err.reason))
+    } else { errors.push("accepted wrong subject ") }
+    for _ in 0..10 { let _ = s.js.publish(mut c, "bar", "Hello JS")? }
+    let second = s.managed_pull(mut c, cfg)?
+    legacy_consumers(mut c, s, 1, 2000)?
+    let more = second.fetch(mut c, FetchOptions { batch: 5, wait_ms: 2000 })?
+    more.check()?
+    check(more.messages.len() == 5, "second fetch")?
+    wait_ack_state(mut c, second, 5, 5)?
+    test_issues(mut errors, "NextMsg on pull", try want_error(try second.next_msg(mut c, 1000), .Invalid))
+    scope {
+        test_issues(mut errors, "NextMsg in scope", try want_error(try second.next_msg(mut c, 10000), .Invalid))
+    }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn legacy_channel_delivery(mut c: Client, ch: std.sync.Channel<Message>) -> MsgMetadata needs { Network } fails { Error } {
+    let end = deadline_ms(2000)
+    loop {
+        if ch.try_recv() is .Ok(m) { return m.metadata()? }
+        pump(mut c, end)?
+    }
+}
+
+priv fn legacy_sub_metadata(mut c: Client, s: Stream) needs { Network } fails { Error } {
+    let invalid_name = push_rejection(mut c, s.js, "TEST", ConsumerConfig { filter_subject: "baz", durable_name: "test.durable" })?
+    check(invalid_name.kind == .Invalid, "invalid consumer name")?
+    let first = s.managed_push(mut c, ConsumerConfig { filter_subject: "bar", durable_name: "ack-wait", ack_wait: 1000000 })?
+    defer release_push(mut c, move first)
+    legacy_consumers(mut c, s, 2, 2000)?
+    let _ = first.next(mut c, 1000)?
+    check(s.js.consumer_info(mut c, first.consumer)?.config.ack_wait == 1000000, "ack wait")?
+    let sub = s.managed_push(mut c, ConsumerConfig { filter_subject: "bar", durable_name: "consumer-name" })?
+    defer release_push(mut c, move sub)
+    legacy_consumers(mut c, s, 3, 2000)?
+    let meta = sub.next(mut c, 1000)?.metadata()?
+    check(meta.stream == "TEST" && meta.consumer == "consumer-name", "metadata")?
+    let ch1 = std.sync.Channel.new<Message>(16536)
+    defer std.sync.Channel.release(move ch1)
+    let ch2 = std.sync.Channel.new<Message>(16536)
+    defer std.sync.Channel.release(move ch2)
+    let cfg = ConsumerConfig { durable_name: "qdur-chan", filter_subject: "bar", deliver_group: "v1" }
+    let a_sub = s.js.channel_push(mut c, "TEST", cfg, ch1)?
+    defer release_push(mut c, move a_sub)
+    legacy_consumers(mut c, s, 4, 2000)?
+    let a = legacy_channel_delivery(mut c, ch1)?
+    check(a_sub.initial_consumer_pending() == 20, "wrong initial backlog on channel")?
+    let a_stats = subscription_stats(c, a_sub.sid)?
+    check(a_stats.delivered <= 20 && a_stats.delivered > 0 && a_stats.queued == 0, "duplicate channel accounting")?
+    let b_sub = s.js.channel_push(mut c, "TEST", cfg, ch2)?
+    defer release_push(mut c, move b_sub)
+    check(a_sub.consumer == b_sub.consumer && a_sub.subject == b_sub.subject, "queue members did not share a consumer")?
+    legacy_consumers(mut c, s, 4, 2000)?
+    for _ in 0..10 { let _ = s.js.publish(mut c, "bar", "Hello JS")? }
+    let b = legacy_channel_delivery(mut c, ch2)?
+    check(a.stream_seq != b.stream_seq, "same message went to both queue members")?
+    legacy_consumers(mut c, s, 4, 2000)?
+}
+
+priv fn legacy_subscribe_phases(mut errors: str) -> Consumer needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "TEST", subjects: ["foo", "bar", "baz", "foo.*"] })?
+    let s = js.bind_stream(js.stream_info(mut c, "TEST")?)?
+    test_issues(mut errors, "invalid", try legacy_sub_validation(mut c, s))
+    legacy_clean_stream(mut c, s)?
+    test_issues(mut errors, "ephemeral", try legacy_ephemeral_subs(mut c, s))
+    legacy_clean_stream(mut c, s)?
+    test_issues(mut errors, "durable", try legacy_durable_subs(mut c, s))
+    legacy_clean_stream(mut c, s)?
+    test_issues(mut errors, "queues", try legacy_queue_subs(mut c, s))
+    legacy_clean_stream(mut c, s)?
+    provide { PushHandler.Missing } {
+        let bad = try js.serve_push(mut c, "TEST", ConsumerConfig { filter_subject: "bar" }, 500)
+        let .Err(e) = bad else { fail invalid("missing push handler accepted") }
+        check(e == handler_required(), "missing handler error")?
+    }
+    legacy_consumers(mut c, s, 0, 2000)?
+    test_issues(mut errors, "pull setup", try legacy_pull_validation(mut c, s))
+    legacy_clean_stream(mut c, s)?
+    test_issues(mut errors, "fetch", try legacy_pull_subs(mut c, s))
+    test_issues(mut errors, "metadata", try legacy_sub_metadata(mut c, s))
+    let neg = try SubscriptionPlan.new([.Subject("foo"), .InactiveThreshold(-100000000)])
+    let .Err(e) = neg else { fail invalid("negative inactive threshold accepted") }
+    check(e.kind == .Invalid && e.reason.contains("invalid InactiveThreshold"), e.reason)?
+    let plan = SubscriptionPlan.new([.Subject("foo"), .InactiveThreshold(50000000)])?
+    let sub = plan.push(js, mut c)?
+    defer release_push(mut c, move sub)
+    js.consumer_info(mut c, sub.consumer)?.consumer()
+}
+
+// @go test/js.TestJetStreamSubscribe reject-js
+priv fn legacy_subscribe() needs { TestHost } fails { Error } {
+    let errors = ""
+    type_rejected("empty_push_handler", "argument_arity_mismatch")?
+    type_rejected("negative_inactive_threshold", "type_mismatch")?
+    let key = legacy_subscribe_phases(mut errors)?
+    wait_ms(150)?
+    let other = open_test()?
+    defer close(move other)
+    test_issues(mut errors, "inactive", try expect_missing(try JetStream {}.consumer_info(mut other, key)))
+    check(errors.is_empty(), errors)?
+}

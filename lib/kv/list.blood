@@ -1,0 +1,41 @@
+namespace nats
+
+/// Streaming key enumeration reads only metadata and excludes tombstones.
+/// The caller can stop between keys without collecting the whole bucket.
+pub linear struct KeyLister {
+    priv watcher: KeyWatcher,
+    priv finished: bool = false,
+}
+
+pub fn KeyValue.list_keys_filtered(kv: KeyValue, mut c: Client, filters: Vec<str>)
+    -> KeyLister needs { Network } fails { Error } {
+    let opts = WatchOptions { meta_only: true, ignore_deletes: true }
+    KeyLister { watcher: kv.watch_filtered(mut c, filters, opts)? }
+}
+
+pub fn KeyValue.list_keys(kv: KeyValue, mut c: Client) -> KeyLister needs { Network } fails { Error } {
+    kv.list_keys_filtered(mut c, [])?
+}
+
+pub fn KeyLister.next(mut lister: KeyLister, mut c: Client, timeout_ms: u64)
+    -> Option<str> needs { Network } fails { Error } {
+    if lister.finished { return .None }
+    match lister.watcher.next(mut c, timeout_ms)? {
+        .Entry(entry) => .Some(entry.key),
+        .Ready => {
+            lister.stop(mut c)
+            .None
+        },
+    }
+}
+
+pub fn KeyLister.stop(mut lister: KeyLister, mut c: Client) {
+    lister.finished = true
+    lister.watcher.stop(mut c)
+}
+
+pub fn release_key_lister(mut c: Client, move lister: KeyLister) needs { Network } {
+    let KeyLister { watcher, .. } = lister
+    release_watcher(mut c, move watcher)
+}
+

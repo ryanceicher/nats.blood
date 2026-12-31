@@ -1,0 +1,39 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/js_internal.TestJetStreamFlowControlStalled js
+priv fn internal_stalled_flow() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "a")?
+    let sub = s.subscribe_push(mut c, ConsumerConfig {
+        deliver_subject: "ds", durable_name: "dur", filter_subject: "a", flow_control: true, idle_heartbeat: 200000000,
+    })?
+    defer release_push(mut c, move sub)
+    let monitor = subscribe(mut c, r"$JS.FC.>")?
+    let payload = repeated("x", 100 * 1024)
+    for _ in 0..250 { publish(mut c, "a", payload)? }
+    send_pending(mut c)?
+    let end = deadline_ms(2000)
+    let missing = 0u64
+    let stalled = 0u64
+    // The upstream callback drops the original FC request only. Idle
+    // heartbeats advertising Nats-Consumer-Stalled must reach the client.
+    let m = Message.empty()
+    while std.sys.Clock.now() < end {
+        let data = read_delivery(mut c, monitor, end, mut m) catch {
+            Error { kind: .Timeout, .. } => break,
+            e => fail e,
+        }
+        if !data { continue }
+        if m.sid == sub.sid && m.headers.status == 100 {
+            if !m.reply.is_empty() { missing += 1; continue }
+            if !m.headers.get("Nats-Consumer-Stalled").is_empty() { stalled += 1 }
+        }
+        if route(mut c, mut m, monitor) {
+            check(missing > 0 && stalled > 0, "flow control resumed without a stalled heartbeat")?
+            return
+        }
+    }
+    fail invalid("no FC reply during idle subscription after dropping $missing requests and routing $stalled stalled heartbeats")
+}

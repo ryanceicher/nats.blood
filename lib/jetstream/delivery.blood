@@ -1,0 +1,94 @@
+namespace nats
+
+@derive(Copy, Eq)
+priv enum DeliveryKind { Data, Control, End }
+
+priv fn delivery_kind(m: Message) -> DeliveryKind fails { Error } {
+    if is_delivery_data(m) { return .Data }
+    let code = m.headers.status.to_u64()
+    if code == 100 { return .Control }
+    if code == 404 || code == 408 { return .End }
+    let reason = m.headers.description.clone()
+    if code == 503 { fail Error { kind: .NoResponders, reason: "no consumer responded", code } }
+    if code == 409 {
+        let lower = std.text.ascii_lower_str(reason)
+        if lower.contains("message size exceeds maxbytes") || lower.contains("batch completed") { return .End }
+        if lower.contains("consumer deleted") { fail Error { kind: .Deleted, code, reason } }
+        if lower.contains("leadership change") || lower.contains("server shutdown") {
+            fail Error { kind: .Disconnected, code, reason }
+        }
+    }
+    fail failure_status(m.headers)
+}
+
+priv fn flow_control(mut c: Client, m: Message) needs { Network } fails { Error } {
+    let stalled = m.headers.get("Nats-Consumer-Stalled")
+    if !stalled.is_empty() { publish(mut c, stalled, "")? }
+    if !m.reply.is_empty() && m.reply != stalled { publish(mut c, m.reply, "")? }
+    if !m.reply.is_empty() || !stalled.is_empty() { send_pending(mut c)? }
+}
+
+priv fn missed_heartbeat() -> Error {
+    Error { kind: .MissedHeartbeat, reason: "missed two JetStream heartbeats" }
+}
+
+priv fn heartbeat_deadline(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0 { std.u64.MAX } else { deadline_ms(ms * 2) }
+}
+
+// A draining consumer may still receive buffered data. Clearing the
+// interval as well as the deadline prevents a late reset from rearming it.
+priv fn disarm_heartbeat(mut ms: u64, mut deadline: u64) {
+    ms = 0
+    deadline = std.u64.MAX
+}
+
+priv fn renew_heartbeat(ms: u64, mut deadline: u64) needs { std.sys.Clock } {
+    if ms > 0 { deadline = heartbeat_deadline(ms) }
+}
+
+priv fn check_delivery(c: Client, sid: u64, subject: str) fails { Error } {
+    let .Some(sub) = c.subs.get_view(sid) else { fail no_subscription() }
+    if sub.subject != subject { fail invalid("subscription belongs to another connection") }
+    if sub.stats.denied { fail denied_error() }
+    if sub.consumer_deleted && sub.stats.queued == 0 { fail deleted_consumer() }
+    if sub.stats.dropped != 0 { fail Error { kind: .SlowConsumer, reason: "JetStream delivery dropped" } }
+}
+
+
+// A stalled heartbeat retransmits an unanswered flow-control request.
+// Reply while routing even if the application isn't currently calling next.
+// Ordinary flow-control requests stay in FIFO order behind earlier data.
+priv fn route_push_control(mut c: Client, index: u64, mut m: Message) -> bool {
+    let channel = c.subs.values_view()[index].output != 0
+    if channel {
+        let subs = c.subs.values_view_mut()
+        subs[index].pulse = true
+        let last = m.headers.last("Nats-Last-Consumer")
+        if !last.is_empty() { subs[index].last_consumer = number(last) ?? std.u64.MAX }
+    }
+    let stalled = m.headers.get("Nats-Consumer-Stalled")
+    let reply = if !stalled.is_empty() { stalled.clone() }
+                else if channel { m.reply.clone() } else { "" }
+    if !reply.is_empty() && valid_subject(reply, false) {
+        if (try enqueue_publish(mut c, reply, "", "")) is .Err(e) {
+            event(mut c, error_event(.ServerError, e))
+        } else {
+            m.headers.remove("Nats-Consumer-Stalled")
+            if m.reply == reply { m.reply = "" }
+        }
+    }
+    channel
+}
+
+priv fn subscribe_push_inbox(mut c: Client, subject: str, group: str, limit: u64) -> u64 fails { Error } {
+    let sid = persistent_sub(mut c, subject, group)?
+    let i = subscription_index(c, sid)?
+    let subs = c.subs.values_view_mut()
+    subs[i].push = true
+    if limit != 0 {
+        subs[i].stats.auto_limit = limit
+        if c.status == .Connected { c.tx.push_str("UNSUB $sid $limit\r\n") }
+    }
+    sid
+}

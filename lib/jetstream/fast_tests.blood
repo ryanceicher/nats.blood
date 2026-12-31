@@ -1,0 +1,58 @@
+namespace nats
+
+priv fn fast_stub() -> FastState {
+    FastState {
+        id: "id", stream: "s", subjects: ["data"], prefix: "_R.id.4.fail.",
+        inbox: DeliveryInbox.detached(1), timeout_ms: 1000, options: FastOptions { max_flow: 4 },
+        status: FastStatus { sent: 8, acknowledged: 3, flow: 2 },
+    }
+}
+
+test "fast ingestion rejects invalid rates, gaps and unrelated responses" {
+    let st = fast_stub()
+    for body in [
+        r#"{"type":"ack","seq":5,"msgs":0}"#,
+        r#"{"type":"ack","seq":5,"msgs":5}"#,
+        r#"{"type":"ack","seq":9,"msgs":1}"#,
+        r#"{"type":"ack","msgs":2}"#,
+        r#"{"type":"gap","last_seq":4,"seq":6}"#,
+        r#"{"type":"unknown"}"#,
+        r#"{"stream":"s","batch":"id","seq":12,"count":8}"#,
+    ] {
+        let m = Message.new(r"_R.id.4.fail.6.1.$FI", body)
+        assert (try fast_control(mut st, m, false)).is_err()
+    }
+    for subject in [r"_R.other.4.fail.5.1.$FI", r"_R.id.4.fail.8.3.$FI", r"_R.id.4.fail.9.1.$FI", r"_R.id.4.fail.2.0.$FI"] {
+        let m = Message.new(subject, r#"{"type":"ack","seq":5,"msgs":2}"#)
+        assert (try fast_control(mut st, m, false)).is_err()
+    }
+    assert st.status.acknowledged == 3 && st.status.flow == 2
+}
+
+test "fast ingestion never treats a partial commit as complete" {
+    let st = fast_stub()
+    let subject = r"_R.id.4.fail.9.3.$FI"
+    for body in [
+        r#"{"stream":"s","batch":"id","seq":8,"count":7}"#,
+        r#"{"stream":"s","batch":"other","seq":8,"count":8}"#,
+        r#"{"stream":"wrong","batch":"id","seq":8,"count":8}"#,
+        r#"{"stream":"s","batch":"id","seq":7,"count":8}"#,
+        r#"{"stream":"s","batch":"id","seq":8,"count":8,"duplicate":true}"#,
+    ] {
+        let m = Message.new(subject, body)
+        assert (try fast_control(mut st, m, true)).is_err()
+    }
+    let final_ack = Message.new(subject, r#"{"stream":"s","batch":"id","seq":20,"count":8}"#)
+    assert fast_control(mut st, final_ack, true)? is .Some(PubAck { seq: 20, .. })
+    assert st.status.closed
+}
+
+test "fast advisory gap reports do not advance flow control" {
+    let st = fast_stub()
+    st.options.allow_gaps = true
+    st.prefix = "_R.id.4.ok."
+    let m = Message.new(r"_R.id.4.ok.6.1.$FI", r#"{"type":"gap","last_seq":4,"seq":6}"#)
+    assert fast_control(mut st, m, false)? is .None
+    assert st.status.gaps == 1 && st.status.last_error_seq == 4
+    assert st.status.acknowledged == 3 && fast_blocked(st)
+}

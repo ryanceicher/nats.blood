@@ -1,0 +1,78 @@
+namespace nats
+
+/// Report an invalid subscription if this watch was already closed or
+/// cancelled. The ordinary stop method remains idempotent.
+pub fn SharedKeyWatcher.stop_checked(mut w: SharedKeyWatcher) needs { Pulls } fails { Error } {
+    let closed = w.is_closed()
+    w.stop()
+    if closed { fail no_subscription() }
+}
+
+// Respect backpressure without keeping a task blocked forever in send
+// after its scope was cancelled. The reader can close updates at any time.
+priv fn send_update<T: std.Portable>(pool: TimerPool, updates: std.sync.Channel<T>, move item: T)
+    -> bool needs { std.sys.Clock } fails { Error } {
+    loop {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let sent = updates.try_send(move item)
+        match move sent {
+            .Ok(_) => return true,
+            .Err(.Closed { .. }) => return false,
+            .Err(.Full { item: retained }) => {
+                item = retained
+                let pause = lease_timer(pool, 1)
+                defer return_timer(pool, move pause)
+                wait_timer(pause)?
+            },
+        }
+    }
+}
+
+priv fn deliver_updates(mut w: SharedKeyWatcher, updates: std.sync.Channel<KeyUpdate>)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let pool = new_timer_pool()
+    defer close_timers(move pool)
+    w.feed.streaming = true
+    while !updates.is_closed() && !w.is_closed() {
+        let item = w.next(40) catch {
+            Error { kind: .Timeout, .. } => continue,
+            e => fail e,
+        }
+        if !send_update(pool, updates, move item)? { return }
+    }
+}
+
+priv fn deliver_keys(mut keys: SharedKeyLister, names: std.sync.Channel<str>, timeout_ms: u64)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let pool = new_timer_pool()
+    defer close_timers(move pool)
+    while !names.is_closed() {
+        let .Some(name) = keys.next(timeout_ms)? else { return }
+        if !send_update(pool, names, move name)? { return }
+    }
+}
+
+/// Forward a snapshot and live updates on one channel, with a separate
+/// terminal error channel. Supply an empty error channel with capacity
+/// at least one. The worker closes both channels on exit. Close updates
+/// to stop early. Release the watcher and channels after joining the worker.
+pub fn SharedKeyWatcher.forward_to(mut w: SharedKeyWatcher, updates: std.sync.Channel<KeyUpdate>,
+                                   errors: std.sync.Channel<Error>)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    defer { w.stop(); errors.close(); updates.close() }
+    deliver_updates(mut w, updates) catch {
+        e => { let _ = errors.try_send(e.clone()); fail e },
+    }
+}
+
+/// Stream key names until the snapshot ends or the reader closes names.
+/// The worker closes errors before names, so a final error check after
+/// draining names never blocks. See SharedKeyWatcher.forward_to.
+pub fn SharedKeyLister.forward_to(mut keys: SharedKeyLister, names: std.sync.Channel<str>,
+                                 errors: std.sync.Channel<Error>, timeout_ms: u64)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    defer { keys.stop(); errors.close(); names.close() }
+    deliver_keys(mut keys, names, timeout_ms) catch {
+        e => { let _ = errors.try_send(e.clone()); fail e },
+    }
+}

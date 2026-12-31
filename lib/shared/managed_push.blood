@@ -1,0 +1,155 @@
+namespace nats
+
+/// One callback worker on a shared connection. Any task can initiate a
+/// drain, including while a callback is blocked. Only the worker retires
+/// the owned consumer, after the last callback and its acknowledgement.
+pub struct SharedManagedPush {
+    priv source: std.sync.Mutex<Option<SharedPushSubscription>>,
+    priv inbox: DeliveryInbox,
+    priv key: Consumer,
+    priv js: JetStream,
+    priv draining: std.sync.Atomic<bool>,
+    priv stopped: std.sync.Atomic<bool>,
+    priv done: std.sync.WaitFlag,
+}
+
+pub fn SharedManagedPush.sid(p: SharedManagedPush) -> u64 { p.inbox.sid }
+pub fn SharedManagedPush.key(p: SharedManagedPush) -> Consumer { p.key.clone() }
+pub fn SharedManagedPush.is_closed(p: SharedManagedPush) -> bool { p.done.is_set() }
+
+priv fn open_managed_shared(js: SharedJetStream, stream: str, cfg: ConsumerConfig, policies: RequestedPolicies, bind: bool)
+    -> SharedPushSubscription needs { Inboxes, Messaging, ConnectionInfo, std.sys.Random } fails { Error } {
+    if !cfg.deliver_group.is_empty() {
+        if cfg.idle_heartbeat > 0 { fail invalid("queue subscriptions do not support idle heartbeat") }
+        if cfg.flow_control { fail invalid("queue subscriptions do not support flow control") }
+    }
+    if stream.is_empty() && cfg.filter_subject.is_empty() { fail invalid("stream or subject is required") }
+    let source = if stream.is_empty() { js.stream_name_by_subject(cfg.filter_subject)? } else { stream.clone() }
+    let name = subscription_name(cfg)
+    if !name.is_empty() {
+        let key = Consumer { stream: source.clone(), name }
+        let result = try js.consumer_info(key)
+        match result {
+            .Ok(info) => {
+                verify_subscription(cfg, info.config, policies)?
+                return subscribe_existing_shared(js.context, info)?
+            },
+            .Err(e) => { if bind || e.err_code != 10014 { fail e } },
+        }
+    } else if bind { fail invalid("consumer name is required") }
+    let chosen = subscription_config(cfg, ConnectionInfo.snapshot()?.subscription_ack_limit)?
+    create_shared_push(js, source, chosen, 0, policies)?
+}
+
+priv fn managed_worker(js: SharedJetStream, move sub: SharedPushSubscription, manual: bool) -> SharedManagedPush {
+    sub.auto_ack = !manual
+    let inbox = sub.inbox
+    let key = sub.consumer.clone()
+    SharedManagedPush {
+        inbox, key, js: js.context.clone(), source: std.sync.Mutex.new(Option.Some(move sub)),
+        draining: std.sync.Atomic.new(false), stopped: std.sync.Atomic.new(false), done: std.sync.WaitFlag.new(),
+    }
+}
+
+pub fn SharedJetStream.managed_push(js: SharedJetStream, stream: str, cfg: ConsumerConfig)
+    -> SharedManagedPush needs { Messaging, Inboxes, ConnectionInfo, std.sys.Random } fails { Error } {
+    let sub = open_managed_shared(js, stream, cfg, RequestedPolicies {}, false)?
+    managed_worker(js, move sub, false)
+}
+
+pub fn SubscriptionPlan.push_shared(plan: SubscriptionPlan, js: SharedJetStream)
+    -> SharedManagedPush needs { Messaging, Inboxes, ConnectionInfo, std.sys.Random } fails { Error } {
+    let sub = open_managed_shared(js, plan.stream, plan.cfg, plan.requested, plan.push_options.bind_only)?
+    managed_worker(js, move sub, plan.push_options.manual_ack)
+}
+
+/// Stop new deliveries at the broker. Already accepted data and any
+/// running callback finish on the consume task before it deletes its lease.
+pub fn SharedManagedPush.drain(p: SharedManagedPush) needs { Inboxes } fails { Error } {
+    if !Inboxes.owns(p.inbox) { fail invalid("push belongs to another connection") }
+    if p.done.is_set() || p.stopped.load(.Acquire) { return }
+    if p.draining.swap(true, .AcqRel) { return }
+    Inboxes.drain(p.inbox) catch {
+        e => {
+            if p.done.is_set() || p.stopped.load(.Acquire) { return }
+            p.draining.store(false, .Release)
+            fail e
+        },
+    }
+}
+
+/// Wake the worker immediately. An already executing handler can finish.
+pub fn SharedManagedPush.stop(p: SharedManagedPush) needs { Inboxes } {
+    if Inboxes.owns(p.inbox) && !p.done.is_set() && !p.stopped.swap(true, .AcqRel) { Inboxes.release(p.inbox) }
+}
+
+priv fn delete_shared_lease(p: SharedManagedPush, created: str) needs { Messaging } fails { Error } {
+    let js = p.js.shared()
+    let current = js.consumer_info(p.key)?
+    if current.created != created { fail Error { kind: .Conflict, reason: "consumer was replaced before unsubscribe" } }
+    js.delete_consumer(p.key)?
+}
+
+priv fn finish_managed_worker(p: SharedManagedPush, move sub: SharedPushSubscription)
+    needs { Inboxes, Messaging, PushEvents } fails { Error } {
+    defer p.done.notify_all()
+    let cleanup = sub.created_here && (p.stopped.load(.Acquire) || p.draining.load(.Acquire))
+    let created = sub.created.clone()
+    if p.stopped.load(.Acquire) { sub.stopped = true }
+    release_shared_push(move sub)
+    if cleanup && (try delete_shared_lease(p, created)) is .Err(e) {
+        PushEvents.report(p.sid(), e)
+        fail e
+    }
+}
+
+/// Stop delivery and remove a consumer created by this handle. An active
+/// worker finishes its current callback and performs cleanup on return.
+/// Without a worker, unsubscribe owns that cleanup synchronously.
+pub fn SharedManagedPush.unsubscribe(p: SharedManagedPush) needs { Inboxes, Messaging, PushEvents } fails { Error } {
+    if !Inboxes.owns(p.inbox) { fail invalid("push belongs to another connection") }
+    p.stop()
+    let slot = p.source.with { mut source => source.take() }
+    if move slot is .Some(sub) { finish_managed_worker(p, move sub)? }
+}
+
+/// Call once in the receiving task. No lock is held across the callback.
+/// Failure of automatic deletion is returned here and sent to PushEvents.
+pub fn SharedManagedPush.consume(p: SharedManagedPush, idle_ms: u64, handle: (mut Message) -> Flow fails E)
+    -> u64 needs { Messaging, Inboxes, PushEvents, std.sys.Clock } fails { Error, E } {
+    if !Inboxes.owns(p.inbox) { fail invalid("push belongs to another connection") }
+    let slot = p.source.with { mut source => source.take() }
+    let .Some(sub) = move slot else { fail invalid("push worker already started") }
+    defer finish_managed_worker(p, move sub)?
+    let count = 0u64
+    while !p.stopped.load(.Acquire) {
+        if p.draining.load(.Acquire) { sub.draining = true }
+        let msg = sub.next(idle_ms) catch {
+            e => {
+                if e.kind == .NoSubscription && (p.draining.load(.Acquire) || p.stopped.load(.Acquire)) { break }
+                fail e
+            },
+        }
+        if p.stopped.load(.Acquire) { break }
+        let flow = handle(mut msg)?
+        count += 1
+        if sub.auto_ack && !sub.ack_none && !msg.acknowledged() { msg.ack_shared()? }
+        match flow {
+            .Drain => p.drain()?,
+            .Stop => p.stop(),
+            .Continue => {},
+        }
+    }
+    count
+}
+
+/// Release after the worker has joined. An unused subscription is closed
+/// locally, preserving the durable just like release_shared_push.
+pub fn release_managed_push(move p: SharedManagedPush) needs { Inboxes } {
+    let SharedManagedPush { source, draining, stopped, done, .. } = p
+    let slot = std.sync.Mutex.into_inner(move source)
+    if move slot is .Some(sub) { release_shared_push(move sub) }
+    let _ = std.sync.Atomic.into_inner(move draining)
+    let _ = std.sync.Atomic.into_inner(move stopped)
+    std.sync.WaitFlag.close(move done)
+}

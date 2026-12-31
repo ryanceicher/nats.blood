@@ -1,0 +1,123 @@
+namespace verify
+
+// Model a native OS store without installing test CAs on the host.
+priv layer FixtureRoots(source: std.sys.RootSource): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { source.clone() }
+}
+
+priv fn tls_roots() needs { nats.Network, std.sys.Fs, std.sys.Env } fails { nats.Error, std.sys.IoError } {
+    let anchor = std.sys.Fs.read(std.sys.Env.var("TEST_CA") ?? "")?
+    let denied = Vec.new<Vec<u8>>()
+    if std.sys.Env.var("TEST_DENIED") is .Some(path) { denied.push(std.sys.Fs.read(path)?) }
+    let roots = std.sys.RootSource.Der { certs: [anchor], ca_only: true, denied }
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        tls: nats.TlsOptions { enabled: true, ca_file: std.sys.Env.var("NATS_CA_FILE") ?? "" },
+    }
+    provide { FixtureRoots(roots) } {
+        let c = nats.connect_with(opts)?
+        defer nats.close(move c)
+        expect(nats.tls_state(c).is_some(), "missing TLS session")?
+        nats.flush(mut c)?
+    }
+}
+
+// Select an identity per endpoint. No paths or key bytes are stored in
+// nats.Options. The application owns these buffers for the provide scope.
+priv layer PerServer(first: nats.TlsMaterial, second: nats.TlsMaterial): nats.TlsCredentials {
+    fn load(opts: nats.TlsOptions, name: str, mut output: nats.TlsMaterial) fails { nats.Error } {
+        expect(opts.credentials == "customer", "wrong TLS identity")?
+        if name == "localhost" { output = second.clone() }
+        else if name == "127.0.0.1" { output = first.clone() }
+        else { fail invalid("unexpected TLS name") }
+    }
+}
+
+priv fn pem_input(root: str) -> nats.TlsMaterial needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ca = std.bytes.Bytes.from_vec(std.sys.Fs.read("$root/ca.crt")?)
+    let cert = std.bytes.Bytes.from_vec(std.sys.Fs.read("$root/client.crt")?)
+    let key = std.bytes.Bytes.from_vec(std.sys.Fs.read("$root/client.key")?)
+    nats.TlsMaterial { roots: ca, chain: cert, key }
+}
+
+priv fn tls_reconnect(opts: nats.Options, rotated: bool) needs { nats.Network } fails { nats.Error } {
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let .Some(initial) = nats.tls_state(c) else { fail invalid("no initial TLS state") }
+    expect(initial.server_name == "127.0.0.1" && initial.version == "TLSv1.3", "TLS settings")?
+    nats.force_reconnect(mut c, 2000)?
+    let .Some(next) = nats.tls_state(c) else { fail invalid("missing state after reconnect") }
+    expect((next.peer_sha256 != initial.peer_sha256) == rotated, "wrong TLS certificate after reconnect")?
+    if rotated { expect(next.server_name == "localhost", "wrong rotated identity")? }
+    nats.flush(mut c)?
+}
+
+priv fn tls_scenario(mode: str) needs { nats.Network, std.sys.Fs, std.sys.Env }
+    fails { nats.Error, std.sys.IoError } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        tls: nats.TlsOptions { credentials: "customer", require_tls13: true },
+        randomize: false, max_reconnect: 1,
+    }
+    let first = pem_input(std.sys.Env.var("FIRST") ?? "")?
+    defer first.key.zeroize()
+    if mode == "tls-memory" {
+        provide { nats.TlsCredentials.Memory("customer", first) } { tls_reconnect(opts, false)? }
+        return
+    }
+    let second = pem_input(std.sys.Env.var("SECOND") ?? "")?
+    defer second.key.zeroize()
+    provide { PerServer(first, second) } { tls_reconnect(opts, true)? }
+}
+
+// A separate process reloads the broker and swaps the credential directory
+// after both subscriptions are active. The signal arrives on the old sockets.
+priv fn tls_file_rotation() needs { nats.Network, std.tasks.Tasks, std.sys.Env, std.sys.Stdio }
+    fails { nats.Error, std.sys.IoError } {
+    let root = std.sys.Env.var("ACTIVE_TLS") ?? ""
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        tls: nats.TlsOptions {
+            ca_file: "$root/ca.crt", cert_file: "$root/client.crt", key_file: "$root/client.key",
+        },
+        max_reconnect: 1, no_echo: true,
+    }
+    nats.with_shared(opts, nats.SharedOptions {}) { bus => rotate_connections(bus, opts)? }?
+}
+
+priv fn verify_peer(state: Option<nats.TlsState>, expected: str) fails { nats.Error } {
+    let .Some(peer) = state else { fail invalid("missing peer certificate") }
+    expect(peer.peer_sha256 == expected, "wrong peer certificate during rotation")?
+}
+
+priv fn rotate_connections(bus: nats.SharedClient, opts: nats.Options)
+    needs { nats.Network, std.sys.Env, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let first = std.sys.Env.var("OLD_PEER") ?? ""
+    let second = std.sys.Env.var("NEW_PEER") ?? ""
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let subject = "verify.tls.rotation"
+    let direct = nats.subscribe(mut c, subject)?
+    let shared = bus.subscribe(subject)?
+    nats.flush(mut c)?
+    bus.flush()?
+    verify_peer(nats.tls_state(c), first)?
+    verify_peer(bus.snapshot()?.tls, first)?
+    std.sys.Stdio.write_out("ready\n")?
+    expect(nats.next_for(mut c, direct, 10000)?.text()? == "rotate", "direct reload signal")?
+    expect(bus.next_for(shared, 3000)?.text()? == "rotate", "shared reload signal")?
+    verify_peer(nats.tls_state(c), first)?
+    verify_peer(bus.snapshot()?.tls, first)?
+
+    nats.force_reconnect(mut c, 3000)?
+    bus.force_reconnect(3000)?
+    verify_peer(nats.tls_state(c), second)?
+    verify_peer(bus.snapshot()?.tls, second)?
+    expect(nats.stats(c).reconnects == 1 && bus.stats()?.reconnects == 1, "unexpected reconnect count")?
+    nats.publish(mut c, subject, "direct")?
+    nats.flush(mut c)?
+    expect(bus.next_for(shared, 3000)?.text()? == "direct", "shared subscription after rotation")?
+    bus.publish(subject, "shared")?
+    bus.flush()?
+    expect(nats.next_for(mut c, direct, 3000)?.text()? == "shared", "direct subscription after rotation")?
+}

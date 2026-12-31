@@ -1,0 +1,238 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/headers.TestBasicHeaders core
+priv fn basic_headers() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let m = Message.new("headers.test", "Hello Headers!")
+    let sid = subscribe(mut c, m.subject)?
+    m.headers.add("Accept-Encoding", "json")?
+    m.headers.add("Authorization", "s3cr3t")?
+    publish_msg(mut c, m)?
+    check(m.equal(next_for(mut c, sid, 1000)?), "header round trip")?
+}
+
+priv fn publish_numbered_headers(bus: SharedClient, p: u64) needs { std.sys.Clock } fails { Error } {
+    for i in 0..100 {
+        let id = "$p/$i"
+        let m = Message.new("headers.concurrent", id)
+        m.headers.add("X-Value", id)?
+        m.headers.add("X-Value", repeated(id, i + 1))?
+        bus.publish_msg(move m)?
+    }
+}
+
+priv fn concurrent_headers(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("headers.concurrent")?
+    let workers = [0u64, 1, 2, 3]
+    let outcomes = std.tasks.par_map(workers) { p => try publish_numbered_headers(bus, p) }
+    for r in outcomes { if r is .Err(e) { fail e.clone() } }
+    let seen: Set<str> = Set.new()
+    for _ in 0..400 {
+        let m = bus.next_for(sid, 1000)?
+        let id = m.text()?
+        let parts = id.split("/")
+        check(parts.len() == 2 && number(parts[0])? < 4, "publisher")?
+        let i = number(parts[1])?
+        check(i < 100 && seen.insert(id.clone()), "out of range or duplicate publication $id")?
+        check(m.headers.fields.len() == 2 && m.headers.values("X-Value") == [id.clone(), repeated(id, i + 1)], "header values $id")?
+    }
+}
+
+// @go test/headers.TestPublishMsgConcurrentHeaders core
+priv fn publish_concurrent_headers() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => concurrent_headers(bus)? }?
+}
+
+// @go test/headers.TestRequestMsg reject-core
+priv fn header_request() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let m = Message.new("headers.test", "")
+    let sid = subscribe(mut c, m.subject)?
+    m.headers.add("Hdr-Test", "1")?
+    let req = request_async(mut c, m.subject, m.headers, "", 1000)?
+    let _ = listen(mut c, sid, 1000) { mut client, mut msg =>
+        check(msg.headers.get("Hdr-Test") == "1", "request header")?
+        let reply = Message.new(msg.reply, "+OK")
+        reply.headers = msg.headers.clone()
+        respond_msg(mut client, msg, reply)?
+        .Stop
+    }?
+    let rep = finish_request(mut c, req)?
+    check(rep.text()? == "+OK" && rep.headers.get("Hdr-Test") == "1", "reply header")?
+    type_rejected("nil_publish_message", "type_mismatch")?
+    type_rejected("nil_request_message", "type_mismatch")?
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let slot = bus.as_ref()
+        invalid_slot(try slot.publish_msg(.None), "invalid message")?
+        invalid_slot(try slot.request_msg(.None, 1000), "invalid message")?
+        invalid_slot(try slot.request_msg_with_context(.Some(RequestContext.after_ms(250)), .None), "invalid message")?
+        check(bus.snapshot()?.subscriptions == 0, "missing message allocated an inbox")?
+    }?
+    want_error(try publish_msg(mut c, Message.empty()), .Invalid)?
+    want_error(try request_msg(mut c, Message.empty(), 1000), .Invalid)?
+    scope { want_error(try request_msg(mut c, Message.empty(), 250), .Invalid)? }
+}
+
+priv fn header_churn_service(bus: SharedClient, sid: u64) needs { std.sys.Clock } fails { Error } {
+    for _ in 0..400 {
+        let req = bus.next_for(sid, 2000)?
+        check(req.headers.get("Hdr-Test") == "quux", "request changed during INFO")?
+        let reply = Message.new(req.reply, "+OK")
+        reply.headers.set("Hdr-Test", "bar")?
+        bus.respond_msg(req, move reply)?
+    }
+}
+
+priv fn header_request_pair(bus: SharedClient, m: Message) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let response = bus.request_msg(m.clone(), 1000)?
+    check(response.headers.get("Hdr-Test") == "bar" && response.text()? == "+OK", "header response")?
+    scope {
+        let until = deadline_ms(1000)
+        let timed = bus.request_msg(m.clone(), remaining_ms(until)?)?
+        check(timed.headers.get("Hdr-Test") == "bar" && timed.text()? == "+OK", "scoped header response")?
+    }
+}
+
+priv fn churn_requests(bus: SharedClient, old: SharedClient) needs { TestHost } fails { Error } {
+    wait_pool(bus, 2)?
+    wait_pool(old, 2)?
+    let sid = bus.subscribe("headers.test")?
+    bus.flush()?
+    let m = Message.new("headers.test", "")
+    m.headers.set("Hdr-Test", "quux")?
+    let started = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move started)
+    let changed = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move changed)
+    scope {
+        let responder = fork { header_churn_service(bus, sid)? }
+        let callers = fork {
+            for i in 0..100 {
+                header_request_pair(bus, m)?
+                header_request_pair(old, m)?
+                if i == 0 { started.notify_all() }
+                if i == 49 { check(changed.wait_cancel(.Some(6000000000)), "no topology change during requests")? }
+            }
+        }
+        let churn = try {
+            wait_started(started)?
+            control("stop 1")?
+            wait_pool(bus, 1)?
+            wait_pool(old, 1)?
+            changed.notify_all()
+            control("start 1")?
+            wait_pool(bus, 2)?
+            wait_pool(old, 2)?
+        }
+        changed.notify_all()
+        let result = std.tasks.Task.join(move callers)
+        let served = std.tasks.Task.join(move responder)
+        joined(move churn)?
+        joined(move result)?
+        joined(move served)?
+    }
+}
+
+// @go test/headers.TestRequestMsgRaceAsyncInfo pair
+priv fn header_request_race() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.legacy_requests = true
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        with_shared(o, SharedOptions {}) { old => churn_requests(bus, old)? }?
+    }?
+}
+
+// @go test/headers.TestNoHeaderSupport no-headers
+priv fn no_headers() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let m = Message.new("foo", "Hello Headers!")
+    m.headers.add("Authorization", "s3cr3t")?
+    want_error(try publish_msg(mut c, m), .Unsupported)?
+    want_error(try request_msg(mut c, m, 1000), .Unsupported)?
+}
+
+priv fn header_hops(mut c: Client) needs { Network, std.sys.Env, std.sys.Stdio } fails { Error } {
+    let a = subscribe(mut c, "nats.svc.A")?
+    let b = subscribe(mut c, "nats.svc.B")?
+    let fields = setting("PORT_HTTP_FIELDS")?
+    let h = decode_headers("NATS/1.0\r\n$fields\r\n")?
+    h.add("x-trace-id", "S")?
+    h.add("Result-ID", "OK")?
+    let root = request_async(mut c, "nats.svc.A", h, "", 2000)?
+    let first = next_for(mut c, a, 1000)?
+    first.headers.add("x-trace-id", "A")?
+    first.headers.add("X-Result-A", "A")?
+    let nested = request_async(mut c, "nats.svc.B", first.headers, "", 2000)?
+    let second = next_for(mut c, b, 1000)?
+    let response = Message.new(second.reply, "OK!")
+    response.headers = second.headers.clone()
+    response.headers.add("x-trace-id", "B")?
+    response.headers.add("X-Result-B", "B")?
+    respond_msg(mut c, second, response)?
+    let to_a = finish_request(mut c, nested)?
+    respond_msg(mut c, first, to_a)?
+    let result = finish_request(mut c, root)?
+    check(result.text()? == "OK!" && result.headers.fields.len() == 8, "six header names, three trace values")?
+    check(result.headers.get("X-Result-A") == "A" && result.headers.get("X-Result-B") == "B", "hop results")?
+    check(result.headers.values("x-trace-id") == ["S", "A", "B"], "trace")?
+    check(result.headers.get("User-Agent") == "Go-http-client/1.1" &&
+          result.headers.get("Accept-Encoding") == "gzip" && result.headers.get("Result-ID") == "OK", "HTTP fields")?
+    let encoded = result.headers.encode()?
+    let start = "NATS/1.0\r\n"
+    try {
+        std.sys.Stdio.write_out("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n")?
+        std.sys.Stdio.write_out(encoded.view_range(start.len(), encoded.len()))?
+        std.sys.Stdio.write_out(result.data.view_of())?
+        std.sys.Stdio.write_out("\n")?
+    } catch { std.sys.IoError { .. } => fail invalid("HTTP response pipe") }
+}
+
+// @go test/headers.TestMsgHeadersCasePreserving http-headers
+priv fn case_preserving() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let m = Message.new("headers.test", "Simple Headers")
+    let sid = subscribe(mut c, m.subject)?
+    m.headers.set("CorrelationID", "123")?
+    m.headers.set("Msg-ID", "456")?
+    m.headers.set("Accept-Encoding", "json")?
+    m.headers.add("Authorization", "s3cr3t")?
+    for v in ["A", "B", "C"] { m.headers.add("X-NATS-Keys", v)? }
+    for v in ["D", "E", "F"] { m.headers.add("X-Test-Keys", v)? }
+    for v in ["First", "Second", "Third"] { m.headers.add("X-Test", v)? }
+    publish_msg(mut c, m)?
+    let got = next_for(mut c, sid, 1000)?
+    check(got.equal(m), "header message equality")?
+    for f in m.headers.fields {
+        let values = m.headers.values(f.name)
+        check(got.headers.get(f.name) == values[0] && got.headers.values(f.name) == values, f.name)?
+    }
+    header_hops(mut c)?
+    let h = Headers {}
+    h.set("foo", "A")?
+    h.set("Foo", "B")?
+    h.set("FOO", "C")?
+    check(h.get("foo") == "A" && h.get("Foo") == "B" && h.get("FOO") == "C", "case preservation")?
+    check(h.get("fOo") == "", "no folding")?
+    let errors = ""
+    let keys = ["foo", "Foo", "FOO", "fOO", "foO"]
+    let values = ["A", "B", "C"]
+    for i in 0..keys.len() {
+        go_row(mut errors, i, try {
+            let copy = h.clone()
+            let key = keys[i]
+            if i < 3 {
+                check(copy.values(key) == [values[i].clone()], "distinct keys")?
+                copy.remove(key)
+                check(copy.fields.len() == 2 && copy.values(key).is_empty() && copy.get(key) == "", "delete exact")?
+            } else { check(copy.values(key).is_empty() && copy.get(key) == "", "case folded $key")? }
+        })
+    }
+    let parent = try check(errors.is_empty(), errors)
+    row_outcome(5, parent, false)
+    joined(move parent)?
+}

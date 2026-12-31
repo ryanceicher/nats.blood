@@ -1,0 +1,5 @@
+namespace nats
+
+priv fn release_signal(move signal: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move signal) { move flag => std.sync.WaitFlag.close(move flag) }
+}

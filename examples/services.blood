@@ -1,0 +1,57 @@
+namespace sample
+
+// Application code depends on one operation. Its caller selects the layer.
+priv shareable service Orders {
+    fn created(id: u64) fails { nats.Error };
+}
+
+priv fn accept(id: u64) needs { Orders } fails { nats.Error } {
+    Orders.created(id)?
+}
+
+priv layer Orders.Live(subject: str, request_id: str): Orders needs { nats.Messaging } {
+    fn created(id: u64) fails { nats.Error } {
+        let headers = nats.Headers {}
+        headers.add("Request-Id", request_id)?
+        nats.Messaging.publish(subject, "", headers, "created $id")?
+    }
+}
+
+priv fn process(subject: str, trace: str, id: u64) needs { nats.Messaging } fails { nats.Error } {
+    // This binding and its trace value exist for just one request.
+    provide { Orders.Live(subject, trace) } { accept(id)? }
+}
+
+priv fn handle_orders(bus: nats.SharedClient) -> str needs { std.sys.Clock } fails { nats.Error } {
+    let subject = bus.inbox()?
+    let sid = bus.subscribe(subject)?
+    // Both request scopes borrow the same running connection.
+    provide { nats.Messaging.Shared(bus) } {
+        process(subject, "A", 42)?
+        process(subject, "B", 43)?
+    }
+    let first = bus.next_for(sid, 1000)?
+    let second = bus.next_for(sid, 1000)?
+    let a = first.headers.get("Request-Id")
+    let b = second.headers.get("Request-Id")
+    "$a ${first.text()?}, $b ${second.text()?}"
+}
+
+priv fn services(opts: nats.Options) -> str needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    nats.with_shared(opts, nats.SharedOptions {}) { bus => handle_orders(bus)? }?
+}
+
+priv layer Orders.Recording(last: std.sync.Atomic<u64>): Orders {
+    fn created(id: u64) fails { nats.Error } { last.store(id, .Relaxed) }
+}
+
+priv fn record_one(last: std.sync.Atomic<u64>) fails { nats.Error } {
+    provide { Orders.Recording(last) } { accept(42)? }
+}
+
+test "accept records an order without a server" {
+    let last = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move last) }
+    record_one(last)?
+    assert last.load(.Relaxed) == 42
+}

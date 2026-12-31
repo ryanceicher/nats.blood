@@ -1,0 +1,170 @@
+namespace nats
+
+pub fn SharedJetStream.create_stream(s: SharedJetStream, config: StreamConfig)
+    -> StreamInfo needs { Messaging } fails { Error } {
+    validate_stream_config(config)?
+    let info: StreamInfo = s.call("STREAM.CREATE.${config.name}", std.json.encode(config))?
+    check_stream_result(config, move info)?
+}
+
+pub fn SharedJetStream.update_stream(s: SharedJetStream, config: StreamConfig)
+    -> StreamInfo needs { Messaging } fails { Error } {
+    validate_stream_config(config)?
+    let info: StreamInfo = s.call("STREAM.UPDATE.${config.name}", std.json.encode(config))?
+    check_stream_result(config, move info)?
+}
+
+pub fn SharedJetStream.create_or_update_stream(s: SharedJetStream, config: StreamConfig)
+    -> StreamInfo needs { Messaging } fails { Error } {
+    s.update_stream(config) catch {
+        Error { err_code: 10059, .. } => s.create_stream(config)?,
+        e => fail e,
+    }
+}
+
+pub fn SharedJetStream.stream_info(s: SharedJetStream, name: str)
+    -> StreamInfo needs { Messaging } fails { Error } {
+    valid_name(name)?
+    let info: StreamInfo = s.call("STREAM.INFO.$name", "")?
+    verify_stream_name(info, name)?
+    info
+}
+
+pub fn SharedJetStream.delete_stream(s: SharedJetStream, name: str)
+    needs { Messaging } fails { Error } {
+    valid_name(name)?
+    shared_success(s, "STREAM.DELETE.$name", "")?
+}
+
+pub fn SharedJetStream.purge_stream(s: SharedJetStream, name: str, opts: PurgeOptions)
+    -> u64 needs { Messaging } fails { Error } {
+    valid_name(name)?
+    if opts.seq > 0 && opts.keep > 0 { fail invalid("purge takes either seq or keep") }
+    if !opts.filter.is_empty() { validate_subject(opts.filter, true)? }
+    let resp: PurgeResult = s.call("STREAM.PURGE.$name", std.json.encode(opts))?
+    if !resp.success { fail Error { kind: .JetStream, reason: "stream purge failed" } }
+    resp.purged
+}
+
+pub fn SharedJetStream.stream_names(s: SharedJetStream, filter: str)
+    -> Vec<str> needs { Messaging } fails { Error } {
+    let items = s.iter_stream_names(filter)?
+    items.collect_shared()?
+}
+
+pub fn SharedJetStream.stream_info_page(s: SharedJetStream, name: str, opts: StreamInfoOptions) -> StreamInfo
+    needs { Messaging } fails { Error } {
+    valid_name(name)?
+    if !opts.subjects_filter.is_empty() { validate_subject(opts.subjects_filter, true)? }
+    let info: StreamInfo = s.call("STREAM.INFO.$name", std.json.encode(opts))?
+    verify_stream_name(info, name)?
+    info
+}
+
+pub fn SharedJetStream.stream_details(s: SharedJetStream, name: str, filter: str, deleted: bool) -> StreamInfo
+    needs { Messaging } fails { Error } {
+    collect_subjects(filter, deleted) { opts => s.stream_info_page(name, opts)? }?
+}
+
+pub fn SharedJetStream.stream_page(s: SharedJetStream, filter: str, offset: u64) -> StreamPage
+    needs { Messaging } fails { Error } {
+    if !filter.is_empty() { validate_subject(filter, true)? }
+    let req = ListRequest { offset, subject: filter.clone() }
+    s.call("STREAM.LIST", std.json.encode(req))?
+}
+
+pub fn SharedJetStream.list_streams(s: SharedJetStream, filter: str) -> Vec<StreamInfo>
+    needs { Messaging } fails { Error } {
+    let items = s.iter_streams(filter)?
+    items.collect_shared()?
+}
+
+pub fn SharedJetStream.stream_name_by_subject(s: SharedJetStream, subject: str) -> str
+    needs { Messaging } fails { Error } {
+    validate_subject(subject, true)?
+    one_stream(s.stream_names(subject)?)?
+}
+
+priv fn shared_consumer(s: SharedJetStream, stream: str, cfg: ConsumerConfig, action: str)
+    -> ConsumerInfo needs { Messaging, std.sys.Random } fails { Error } {
+    let (suffix, json, name) = consumer_command(stream, cfg, action)?
+    let info: ConsumerInfo = s.call(suffix, json)?
+    verify_consumer_identity(info, stream, name)?
+    verify_consumer_filters(cfg, info)?
+    info
+}
+
+pub fn SharedJetStream.create_consumer(s: SharedJetStream, stream: str, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Messaging, std.sys.Random } fails { Error } {
+    shared_consumer(s, stream, cfg, "create")?
+}
+
+pub fn SharedJetStream.update_consumer(s: SharedJetStream, stream: str, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Messaging, std.sys.Random } fails { Error } {
+    shared_consumer(s, stream, cfg, "update")?
+}
+
+pub fn SharedJetStream.create_or_update_consumer(s: SharedJetStream, stream: str, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Messaging, std.sys.Random } fails { Error } {
+    shared_consumer(s, stream, cfg, "")?
+}
+
+pub fn SharedJetStream.consumer_info(s: SharedJetStream, key: Consumer)
+    -> ConsumerInfo needs { Messaging } fails { Error } {
+    validate_consumer(key)?
+    let info: ConsumerInfo = s.call("CONSUMER.INFO.${key.stream}.${key.name}", "")?
+    verify_consumer_identity(info, key.stream, key.name)?
+    info
+}
+
+pub fn SharedJetStream.delete_consumer(s: SharedJetStream, key: Consumer)
+    needs { Messaging } fails { Error } {
+    validate_consumer(key)?
+    shared_success(s, "CONSUMER.DELETE.${key.stream}.${key.name}", "")?
+}
+
+pub fn SharedJetStream.consumer_names(s: SharedJetStream, stream: str)
+    -> Vec<str> needs { Messaging } fails { Error } {
+    let items = s.iter_consumer_names(stream)?
+    items.collect_shared()?
+}
+
+pub fn SharedJetStream.consumer_page(s: SharedJetStream, stream: str, offset: u64) -> ConsumerPage
+    needs { Messaging } fails { Error } {
+    valid_name(stream)?
+    s.call("CONSUMER.LIST.$stream", "{\"offset\":$offset}")?
+}
+
+pub fn SharedJetStream.list_consumers(s: SharedJetStream, stream: str) -> Vec<ConsumerInfo>
+    needs { Messaging } fails { Error } {
+    let items = s.iter_consumers(stream)?
+    items.collect_shared()?
+}
+
+pub fn SharedJetStream.pause_consumer(s: SharedJetStream, key: Consumer, until: str)
+    -> ConsumerPause needs { Messaging } fails { Error } {
+    validate_consumer(key)?
+    let req = if until.is_empty() { "{}" } else { "{\"pause_until\":${std.json.encode(until)}}" }
+    s.call("CONSUMER.PAUSE.${key.stream}.${key.name}", req)?
+}
+
+pub fn SharedJetStream.resume_consumer(s: SharedJetStream, key: Consumer)
+    -> ConsumerPause needs { Messaging } fails { Error } {
+    s.pause_consumer(key, "")?
+}
+
+pub fn SharedJetStream.reset_consumer(s: SharedJetStream, key: Consumer, seq: u64)
+    -> ConsumerInfo needs { Messaging } fails { Error } {
+    validate_consumer(key)?
+    let req = if seq == 0 { "{}" } else { "{\"seq\":$seq}" }
+    let info: ConsumerInfo = s.call("CONSUMER.RESET.${key.stream}.${key.name}", req)?
+    verify_consumer_identity(info, key.stream, key.name)?
+    info
+}
+
+pub fn SharedJetStream.unpin_consumer(s: SharedJetStream, key: Consumer, group: str)
+    needs { Messaging } fails { Error } {
+    validate_consumer(key)?
+    let req = "{\"group\":${std.json.encode(group)}}"
+    let _ = shared_api_message(s.context, "CONSUMER.UNPIN.${key.stream}.${key.name}", req)?
+}

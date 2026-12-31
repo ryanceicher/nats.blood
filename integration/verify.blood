@@ -1,0 +1,88 @@
+namespace verify
+
+priv fn invalid(reason: str) -> nats.Error {
+    nats.Error { reason: reason.clone(), kind: .Invalid }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { nats.Network, std.tasks.PoolTasks } { entry() }
+}
+
+priv fn entry() -> u8 needs { nats.Network, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    try {
+        let mode = std.os.args().get(0) ?? "core"
+        if mode == "core" { core_scenarios()? }
+        else if mode.starts_with("offline-") { offline_restore(mode)? }
+        else if mode.starts_with("write-") { shared_write_deadline(mode)? }
+        else if mode.starts_with("zero-") { expired_operation(mode)? }
+        else if mode == "header-burst" { header_burst()? }
+        else if mode == "fetch-stopped" || mode == "fetch-stalled" { held_pull_deadline(mode == "fetch-stopped")? }
+        else if mode == "fetch-interleaved" { mixed_pull_frames()? }
+        else if mode == "fetch-budget" { fetch_budget()? }
+        else if mode == "memory-budget" { memory_budget()? }
+        else if mode == "buffered-requests" { buffered_requests()? }
+        else if mode == "push-pressure" { push_pressure()? }
+        else if mode.starts_with("loss-") { lost_receipt(mode)? }
+        else if mode == "pull-pressure" { pull_pressure()? }
+        else if mode == "batch" { direct_batch()? }
+        else if mode.starts_with("soak-") { soak(mode)? }
+        else if mode == "stop-tail" { stop_after_post()? }
+        else if mode == "stop-write" || mode == "stop-post" { stop_during_write(mode == "stop-post")? }
+        else if mode == "stop-handshake" || mode == "stop-reconnect" {
+            stop_during_handshake(mode == "stop-reconnect")?
+        }
+        else if mode == "cancel-read" { direct_cancellation()? }
+        else if mode == "cancel-startup" || mode == "stop-startup" || mode == "stop-readiness" || mode == "cancel-publish" {
+            backoff_scenario(mode)?
+        }
+        else if mode == "partial" || mode == "ack-fragment" { partial_scenario(mode)? }
+        else if mode == "ws-pong-read" || mode == "ws-pong-write" { resume_ws_control(mode == "ws-pong-write")? }
+        else if mode == "mux" { mux_scenario()? }
+        else if mode.starts_with("permissions") { permission_scenarios(mode)? }
+        else if mode.starts_with("retry-") { retry_scenarios(mode)? }
+        else if mode == "max-subscriptions" { max_subscriptions()? }
+        else if mode.starts_with("heartbeat-") { heartbeat_scenario(mode)? }
+        else if mode == "startup-pool" {
+            let pem = std.sys.Fs.read(std.sys.Env.var("TEST_CA") ?? "")?
+            provide { std.sys.TlsRoots.Test } {
+                std.sys.TlsRoots.Test.set_pem(pem.view_of())
+                startup_pool()?
+            }
+        }
+        else if mode == "pool" { pool_scenario()? }
+        else if mode == "topology" { topology_scenario()? }
+        else if mode == "broken-info" { broken_info_scenario()? }
+        else if mode == "dialer" { dialer_scenario()? }
+        else if mode == "endpoint" { endpoint_scenario()? }
+        else if mode == "events" { event_scenarios()? }
+        else if mode == "scopes" { scope_scenarios()? }
+        else if mode == "scope-subs" { subscription_scopes()? }
+        else if mode == "queue-stats" { queue_stats()? }
+        else if mode == "stop-at-startup" { stop_at_startup()? }
+        else if mode == "channel-pressure" { push_channel_pressure()? }
+        else if mode == "channels" { direct_channels()? }
+        else if mode == "late-drain" { late_drain()? }
+        else if mode == "graceful" { graceful_direct()? }
+        else if mode == "cluster" { cluster_scenario()? }
+        else if mode == "rolling" { rolling_upgrade()? }
+        else if mode.starts_with("shared") { shared_scenarios(mode)? }
+        else if mode.starts_with("auth-") { auth_scenarios(mode)? }
+        else if mode == "tls-file-rotation" { tls_file_rotation()? }
+        else if mode == "tls-roots" { tls_roots()? }
+        else if mode.starts_with("tls-") { tls_scenario(mode)? }
+        else if mode == "serve-micro" { serve_micro()? }
+        else if mode == "serve-models" { model_interop()? }
+        else if mode == "request-json" || mode == "serve-json" { json_interop(mode == "serve-json")? }
+        else if mode == "micro-drain" { direct_micro_drain()? }
+        else if mode == "client-micro" { client_micro()? }
+        else if mode == "object-leader" { leader_objects()? }
+        else if mode.starts_with("rename-") { race_rename(mode)? }
+        else if mode == "obj-files" { scenario_object_files()? }
+        else if mode.starts_with("js-") { js_scenarios(mode)? }
+        else { reconnect_scenarios(mode)? }
+        0
+    } catch {
+        nats.Error { reason, kind, .. } => { std.sys.Stdio.eprintln("$kind: $reason"); 1 },
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("file IO: $kind"); 1 },
+    }
+}

@@ -1,0 +1,129 @@
+namespace verify
+
+priv fn wait_for_entry(bucket: nats.KeyValue, mut c: nats.Client, key: str, expected: str)
+    needs { nats.Network } fails { nats.Error } {
+    let end = std.sys.Clock.now() + 3000000000
+    loop {
+        let read = try bucket.get(mut c, key)
+        if read is .Ok(found) && found.text()? == expected { return }
+        if read is .Err(e) && !e.is_not_found() { fail e }
+        if std.sys.Clock.now() >= end { fail invalid("key $key not replicated to ${bucket.bucket}") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn scenario_replication(js: nats.JetStream, mut c: nats.Client)
+    needs { nats.Network } fails { nats.Error } {
+    let origin = js.create_key_value(mut c, nats.KeyValueConfig { bucket: "origin", history: 3, storage: .Memory })?
+    let other = js.create_key_value(mut c, nats.KeyValueConfig { bucket: "other", storage: .Memory })?
+    let revision = origin.put(mut c, "west.a", "from origin")?
+    let _ = other.put(mut c, "east.b", "from other")?
+    let mirror = js.create_key_value(mut c, nats.KeyValueConfig {
+        bucket: "replica", storage: .Memory, history: 3,
+        mirror: .Some(nats.StreamSource { name: "origin" }),
+    })?
+    let merged = js.create_key_value(mut c, nats.KeyValueConfig {
+        bucket: "readmodel", storage: .Memory, history: 4,
+        sources: [nats.StreamSource { name: "origin" }, nats.StreamSource { name: "KV_other" }],
+    })?
+    wait_for_entry(mirror, mut c, "west.a", "from origin")?
+    wait_for_entry(merged, mut c, "west.a", "from origin")?
+    wait_for_entry(merged, mut c, "east.b", "from other")?
+    expect(mirror.get(mut c, "west.a")?.revision == revision, "mirror lost source revision")?
+    let changed = mirror.update(mut c, "west.a", "updated", revision)?
+    // A direct read can be answered by the still-catching-up mirror.
+    let latest = origin.leader_reads().get(mut c, "west.a")?
+    expect(latest.revision == changed && latest.text()? == "updated", "mirror write did not reach origin")?
+    wait_for_entry(merged, mut c, "west.a", "updated")?
+    wait_for_entry(mirror, mut c, "west.a", "updated")?
+    let history = mirror.history(mut c, "west.a")?
+    expect(history.len() == 2 && history[1].text()? == "updated", "mirror history")?
+    expect(mirror.status(mut c)?.config().mirror is .Some(nats.StreamSource { name: "KV_origin", .. }), "mirror config")?
+    expect(merged.status(mut c)?.config().sources.len() == 2 && merged.keys(mut c)?.len() == 2, "source transforms")?
+}
+
+priv fn scenario_key_list(js: nats.JetStream, mut c: nats.Client)
+    needs { nats.Network } fails { nats.Error } {
+    let config = nats.KeyValueConfig {
+        bucket: "registry", storage: .File, history: 2, compression: true, limit_marker_ttl: 60000000000,
+    }
+    config.metadata.insert("team", "payments")
+    let kv = js.create_key_value(mut c, config)?
+    let settings = kv.status(mut c)?
+    let cfg = settings.config()
+    expect(settings.is_compressed() && cfg.limit_marker_ttl == config.limit_marker_ttl, "effective settings")?
+    expect(cfg.metadata.get_cloned("team") == .Some("payments") && cfg.history == 2, "bucket metadata")?
+    cfg.description = "replicated registry"
+    let updated = js.update_key_value(mut c, cfg)?
+    expect(updated.status(mut c)?.config().description == cfg.description, "configuration roundtrip")?
+    for i in 0..300 { nats.publish(mut c, "$$KV.registry.host.$i", "hello")? }
+    let _ = kv.put(mut c, "user.0", "other")?
+    let _ = kv.delete(mut c, "host.17")?
+    let names = kv.list_keys_filtered(mut c, ["host.*"])?
+    defer nats.release_key_lister(mut c, move names)
+    let total: u64 = 0
+    while names.next(mut c, 1500)? is .Some(key) {
+        expect(key.starts_with("host.") && key != "host.17", "filter or delete marker ignored")?
+        total += 1
+    }
+    expect(total == 299 && names.next(mut c, 100)?.is_none(), "streamed key count")?
+    let all = kv.list_keys(mut c)?
+    defer nats.release_key_lister(mut c, move all)
+    expect(all.next(mut c, 1000)?.is_some(), "empty key list")?
+    all.stop(mut c)
+    expect(all.next(mut c, 100)?.is_none(), "list stop")?
+    let watch = kv.watch_all(mut c, nats.WatchOptions {})?
+    defer nats.release_watcher(mut c, move watch)
+    watch.stop(mut c)
+    expect(watch.is_closed(c) && (try watch.next(mut c, 100)) is .Err(nats.Error { kind: .Closed, .. }), "watch stop")?
+    expect(nats.num_subscriptions(c) == 0, "watch stop leaked inbox")?
+}
+
+priv fn scenario_domain(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let js = nats.JetStream.domain("EDGE")?
+    let account = js.account_info(mut c)?
+    expect(account.domain == "EDGE", "account domain")?
+    let kv = js.create_key_value(mut c, nats.KeyValueConfig { bucket: "remote", storage: .Memory })?
+    let rev = kv.put(mut c, "worker.1", "changed")?
+    expect(kv.get(mut c, "worker.1")?.revision == rev, "domain key value")?
+    let cfg = nats.StreamSource.from_domain("KV_remote", "EDGE")?
+    expect(cfg.external is .Some(nats.ExternalStream { api: r"$JS.EDGE.API", .. }), "source external prefix")?
+    let store = js.create_object_store(mut c, nats.ObjectStoreConfig { bucket: "files", storage: .Memory })?
+    let _ = store.put_bytes(mut c, "name", "object")?
+    expect(store.get_string(mut c, "name")? == "object", "domain object")?
+    let status = store.status(mut c)?
+    expect(status.config().storage == .Memory && !status.is_compressed(), "object config")?
+}
+
+
+priv fn scenario_cross_domain(js: nats.JetStream, mut c: nats.Client)
+    needs { nats.Network } fails { nats.Error } {
+    expect(js.account_info(mut c)?.domain == "LEAF", "wrong local domain")?
+    let hub = nats.JetStream.domain("HUB")?
+    expect(hub.account_info(mut c)?.domain == "HUB", "remote domain unavailable")?
+    let origin = hub.key_value(mut c, "registry")?
+    let source = nats.StreamSource.from_domain("registry", "HUB")?
+    let cfg = nats.KeyValueConfig {
+        bucket: "offline", storage: .Memory, mirror: .Some(source),
+    }
+    let mirror = js.create_key_value(mut c, cfg)?
+    wait_for_entry(mirror, mut c, "version", "first")?
+    expect(mirror.status(mut c)?.info.config.mirror_direct, "mirror direct disabled")?
+    let w = mirror.watch_all(mut c, nats.WatchOptions { updates_only: true })?
+    defer nats.release_watcher(mut c, move w)
+    let _ = mirror.put(mut c, "version", "second")?
+    wait_for_entry(origin, mut c, "version", "second")?
+    let .Entry(update) = w.next(mut c, 3000)? else { fail invalid("missing mirror update") }
+    expect(update.bucket == "offline" && update.text()? == "second", "watch on mirror")?
+    let _ = origin.put(mut c, "version", "third")?
+    let _ = mirror.put(mut c, "temp", "value")?
+    let _ = mirror.delete(mut c, "temp")?
+    wait_for_entry(mirror, mut c, "version", "third")?
+    let deleted = try origin.get(mut c, "temp")
+    expect(deleted is .Err(nats.Error { kind: .Deleted, .. }), "remote delete")?
+    for _ in 0..3 {
+        let .Entry(e) = w.next(mut c, 2000)? else { fail invalid("missed update on leaf") }
+        if e.operation == .Delete { expect(e.key == "temp", "wrong mirrored tombstone")?; return }
+    }
+    fail invalid("mirror never observed delete")
+}

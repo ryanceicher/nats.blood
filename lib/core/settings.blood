@@ -1,0 +1,42 @@
+namespace nats
+
+/// Optional settings applied in order. This lets a caller combine defaults
+/// with configuration supplied by separate services. None leaves the current
+/// setting alone. All changes are committed together after validation.
+pub enum ConnectOption {
+    Primary(str), Provider(Provider), Name(str), ReconnectBuffer(u64), Timeout(i64), NoCallbacksAfterClientClose,
+    Dialer(TcpDialer), Multipath(bool),
+    Heartbeat { interval_ms: u64, max_outstanding: i64 },
+    Secure(Vec<TlsOptions>),
+}
+
+pub fn Options.apply(mut opts: Options, changes: [Option<ConnectOption>]) fails { Error } {
+    let chosen = opts.clone()
+    for change in changes {
+        let .Some(setting) = change else { continue }
+        match setting {
+            .Primary(url) => chosen.primary = url.clone(),
+            .Provider(binding) => chosen.provider = .Some(binding.clone()),
+            .Dialer(tcp) => chosen.dialer = .Some(tcp),
+            .Multipath(enabled) => chosen.multipath = .Some(enabled),
+            .Name(name) => chosen.name = name.clone(),
+            .ReconnectBuffer(bytes) => chosen.reconnect_buffer = bytes,
+            .Timeout(ms) => {
+                if ms <= 0 { fail invalid("invalid connection timeout") }
+                chosen.connect_timeout_ms = ms.to_u64()
+            },
+            .NoCallbacksAfterClientClose => chosen.no_callbacks_after_client_close = true,
+            .Heartbeat { interval_ms, max_outstanding } => {
+                chosen.ping_interval_ms = interval_ms
+                chosen.max_pings = max_outstanding
+            },
+            .Secure(configs) => {
+                if configs.len() > 1 { fail invalid("secure accepts at most one TLS configuration") }
+                if configs.len() == 1 { chosen.tls = configs[0].clone() }
+                chosen.tls.enabled = true
+            },
+        }
+    }
+    validate_options(chosen)?
+    opts = chosen
+}

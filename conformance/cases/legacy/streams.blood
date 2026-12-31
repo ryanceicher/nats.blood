@@ -1,0 +1,118 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/js.TestJetStreamClusterPlacement js
+priv fn legacy_cluster_tags() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let sid = subscribe(mut c, r"$JS.API.STREAM.CREATE.TEST")?
+    // Only the outbound API request matters. The local server has no tag.
+    let result = try js.create_stream(mut c, StreamConfig {
+        name: "TEST", placement: .Some(Placement { tags: ["my_tag"] }),
+    })
+    if result is .Err(e) && e.err_code == 0 { fail e.clone() }
+    let msg = next_for(mut c, sid, 1000)?
+    let req = msg.decode_json<StreamConfig>()?
+    let .Some(place) = req.placement else { fail invalid("missing placement") }
+    check(place.tags.len() == 1 && place.tags[0] == "my_tag", "placement tags")?
+}
+
+// @go test/js.TestJetStreamRePublish js
+priv fn legacy_republish() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig {
+        name: "RP", storage: .Memory, subjects: ["foo", "bar", "baz"],
+        republish: .Some(RePublish { src: ">", dest: "RP.>" }),
+    })?
+    let sid = subscribe(mut c, "RP.>")?
+    for _ in 0..100 {
+        for subject in ["foo", "bar", "baz"] { let _ = js.publish(mut c, subject, "OK TO REPUBLISH?")? }
+    }
+    let prior: Map<str, u64> = Map.new()
+    for i in 1..=100 {
+        let m = next_for(mut c, sid, 1000)?
+        check(m.headers.get("Nats-Stream") == "RP", "republish stream")?
+        let seq = number(m.headers.get("Nats-Sequence"))?
+        let last = number(m.headers.get("Nats-Last-Sequence"))?
+        check(seq == i && last == (prior.get(m.subject) ?? 0), "republish sequence $seq/$last")?
+        prior.insert(m.subject.clone(), seq)
+    }
+}
+
+priv fn legacy_discard_row(mut c: Client, js: JetStream, i: u64) needs { Network } fails { Error } {
+    // Both old-policy rows in v1.56.0 set discard_new_per_subject.
+    let cfg = StreamConfig {
+        name: "FOO$i", discard: if i == 2 || i == 3 { .Old } else { .New },
+        discard_new_per_subject: i != 1, max_msgs_per_subject: if i == 4 { 0 } else { 100 },
+    }
+    if i >= 2 {
+        let .Err(e) = try js.create_stream(mut c, cfg) else { fail invalid("invalid discard configuration accepted") }
+        check(e.err_code != 0 && e.code >= 400, "expected API error")?
+    } else {
+        let _ = js.create_stream(mut c, cfg)?
+        let info = js.stream_info(mut c, cfg.name)?
+        check(info.config.discard == cfg.discard &&
+              info.config.discard_new_per_subject == cfg.discard_new_per_subject, "discard round trip")?
+    }
+}
+
+// @go test/js.TestJetStreamCreateStreamDiscardPolicy js
+priv fn legacy_stream_discard() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let errors = ""
+    for i in 0..5 { go_row(mut errors, i, try legacy_discard_row(mut c, js, i)) }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn publish_and_count(mut c: Client, js: JetStream, subject: str, add: u64, expected: u64)
+    needs { Network } fails { Error } {
+    for _ in 0..add { let _ = js.publish(mut c, subject, "TSLA")? }
+    let n = js.stream_info(mut c, "TEST")?.state.messages
+    check(n == expected, "$subject after $add publishes, wanted $expected, got $n")?
+}
+
+priv fn legacy_subject_limit(mut c: Client, store: Storage) needs { Network } fails { Error } {
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig {
+        name: "TEST", subjects: ["foo", "bar", "baz.*"], storage: store, max_msgs_per_subject: 5,
+    })?
+    defer { let _ = try js.delete_stream(mut c, "TEST") }
+    for round in 0..2 {
+        publish_and_count(mut c, js, "foo", 1, 1)?
+        publish_and_count(mut c, js, "foo", 4, 5)?
+        if round == 0 { publish_and_count(mut c, js, "foo", 2, 5)? }
+        publish_and_count(mut c, js, "baz.22", 5, 10)?
+        publish_and_count(mut c, js, "baz.33", 5, 15)?
+        if round == 0 {
+            publish_and_count(mut c, js, "baz.22", 5, 15)?
+            publish_and_count(mut c, js, "baz.33", 5, 15)?
+            let _ = js.purge_stream(mut c, "TEST", PurgeOptions {})?
+        }
+    }
+}
+
+// @go test/js.TestJetStreamMaxMsgsPerSubject js
+priv fn legacy_max_per_subject() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let errors = ""
+    go_row(mut errors, 0, try legacy_subject_limit(mut c, .Memory))
+    go_row(mut errors, 1, try legacy_subject_limit(mut c, .File))
+    check(errors.is_empty(), errors)?
+}
+
+// @go test/js.TestStreamNameBySubject js
+priv fn legacy_lookup() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "test.*")?
+    let wild = try s.js.stream_name_by_subject(mut c, "test.*")
+    check(s.js.stream_name_by_subject(mut c, "test.a")? == "TEST", "explicit stream lookup")?
+    expect_missing(try s.js.stream_name_by_subject(mut c, "not.existing"))?
+    check(wild is .Ok("TEST"), "wildcard stream lookup")?
+}

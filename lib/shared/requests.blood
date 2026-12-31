@@ -1,0 +1,89 @@
+namespace nats
+
+// One wildcard subscription covers all concurrent requests. The Map
+// indexes a dense vector because ports are linear and cannot live in a
+// Map. Check the whole subject as well as its numeric token.
+priv linear struct RequestSlot {
+    sid: u64,
+    reply: str,
+    deadline: u64,
+    sink: ReplyPort,
+}
+
+priv fn add_request(mut waiting: PendingJobs, move req: Request, move sink: ReplyPort) {
+    let Request { sid, reply, deadline, .. } = req
+    waiting.earliest = std.num.min(waiting.earliest, deadline)
+    waiting.positions.insert(sid, waiting.requests.len())
+    waiting.requests.push(RequestSlot { sid, reply, deadline, sink })
+}
+
+priv fn remove_request(mut waiting: PendingJobs, i: u64) -> Option<RequestSlot> {
+    let result = try waiting.requests.swap_remove(i)
+    let .Ok(entry) = move result else { return .None }
+    let _ = waiting.positions.remove(entry.sid)
+    if i < waiting.requests.len() {
+        waiting.positions.insert(waiting.requests[i].sid, i)
+    }
+    .Some(entry)
+}
+
+priv fn drive_frame(mut c: Client, mut waiting: PendingJobs, deadline: u64) needs { Network } fails { Error } {
+    let m = Message.empty()
+    if !read_delivery(mut c, std.u64.MAX, deadline, mut m)? { return }
+    if c.mux_sid == 0 || m.sid != c.mux_sid {
+        let _ = route_or_offer(mut c, mut m, std.u64.MAX) { mut message, internal =>
+            offer_waiter(mut waiting.calls, mut message, internal)
+        }
+        return
+    }
+    let .Some(token) = mux_token(m.subject) else { return }
+    let .Ok(i) = try waiting.positions.get(token) else { return }
+    if waiting.requests[i].reply != m.subject { return }
+    let result = remove_request(mut waiting, i)
+    let .Some(entry) = move result else { return }
+    let RequestSlot { sid, deadline: expires, sink, .. } = entry
+    m.sid = sid
+    let reply: Result<Answer, Error> = if std.sys.Clock.now() >= expires { .Err(timed_out()) }
+                else { complete_message(move m, true) }
+    let _ = answer(move sink, move reply)
+}
+
+priv fn request_failure(c: Client, slot: RequestSlot, now: u64) -> Option<Error> {
+    if now >= slot.deadline { return .Some(timed_out()) }
+    if c.mux_denied {
+        let e = denied_error()
+        e.sid = slot.sid
+        return .Some(e)
+    }
+    if c.status == .Disconnected { return .Some(Error { kind: .Disconnected, reason: "request interrupted" }) }
+    if c.status == .Closed || (c.status == .Draining && c.drains.is_empty()) { return .Some(no_subscription()) }
+    if abandoned(slot.sink) { return .Some(caller_cancelled()) }
+    .None
+}
+
+// Earliest may point at a completed request. This can wake the poller
+// early once, but avoids maintaining a heap or scanning on every reply.
+priv fn settle_requests(bus: SharedClient, c: Client, mut waiting: PendingJobs) -> u64 needs { std.sys.Clock } {
+    if waiting.requests.is_empty() { waiting.earliest = std.u64.MAX; return waiting.earliest }
+    let now = std.sys.Clock.now()
+    if now < waiting.earliest && c.status == .Connected && !c.mux_denied && !bus.cancelled.load(.Acquire) {
+        return waiting.earliest
+    }
+    let _ = bus.cancelled.swap(false, .AcqRel)
+    let next = std.u64.MAX
+    let i: u64 = 0
+    while i < waiting.requests.len() {
+        if request_failure(c, waiting.requests[i], now) is .Some(e) {
+            let removed = remove_request(mut waiting, i)
+            if move removed is .Some(entry) {
+                let RequestSlot { sink, .. } = entry
+                let _ = answer(move sink, .Err(e))
+            }
+        } else {
+            next = std.num.min(next, waiting.requests[i].deadline)
+            i += 1
+        }
+    }
+    waiting.earliest = next
+    next
+}

@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest client behavior, a compatibility improvement or an example
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you trying to build?
+      description: Describe the use case, the current limitation and any workaround. Omit confidential information.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: How should the client behave?
+      description: An example call, relevant failure cases or an expected result would help.
+    validations:
+      required: true
+  - type: textarea
+    id: reference
+    attributes:
+      label: Related NATS behavior
+      description: Link a protocol document, server release or another client's API if applicable.

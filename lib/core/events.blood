@@ -1,0 +1,290 @@
+namespace nats
+
+/// Empty kinds selects all future events. A nonzero sid restricts delivery
+/// to that subscription and ends the listener when the subscription closes.
+pub struct EventFilter {
+    kinds: Vec<EventKind> = [],
+    sid: u64 = 0,
+    capacity: u64 = 64,
+    /// For a scoped listener, enqueue the subscription's current status
+    /// before future transitions. Retired SIDs get a closed queue.
+    include_current: bool = false,
+}
+
+priv struct EventTarget {
+    id: u64,
+    filter: EventFilter,
+    // A service observer owns one group of internal subscriptions.
+    service_group: u64 = 0,
+    sink: std.sync.Sink<Event>,
+    dropped: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SubscriptionStatus { Active, SlowConsumer, Draining, Closed }
+
+priv struct Targets {
+    last: u64 = 0,
+    highest_sid: u64 = 0,
+    status: Status = .Disconnected,
+    subscriptions: Map<u64, SubscriptionStatus> = Map.new(),
+    items: Vec<EventTarget> = [],
+    services: Map<u64, bool> = Map.new(),
+    service_errors: bool = false,
+}
+
+priv struct Listeners {
+    state: std.sync.Shared<std.sync.Mutex<Targets>>,
+}
+
+/// An independent bounded queue. A slow listener drops new events without
+/// blocking the driver or another observer. Always release_listener.
+pub struct EventListener {
+    priv id: u64,
+    priv listeners: Listeners,
+    priv queue: std.sync.Channel<Event>,
+    priv dropped: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn new_listeners() -> Listeners {
+    Listeners { state: std.sync.Shared.new_mutex(Targets {}) }
+}
+
+priv fn drop_target(move target: EventTarget) {
+    let EventTarget { sink, dropped, .. } = target
+    sink.close()
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release_atomic(move dropped)
+}
+
+priv fn release_listeners(move listeners: Listeners) {
+    let Listeners { state } = listeners
+    std.sync.Shared.release_mutex_with(move state) { move set =>
+        let Targets { items, .. } = set
+        std.Vec.drain_with(move items) { move target => drop_target(move target) }
+    }
+}
+
+priv fn detach_target(mut set: Targets, i: u64) {
+    let removed = try set.items.swap_remove(i)
+    if move removed is .Ok(target) { drop_target(move target) }
+}
+
+priv fn send_event(to: EventTarget, e: Event) {
+    if to.filter.sid != 0 && to.filter.sid != e.sid { return }
+    if !to.filter.kinds.is_empty() && !to.filter.kinds.contains(e.kind) { return }
+    if to.sink.try_send(e.clone()).is_err() {
+        let _ = to.dropped.with { count => count.fetch_add(1, .Relaxed) }
+    }
+}
+
+// The registration check and each status transition share the same lock.
+// A watcher racing unsubscribe either observes closure or fails immediately.
+priv fn transition(mut set: Targets, e: Event) {
+    match e.kind {
+        .Connected | .Reconnected => set.status = .Connected,
+        .Reconnecting => set.status = .Reconnecting,
+        .Disconnected => set.status = .Disconnected,
+        .Draining => set.status = .Draining,
+        .Drained => set.status = .Closed,
+        .Closed => {
+            set.status = .Closed
+            set.subscriptions.clear()
+            set.services.clear()
+            set.service_errors = false
+        },
+        .SubscriptionActive => {
+            set.highest_sid = std.num.max(set.highest_sid, e.sid)
+            set.subscriptions.insert(e.sid, .Active)
+        },
+        .SubscriptionDraining => set.subscriptions.insert(e.sid, .Draining),
+        .SubscriptionClosed => { let _ = set.subscriptions.remove(e.sid) },
+        .SlowConsumer => {
+            // Internal reply inboxes don't expose a subscription lifecycle.
+            if set.subscriptions.contains(e.sid) { set.subscriptions.insert(e.sid, .SlowConsumer) }
+        },
+        _ => {},
+    }
+}
+
+priv fn broadcast(listeners: Listeners, e: Event, silent: bool = false) {
+    listeners.state.with_mutex { mut set =>
+        transition(mut set, e)
+        let i: u64 = 0
+        while i < set.items.len() {
+            let sid = set.items[i].filter.sid
+            if silent && e.kind == .Closed && set.items[i].service_group == 0 {
+                detach_target(mut set, i)
+                continue
+            }
+            if e.kind == .Closed && sid != 0 {
+                send_event(set.items[i], Event { kind: .SubscriptionClosed, sid })
+            } else {
+                send_event(set.items[i], e)
+            }
+            if e.kind == .Closed || (e.kind == .SubscriptionClosed && e.sid == sid) {
+                detach_target(mut set, i)
+            } else { i += 1 }
+        }
+    }
+}
+
+/// Last published lifecycle state. Safe to call before run, during dial
+/// or reconnect, and after the driver has stopped. No command is queued.
+pub fn SharedClient.status(bus: SharedClient) -> Status {
+    bus.listeners.state.with_mutex { mut set => set.status }
+}
+
+pub fn SharedClient.subscription_status(bus: SharedClient, sid: u64) -> SubscriptionStatus {
+    bus.listeners.state.with_mutex { mut set => set.subscriptions.get(sid) ?? SubscriptionStatus.Closed }
+}
+
+pub fn subscription_status(c: Client, sid: u64) -> SubscriptionStatus {
+    let .Some(sub) = c.subs.get_view(sid) else { return .Closed }
+    if c.status == .Closed || sub.internal { return .Closed }
+    if sub.stats.draining { return .Draining }
+    if sub.slow { return .SlowConsumer }
+    .Active
+}
+
+priv fn add_listener(listeners: Listeners, filter: EventFilter) -> EventListener fails { Error } {
+    add_group_listener(listeners, filter, 0)?
+}
+
+priv fn current_subscription_event(status: SubscriptionStatus) -> EventKind {
+    match status {
+        .Active => .SubscriptionActive,
+        .Draining => .SubscriptionDraining,
+        .SlowConsumer => .SlowConsumer,
+        .Closed => .SubscriptionClosed,
+    }
+}
+
+priv fn register_target(mut set: Targets, queue: std.sync.Channel<Event>, filter: EventFilter,
+                        dropped: std.sync.Shared<std.sync.Atomic<u64>>, service_group: u64)
+    -> u64 fails { Error } {
+    if set.status == .Closed { fail Error { kind: .Closed, reason: "event source closed" } }
+    if filter.sid != 0 {
+        let status = set.subscriptions.get(filter.sid) ?? SubscriptionStatus.Closed
+        if status == .Closed && (!filter.include_current || filter.sid > set.highest_sid) {
+            fail no_subscription()
+        }
+        if filter.include_current {
+            let kind = current_subscription_event(status)
+            if filter.kinds.is_empty() || filter.kinds.contains(kind) {
+                let _ = queue.try_send(Event { kind, sid: filter.sid })
+            }
+            if status == .Closed { queue.close(); return 0 }
+        }
+    }
+    if service_group != 0 {
+        if !set.services.contains(service_group) { fail no_subscription() }
+        for target in set.items {
+            if target.service_group == service_group { fail invalid("service already has an observer") }
+        }
+    }
+    set.last += 1
+    set.items.push(EventTarget {
+        id: set.last, filter: filter.clone(), service_group, sink: queue.sink(), dropped: dropped.share(),
+    })
+    set.last
+}
+
+priv fn add_group_listener(listeners: Listeners, filter: EventFilter, service_group: u64) -> EventListener fails { Error } {
+    if filter.capacity == 0 || filter.capacity > 65536 { fail invalid("invalid listener capacity") }
+    let queue = std.sync.Channel.new<Event>(filter.capacity)
+    errdefer std.sync.Channel.release(move queue)
+    let dropped = std.sync.Shared.new_atomic(0u64)
+    errdefer std.sync.Shared.release_atomic(move dropped)
+    let registered = listeners.state.with_mutex { mut set =>
+        try register_target(mut set, queue, filter, dropped, service_group)
+    }
+    let id = match registered { .Ok(value) => value, .Err(e) => fail e }
+    EventListener { id, listeners: Listeners { state: listeners.state.share() }, queue, dropped }
+}
+
+pub fn watch_events(c: Client, filter: EventFilter) -> EventListener fails { Error } {
+    if c.status == .Closed { fail Error { kind: .Closed, reason: "connection closed" } }
+    add_listener(c.listeners, filter)?
+}
+
+/// Register before starting run() to receive the initial Connected event.
+pub fn SharedClient.watch_events(bus: SharedClient, filter: EventFilter) -> EventListener fails { Error } {
+    if bus.is_closed() { fail stopped(bus) }
+    add_listener(bus.listeners, filter)?
+}
+
+pub fn EventListener.dropped(listener: EventListener) -> u64 {
+    listener.dropped.with { count => count.load(.Relaxed) }
+}
+
+pub fn EventListener.pending(listener: EventListener) -> u64 { listener.queue.len() }
+pub fn EventListener.is_closed(listener: EventListener) -> bool { listener.queue.is_closed() }
+pub fn EventListener.try_next(listener: EventListener) -> Option<Event> { listener.queue.try_recv().ok() }
+
+/// Return None at the end of a closed queue. A timeout or cancellation leaves
+/// queued events available to the next call.
+pub fn EventListener.next(listener: EventListener, timeout_ms: u64) -> Option<Event>
+    needs { std.sys.Clock } fails { Error } {
+    let end = deadline_ms(timeout_ms)
+    loop {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let ready = listener.queue.try_recv()
+        match move ready {
+            .Ok(e) => return .Some(e.clone()),
+            .Err(.Closed) => return .None,
+            .Err(.Empty) => {},
+        }
+        // Channel.recv_timeout does not itself observe task cancellation.
+        let ns = std.num.min(remaining(end)?, 10000000u64)
+        let event = listener.queue.recv_timeout(ns)
+        match move event {
+            .Ok(e) => return .Some(e.clone()),
+            .Err(.Closed) => return .None,
+            .Err(.Timeout) => {},
+        }
+    }
+}
+
+/// Unregister immediately, retaining buffered events for the reader.
+pub fn EventListener.stop(listener: EventListener) {
+    listener.listeners.state.with_mutex { mut set =>
+        for i in 0..set.items.len() {
+            if set.items[i].id == listener.id { detach_target(mut set, i); break }
+        }
+    }
+}
+
+/// Run in the caller's task. Stop ends the callback loop immediately.
+/// Drain unregisters the listener and processes its already queued events.
+/// On timeout or callback failure the listener can be used again.
+pub fn EventListener.listen(listener: EventListener, idle_ms: u64, handle: (Event) -> Flow fails E)
+    -> u64 needs { std.sys.Clock } fails { Error, E } {
+    let count: u64 = 0
+    while listener.next(idle_ms)? is .Some(e) {
+        count += 1
+        match handle(e)? {
+            .Continue => {},
+            .Drain => listener.stop(),
+            .Stop => { listener.stop(); break },
+        }
+    }
+    count
+}
+
+/// Register, process and release a lifecycle listener in one scope.
+/// Register separately with watch_events before run to see startup events.
+pub fn SharedClient.listen_events(bus: SharedClient, filter: EventFilter, idle_ms: u64, handle: (Event) -> Flow fails E)
+    -> u64 needs { std.sys.Clock } fails { Error, E } {
+    let listener = bus.watch_events(filter)?
+    defer release_listener(move listener)
+    listener.listen(idle_ms, handle)?
+}
+
+pub fn release_listener(move listener: EventListener) {
+    listener.stop()
+    let EventListener { listeners, queue, dropped, .. } = listener
+    std.sync.Channel.release(move queue)
+    std.sync.Shared.release_atomic(move dropped)
+    release_listeners(move listeners)
+}

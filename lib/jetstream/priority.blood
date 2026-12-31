@@ -1,0 +1,91 @@
+namespace nats
+
+/// Priority group names are one to sixteen ASCII letters, digits or /_=-.
+pub fn valid_priority_group(name: str) -> bool {
+    if name.is_empty() || name.len() > 16 { return false }
+    let name_bytes: [u8] = name
+    for b in name_bytes {
+        if !name_char(b) && b != '/' && b != '=' { return false }
+    }
+    true
+}
+
+priv fn validate_priority(cfg: ConsumerConfig) fails { Error } {
+    if cfg.priority_policy.is_none() {
+        if !cfg.priority_groups.is_empty() || cfg.priority_timeout > 0 {
+            fail invalid("priority settings require a priority policy")
+        }
+        return
+    }
+    if !cfg.deliver_subject.is_empty() { fail invalid("priority is only available for pull consumers") }
+    if cfg.priority_groups.is_empty() { fail invalid("priority policy requires at least one group") }
+    for group in cfg.priority_groups {
+        if !valid_priority_group(group) { fail invalid("invalid priority group") }
+    }
+}
+
+priv fn validate_pull_priority(opts: FetchOptions) fails { Error } {
+    if opts.priority > 9 { fail invalid("priority must be between 0 and 9") }
+    if opts.min_pending > 9223372036854775807 || opts.min_ack_pending > 9223372036854775807 {
+        fail invalid("priority thresholds exceed signed 64-bit range")
+    }
+    if opts.group.is_empty() {
+        if !opts.pin_id.is_empty() || opts.priority > 0 || opts.min_pending > 0 || opts.min_ack_pending > 0 {
+            fail invalid("priority settings require a group")
+        }
+    } else if !valid_priority_group(opts.group) { fail invalid("invalid priority group") }
+}
+
+priv fn check_group(cfg: ConsumerConfig, opts: FetchOptions) fails { Error } {
+    validate_pull_priority(opts)?
+    if cfg.priority_groups.is_empty() {
+        if !opts.group.is_empty() { fail invalid("consumer does not support priority groups") }
+        return
+    }
+    if opts.group.is_empty() { fail invalid("priority group is required for priority consumer") }
+    if !cfg.priority_groups.contains(opts.group) { fail invalid("invalid priority group") }
+    if !opts.pin_id.is_empty() && !(cfg.priority_policy is .Some(.PinnedClient)) {
+        fail invalid("pin ID requires a pinned consumer")
+    }
+    if (opts.min_pending > 0 || opts.min_ack_pending > 0) && !(cfg.priority_policy is .Some(.Overflow)) {
+        fail invalid("pending thresholds require an overflow consumer")
+    }
+    if opts.priority > 0 && !(cfg.priority_policy is .Some(.Prioritized)) {
+        fail invalid("priority requires a prioritized consumer")
+    }
+}
+
+pub fn Error.is_pin_mismatch(e: Error) -> bool { e.code == 423 }
+
+test "priority group names, policies and thresholds" {
+    assert valid_priority_group("azAZ012/_=-")
+    for name in ["", "a.b", "a b", "0123456789ABCDEFG", "*", "ü"] { assert !valid_priority_group(name) }
+    let cfg = ConsumerConfig { priority_policy: .Some(.Overflow), priority_groups: ["workers"] }
+    validate_priority(cfg)?
+    check_group(cfg, FetchOptions { group: "workers", min_pending: 5 })?
+    assert (try check_group(cfg, FetchOptions { group: "missing" })).is_err()
+    assert (try check_group(cfg, FetchOptions { group: "workers", pin_id: "a" })).is_err()
+    assert (try check_group(cfg, FetchOptions { group: "workers", priority: 2 })).is_err()
+    assert (try validate_pull_priority(FetchOptions { priority: 10, group: "workers" })).is_err()
+}
+
+test "priority feed honors the waiting limit and caller thresholds" {
+    let js = JetStream {}
+    let cfg = ConsumerConfig { priority_policy: .Some(.Prioritized), priority_groups: ["workers"], max_waiting: 1 }
+    let p = js.bind_pull(ConsumerInfo { stream_name: "S", name: "c", created: "", config: cfg })?
+    let opts = ConsumeOptions { fetch: FetchOptions { batch: 5, group: "workers" } }
+    assert !uses_prefetch(consumer_feed_options(p, opts)?)
+    p.cache.config.max_waiting = 2
+    let automatic = consumer_feed_options(p, opts)?
+    assert automatic.prefetch == 3 && automatic.prefetch_mode == .Window
+    opts.prefetch = 2
+    let explicit = consumer_feed_options(p, opts)?
+    assert explicit.prefetch == 2 && explicit.prefetch_mode == .Batch
+    opts.prefetch = 0
+    opts.fetch.batch = 1
+    assert !uses_prefetch(consumer_feed_options(p, opts)?)
+    opts.fetch.batch = 9
+    opts.fetch.no_wait = true
+    assert !uses_prefetch(consumer_feed_options(p, opts)?)
+}
+

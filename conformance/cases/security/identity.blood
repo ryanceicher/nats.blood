@@ -1,0 +1,176 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv layer PortSigner: Signer needs { std.sys.Fs, Native } {
+    fn sign(identity: Identity, nonce: str) -> UserProof fails { Error } {
+        let .External(name) = identity else { fail invalid("expected external signer") }
+        let proof = file_proof("one.nk", if name.starts_with("jwt") { "one.jwt" } else { "" }, nonce)?
+        if name.ends_with("-nosig") { proof.signature = "" }
+        if name.ends_with("-nojwt") { proof.jwt = "" }
+        if name.ends_with("-bad") { proof.signature = "VkFMSUQ/" }
+        proof
+    }
+}
+
+// @go test/nats.TestBasicUserJWTAuth jwt
+priv fn callback_jwt() needs { TestHost } fails { Error } {
+    let o = opts()?
+    check(connect_failure(o)?.kind == .Authentication, "JWT server accepted anonymous connection")?
+    provide { PortSigner } {
+        for mode in ["jwt-nosig", "jwt-nojwt"] {
+            o.identity = .External(mode.clone())
+            check(connect_failure(o)?.kind == .Authentication, "accepted incomplete proof")?
+        }
+        o.identity = .External("jwt")
+        connect_ok(o)?
+    }
+}
+
+// @go test/nats.TestUserCredentialsTwoFiles jwt
+priv fn split_creds_files() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.identity = .Files { jwt: "one.jwt", seed: "one.nk" }
+    connect_ok(o)?
+}
+
+// @go test/nats.TestUserCredentialsChainedFile jwt
+priv fn chained_creds_files() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.identity = .Credentials("one.creds")
+    connect_ok(o)?
+    o.identity = .Credentials("bad.creds")
+    let err = connect_failure(o)?
+    check(err.kind == .Authentication && err.reason.contains("seed"), "expected key extraction failure")?
+}
+
+// @go test/nats.TestReconnectMissingCredentials jwt
+priv fn missing_after_restart() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.identity = .Credentials("one.creds")
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter { kinds: [.ReconnectFailed] })?
+        defer release_listener(move events)
+        control("remove-creds")?
+        control("restart 0")?
+        let end = deadline_ms(5000)
+        loop {
+            let e = await_kind(events, .ReconnectFailed, remaining_ms(end)?)?
+            if e.cause == .Some(.Disconnected) { continue }
+            check(e.detail.contains("no such file") || e.cause == .Some(.NotFound),
+                  "expected a distinguishable missing-file error - ${e.detail}")?
+            break
+        }
+    }?
+}
+
+priv fn read_fixture(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let .Ok(raw) = try std.sys.Fs.read(path) else { fail invalid("could not read fixture $path") }
+    std.bytes.Bytes.from_vec(raw)
+}
+
+// @go test/nats.TestUserJWTAndSeed jwt
+// @go test/nats.TestUserCredentialBytes jwt
+priv fn memory_jwt() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.identity = .Memory
+    let jwt = read_fixture("one.jwt")?
+    defer jwt.zeroize()
+    let seed = read_fixture("one.nk")?
+    defer seed.zeroize()
+    provide { Signer.Split(jwt, seed) } { connect_ok(o)? }
+    if port_id().ends_with("Bytes") {
+        let both = read_fixture("one.creds")?
+        defer both.zeroize()
+        provide { Signer.Credentials(both) } { connect_ok(o)? }
+    }
+}
+
+// @go test/nats.TestUserCredentialsChainedFileNotFoundError tls-jwt
+priv fn missing_creds_tls() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.tls = TlsOptions { ca_file: "ca.crt", server_name: "localhost" }
+    o.identity = .Credentials("filenotfound.creds")
+    let e = connect_failure(o)?
+    check(e.kind == .NotFound || e.reason.contains("no such file"), "expected missing file - ${e.reason}")?
+}
+
+// @go test/nats.TestNkeyAuth nkey
+priv fn nkey_callback_auth() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = 10
+    o.reconnect_wait_ms = 100
+    check(connect_failure(o)?.kind == .Authentication, "expected NKey requirement")?
+    o.identity = .External("nkey")
+    check(connect_failure(o)?.kind == .Authentication, "missing signer")?
+    provide { PortSigner } {
+        o.identity = .External("nkey-bad")
+        check(connect_failure(o)?.kind == .Authentication, "accepted bad signature")?
+        o.identity = .External("nkey")
+        with_test_driver(o) { bus =>
+            let events = bus.watch_events(EventFilter {})?
+            defer release_listener(move events)
+            control("restart 0")?
+            let _ = await_kind(events, .Reconnected, 5000)?
+            bus.flush_timeout(5000)?
+        }?
+    }
+}
+
+// @go nats.TestNKeyOptionFromSeed nkey
+priv fn seed_file_changes() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.identity = .SeedFile("file_that_does_not_exist")
+    check(connect_failure(o)?.kind == .Authentication, "accepted missing file")?
+    o.identity = .SeedFile("not-seed")
+    let missing = connect_failure(o)?
+    o.identity = .SeedFile("bad-seed")
+    let invalid_seed = connect_failure(o)?
+    o.identity = .SeedFile("one.nk")
+    connect_ok(o)?
+    control("break-seed")?
+    check(connect_failure(o)?.kind == .Authentication, "did not reread changed file")?
+    check(missing.kind == .Authentication && invalid_seed.kind == .Authentication &&
+          missing.reason != invalid_seed.reason, "absent and malformed seeds indistinguishable")?
+}
+
+priv fn expiry_test(o: Options, reason: str) needs { TestHost } fails { Error } {
+    let bus = SharedClient.new(32, 2000)?
+    defer release_shared(move bus)
+    let events = bus.watch_events(EventFilter {})?
+    defer release_listener(move events)
+    scope {
+        let worker = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move worker) }
+        bus.flush()?
+        let initial = await_kind(events, .Disconnected, 1000)?
+        check(initial.cause == .Some(.Authentication) && initial.detail.contains(reason), "wrong auth event - ${initial.detail}")?
+        let expected = if o.ignore_auth_error_abort { 3u64 } else { 2u64 }
+        for _ in 0..expected {
+            let e = await_kind(events, .ReconnectFailed, 1000)?
+            check(e.cause == .Some(.Authentication) && e.detail.contains("authorization violation"), "expected authorization violation")?
+        }
+        if !o.ignore_auth_error_abort {
+            let end = deadline_ms(2000)
+            loop {
+                let .Some(e) = events.next(remaining_ms(end)?)? else { fail invalid("no closed callback") }
+                check(e.kind != .ReconnectFailed, "too many attempts after auth failure")?
+                if e.kind == .Closed { break }
+            }
+        }
+    }
+}
+
+// @go nats.TestExpiredAuthentication wire.expired-auth
+priv fn expired_credentials() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = std.u64.MAX
+    let index = 0u64
+    for ignore in [false, true] {
+        o.ignore_auth_error_abort = ignore
+        for reason in ["user authentication expired", "user authentication revoked", "account authentication expired"] {
+            expiry_test(o, reason)?
+            row_ok(index)
+            index += 1
+        }
+    }
+}

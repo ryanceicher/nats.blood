@@ -1,0 +1,47 @@
+namespace verify
+
+// The Python fixture chooses the current leader as our only seed and stops
+// it after "ready". Reconnect can only succeed through INFO discovery.
+priv fn cluster_scenario() needs { nats.Network, std.sys.Env, std.sys.Stdio }
+    fails { nats.Error, std.sys.IoError } {
+    let options = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        connect_timeout_ms: 1000, reconnect_wait_ms: 25, reconnect_jitter_ms: 0, max_reconnect: 10,
+    }
+    let c = nats.connect_with(options)?
+    defer nats.close(move c)
+    let initial = nats.server_info(c)
+    expect(initial.cluster == "LOCAL" && nats.discovered_servers(c).len() == 2, "cluster discovery")?
+    let js = nats.JetStream { timeout_ms: 3000 }
+    let stream = js.stream_info(mut c, "HA")?
+    let .Some(group) = stream.cluster else { fail invalid("no stream leader") }
+    expect(group.leader == initial.name && group.replicas.len() == 2, "wrong stream host")?
+    let cfg = nats.ConsumerConfig { durable_name: "worker", num_replicas: 3, ack_wait: 300000000 }
+    let key = js.create_consumer(mut c, "HA", cfg)?.consumer()
+    let ack = js.publish_with(mut c, "ha.test", "durable", nats.PublishOptions { msg_id: "stable" })?
+    expect(ack.seq == 1 && !ack.duplicate, "initial stored message")?
+    let first = js.next_msg(mut c, key, 2000)?
+    expect(first.metadata()?.num_delivered == 1, "unexpected redelivery")?
+    let barrier = nats.subscribe(mut c, "control.continue")?
+    nats.flush(mut c)?
+    std.sys.Stdio.write_out("ready\n")?
+    while nats.stats(c).reconnects == 0 { let _ = nats.poll(mut c, 2500)? }
+    expect(initial.id != nats.server_info(c).id, "failed to rotate broker")?
+    std.sys.Stdio.write_out("reconnected\n")?
+    let _ = nats.next_for(mut c, barrier, 15000)?
+    let replay = js.next_msg(mut c, key, 4000)?
+    expect(replay.text()? == "durable" && replay.metadata()?.num_delivered >= 2, "lost redelivery")?
+    replay.double_ack(mut c, 2000)?
+    let dup = js.publish_with(mut c, "ha.test", "durable", nats.PublishOptions { msg_id: "stable" })?
+    expect(dup.duplicate && dup.seq == 1, "deduplication lost across leader change")?
+    let batch = [nats.Message.new("ha.a", "two"), nats.Message.new("ha.b", "three")]
+    let committed = js.publish_atomic(mut c, "HA", batch)?
+    expect(committed.seq == 3 && committed.count == 2, "replicated batch")?
+    for i in 2..4 {
+        let m = js.next_msg(mut c, key, 2000)?
+        expect(m.metadata()?.stream_seq == i, "replicated sequence")?
+        m.double_ack(mut c, 2000)?
+    }
+    expect(js.consumer_info(mut c, key)?.num_ack_pending == 0, "unsettled acknowledgments")?
+}
+

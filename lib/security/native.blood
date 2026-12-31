@@ -1,0 +1,28 @@
+namespace nats
+
+// Native handles never leave the linear Wire. All data arguments use
+// pointer-plus-length slices and remain borrowed only during the call.
+priv shareable extern service Native {
+    // Keep the three Linux multipath calls inside the library's FFI boundary.
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn connect(fd: i32, addr: std.os.SockAddrIn, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: std.os.SockValue, mut len: std.os.SockLen)
+        -> i32 fails { std.os.Errno } = "getsockopt";
+    fn local_addr(socket: u64, mut address: [u8]) -> i32 = "bn_local_addr";
+    fn sign_user(seed: [u8], nonce: [u8], mut public_key: [u8], mut signature: [u8]) -> i32 = "bn_sign_user";
+    fn tls_new(host: [u8], roots: [u8], cert: [u8], key: [u8], is_ip: i32, tls13: i32) -> u64 = "bn_tls_new";
+    fn tls_add_der(handle: u64, der: [u8], ca_only: i32, deny: i32) -> i32 = "bn_tls_add_der";
+    fn tls_handshake(handle: u64) -> i32 = "bn_tls_handshake";
+    fn tls_feed(handle: u64, bytes: [u8]) -> i32 = "bn_tls_feed";
+    fn tls_pending_output(handle: u64) -> u64 = "bn_tls_pending_output";
+    fn tls_drain(handle: u64, mut bytes: [u8]) -> i32 = "bn_tls_drain";
+    fn tls_write(handle: u64, bytes: [u8]) -> i32 = "bn_tls_write";
+    fn tls_read(handle: u64, mut bytes: [u8]) -> i32 = "bn_tls_read";
+    fn tls_verify_error(handle: u64, mut bytes: [u8]) -> i32 = "bn_tls_verify_error";
+    fn tls_version(handle: u64, mut bytes: [u8]) -> i32 = "bn_tls_version";
+    fn tls_details(handle: u64, mut cipher: [u8], mut fingerprint: [u8]) -> i32 = "bn_tls_details";
+    fn tls_shutdown(handle: u64) = "bn_tls_shutdown";
+    fn tls_free(handle: u64) = "bn_tls_free";
+}
+
+

@@ -1,0 +1,64 @@
+namespace nats
+
+/// Returned by a message callback. Drain keeps deliveries queued before
+/// the server's unsubscribe barrier. Stop discards any pending deliveries.
+@derive(Copy, Eq, Show)
+pub enum Flow { Continue, Drain, Stop }
+
+/// Run an existing subscription in the current task. The callback may
+/// respond with this connection. Timeout and callback errors propagate.
+pub fn listen(mut c: Client, sid: u64, idle_ms: u64, handle: (mut Client, mut Message) -> Flow fails E)
+    -> u64 needs { Network } fails { Error, E } {
+    let i = subscription_index(c, sid)?
+    let values = c.subs.values_view_mut()
+    if values[i].stats.listening { fail busy() }
+    if values[i].internal || values[i].output != 0 { fail invalid("callback requires a regular subscription") }
+    values[i].stats.listening = true
+    defer release_callback(mut c, sid)
+    let count: u64 = 0
+    let draining = false
+    let message = Message.empty()
+    while is_subscribed(c, sid) {
+        next_for_into(mut c, sid, mut message, idle_ms)?
+        count += 1
+        let flow = handle(mut c, mut message)?
+        if flow == .Stop {
+            if is_subscribed(c, sid) { unsubscribe(mut c, sid)? }
+            break
+        }
+        if flow == .Drain && !draining && is_subscribed(c, sid) {
+            drain_subscription(mut c, sid)?
+            draining = true
+        }
+    }
+    send_pending(mut c)?
+    count
+}
+
+/// Run in a scoped task for an asynchronous subscriber. The callback can
+/// use the shared connection, including for nested request/reply.
+pub fn SharedClient.listen(bus: SharedClient, sid: u64, idle_ms: u64, handle: (mut Message) -> Flow fails E)
+    -> u64 needs { std.sys.Clock } fails { Error, E } {
+    let _ = call_driver(bus, .Claim(sid), bus.timeout_ms)?
+    defer retire_callback(bus, sid)
+    let count: u64 = 0
+    let draining = false
+    loop {
+        let m = callback_next(bus, sid, idle_ms) catch {
+            Error { kind: .NoSubscription, .. } => break,
+            e => fail e,
+        }
+        count += 1
+        let flow = handle(mut m)?
+        if flow == .Stop {
+            bus.unsubscribe(sid) catch { Error { kind: .NoSubscription, .. } => break, e => fail e }
+            break
+        }
+        if flow == .Drain && !draining {
+            bus.drain_subscription(sid) catch { Error { kind: .NoSubscription, .. } => break, e => fail e }
+            draining = true
+        }
+    }
+    count
+}
+

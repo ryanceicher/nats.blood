@@ -1,0 +1,92 @@
+namespace verify
+
+priv fn refuse_commands(bus: nats.SharedClient) fails { nats.Error } {
+    for _ in 0..512 {
+        expect((try bus.post("busy", "full")) is .Err(nats.Error { kind: .Busy, .. }), "full queue accepted work")?
+        expect((try bus.post("busy", [0u8; 256])) is .Err(nats.Error { kind: .Busy, .. }), "byte cap accepted work")?
+    }
+}
+
+// Exercise admission before startup, when no call through the driver's
+// command loop can answer. A queue sample must still be available.
+priv fn queue_stats() needs { nats.Network, std.tasks.Tasks, std.sys.Env } fails { nats.Error } {
+    let settings = nats.SharedOptions { capacity: 1, max_queued_bytes: 256 }
+    let idle = nats.SharedClient.with_options(settings)?
+    defer nats.release_shared(move idle)
+    idle.post("queued", "value")?
+    let initial = idle.queue_stats()
+    scope {
+        let a = fork { refuse_commands(idle)? }
+        let b = fork { refuse_commands(idle)? }
+        let c = fork { refuse_commands(idle)? }
+        let d = fork { refuse_commands(idle)? }
+        let one = std.tasks.Task.join(move a)
+        let two = std.tasks.Task.join(move b)
+        let three = std.tasks.Task.join(move c)
+        let four = std.tasks.Task.join(move d)
+        result_ok(one)?
+        result_ok(two)?
+        result_ok(three)?
+        result_ok(four)?
+    }
+    let after = idle.queue_stats()
+    expect(after.full_rejections == 2048 && after.byte_rejections == 2048 && after.driver_busy == 0,
+           "wrong rejection counters")?
+    expect(after.queued_commands == 1 && after.reserved_bytes == initial.reserved_bytes,
+           "rejected work leaked capacity")?
+    idle.stop()
+    let stopped = idle.queue_stats()
+    expect(stopped.queued_commands == 0 && stopped.reserved_bytes == 0, "stop retained idle work")?
+    expect(stopped.full_rejections == after.full_rejections && stopped.byte_rejections == after.byte_rejections,
+           "stop erased rejection counters")?
+
+    let opts = nats.Options { servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL] }
+    idle.run(opts)?
+    expect((try idle.run(opts)) is .Err(nats.Error { kind: .Invalid, .. }), "ran a stopped driver twice")?
+    expect(idle.next_event() is .Some(event) && event.kind == .Closed && idle.next_event().is_none(),
+           "late driver duplicated the close event")?
+    nats.with_shared(opts, settings) { bus =>
+        // Keep the only pending request slot occupied without a response.
+        let sid = bus.subscribe("work")?
+        let waiting = bus.request_async("work", nats.Headers {}, "held", 3000)?
+        defer nats.release_shared_request(bus, move waiting)
+        let start = std.sys.Clock.now()
+        while bus.queued_commands() != 0 {
+            expect(std.sys.Clock.now() - start < 1000000000, "driver did not take request")?
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        await_active(bus, 1, 0)?
+        expect((try bus.next_for(sid, 1000)) is .Err(nats.Error { kind: .Busy, .. }), "unexpected scheduling")?
+        waiting.cancel(bus)?
+        await_active(bus, 0, 0)?
+        expect(bus.next_for(sid, 1000)?.text()? == "held", "driver did not recover")?
+        let live = bus.queue_stats()
+        expect(live.queued_commands == 0 && live.reserved_bytes == 0 && live.full_rejections == 0 &&
+               live.byte_rejections == 0 && live.driver_busy == 1, "driver rejection miscounted")?
+    }?
+}
+
+priv fn stop_at_startup() needs { nats.Network, std.tasks.Tasks, std.sys.Env } fails { nats.Error } {
+    let opts = nats.Options { servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL] }
+    for _ in 0..32 {
+        let bus = nats.SharedClient.new(8, 30000)?
+        defer nats.release_shared(move bus)
+        let request = bus.request_async("no.responder", nats.Headers {}, "queued", 30000)?
+        defer nats.release_shared_request(bus, move request)
+        scope {
+            let driver = fork { bus.run(opts)? }
+            let stop = fork { bus.stop() }
+            bus.stop()
+            std.tasks.Task.join(move stop)
+            result_ok(std.tasks.Task.join(move driver))?
+        }
+        expect(request.ready(), "stopped driver stranded a request")?
+        let reply = try request.wait(bus)
+        expect(reply is .Err(nats.Error { kind: .Closed, .. }) ||
+               reply is .Err(nats.Error { kind: .NoResponders, .. }), "unexpected startup outcome")?
+        expect(bus.queued_bytes() == 0 && bus.queued_commands() == 0, "retained command after driver exit")?
+        let closed = 0u64
+        while bus.next_event() is .Some(event) { if event.kind == .Closed { closed += 1 } }
+        expect(closed == 1, "expected one terminal event")?
+    }
+}

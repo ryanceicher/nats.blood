@@ -1,0 +1,192 @@
+namespace nats
+
+/// Application code can depend on this small service instead of holding
+/// a client. Install Messaging.Shared(bus) in each application scope.
+pub shareable service Messaging {
+    fn publish(subject: str, reply: str, headers: Headers, data: [u8]) fails { Error };
+    /// Submit bytes without waiting for an I/O turn. A synchronous layer
+    /// can use the default implementation. Flush to order later operations.
+    fn post(subject: str, data: [u8]) fails { Error } {
+        Messaging.publish(subject, "", Headers {}, data)?
+    }
+    fn request(subject: str, headers: Headers, data: [u8], timeout_ms: u64) -> Message fails { Error };
+    /// The shared driver uses the absolute cutoff. Layers implementing only
+    /// millisecond requests get the remaining budget rounded up.
+    fn request_until(subject: str, headers: Headers, data: [u8], _deadline_ns: u64, remaining_ms: u64)
+        -> Message fails { Error } {
+        Messaging.request(subject, headers, data, remaining_ms)?
+    }
+    fn flush(timeout_ms: u64) fails { Error };
+}
+
+pub shareable service Pulls {
+    fn await_connection(deadline_ns: u64) fails { Error };
+    fn fetch(js: JetStream, key: Consumer, options: FetchOptions) -> MessageBatch fails { Error };
+    fn start_pull(js: JetStream, key: Consumer, options: FetchOptions) -> SharedFetch fails { Error };
+    /// A shared driver may replenish count-limited priority pulls in
+    /// place. Other providers can use the two-inbox implementation.
+    fn start_priority(js: JetStream, key: Consumer, options: FetchOptions, _limit: u64) -> SharedFetch fails { Error } {
+        Pulls.start_pull(js, key, options)?
+    }
+    /// Limit how long the caller can wait to start a pull. Accepted
+    /// requests keep their independent delivery deadline. The default
+    /// delegates to the provider's ordinary or priority pull operation.
+    fn start_pull_before(js: JetStream, key: Consumer, options: FetchOptions, priority_limit: Option<u64>,
+                         _submit_by: u64) -> SharedFetch fails { Error } {
+        if priority_limit is .Some(limit) { return Pulls.start_priority(js, key, options, limit)? }
+        Pulls.start_pull(js, key, options)?
+    }
+    fn read_pull(box: DeliveryInbox, deadline_ns: u64) -> Message fails { Error };
+    /// Select the earliest pending delivery when a priority group can
+    /// interleave two pulls. Serial providers can read the first to the end.
+    fn read_pair(first: DeliveryInbox, _second: DeliveryInbox, deadline_ns: u64) -> Message fails { Error } {
+        Pulls.read_pull(first, deadline_ns)?
+    }
+    fn pending_pull(box: DeliveryInbox) -> u64 fails { Error };
+    fn drain_pull(box: DeliveryInbox, second: Option<DeliveryInbox>) fails { Error };
+    fn release_pull(box: DeliveryInbox);
+}
+
+pub shareable service ConnectionInfo {
+    fn snapshot() -> ConnectionState fails { Error };
+}
+
+/// Protocol-specific subscriptions. Unsolicited deliveries stay out of
+/// the ordinary "next available" stream on the same connection.
+pub shareable service Inboxes {
+    /// Test whether the current provider can operate on this inbox.
+    /// Custom detached inboxes are scoped to the application's own layer.
+    fn owns(box: DeliveryInbox) -> bool { box.owner == 0 }
+    fn new_subject() -> str fails { Error };
+    fn gather(subject: str, headers: Headers, data: [u8], limit: u64, deadline_ns: u64) -> DeliveryInbox fails { Error };
+    fn window(base: str, limit: u64) -> DeliveryInbox fails { Error };
+    fn fast_window(base: str, limit: u64) -> DeliveryInbox fails { Error };
+    fn send_on(box: DeliveryInbox, subject: str, reply: str, headers: Headers, data: [u8]) fails { Error };
+    fn send_batch_on(box: DeliveryInbox, move messages: Vec<Message>) fails { Error };
+    fn listen(subject: str, queue: str) -> DeliveryInbox fails { Error };
+    fn push_inbox(subject: str, queue: str, limit: u64) -> DeliveryInbox fails { Error };
+    fn push_stats(box: DeliveryInbox) -> SubscriptionStats fails { Error };
+    fn next_before(box: DeliveryInbox, deadline_ns: u64) -> Message fails { Error };
+    fn next_batch_before(box: DeliveryInbox, limit: u64, deadline_ns: u64) -> Vec<Message> fails { Error };
+    fn drain(box: DeliveryInbox) fails { Error };
+    fn release(box: DeliveryInbox);
+}
+
+pub layer Messaging.Shared(bus: SharedClient): Messaging, Pulls, ConnectionInfo, Inboxes, PushEvents needs { std.sys.Clock } {
+    fn report(sid: u64, error: Error) {
+        let e = error.clone()
+        e.sid = sid
+        // A closing driver may have stopped accepting notifications.
+        if (try call_driver(bus, .ReportError(e), bus.timeout_ms)).is_err() { return }
+    }
+    fn owns(box: DeliveryInbox) -> bool { box.owner == bus.owner.load(.Acquire) && box.owner != 0 }
+    fn new_subject() -> str fails { Error } { bus.inbox()? }
+    fn gather(subject: str, headers: Headers, data: [u8], limit: u64, deadline_ns: u64) -> DeliveryInbox fails { Error } {
+        open_gather(bus, subject, headers, data, limit, deadline_ns)?
+    }
+    fn window(base: str, limit: u64) -> DeliveryInbox fails { Error } {
+        let job = Job.Window { base: base.clone(), limit, deep: false }
+        let .Opened(box) = call_driver(bus, move job, bus.timeout_ms)? else { fail driver_closed() }
+        box.batch_bytes = std.num.min(box.batch_bytes.to_u64(), bus.max_bytes).to_u32()
+        box
+    }
+    fn fast_window(base: str, limit: u64) -> DeliveryInbox fails { Error } {
+        let job = Job.Window { base: base.clone(), limit, deep: true }
+        let .Opened(box) = call_driver(bus, move job, bus.timeout_ms)? else { fail driver_closed() }
+        box.batch_bytes = std.num.min(box.batch_bytes.to_u64(), bus.max_bytes).to_u32()
+        box
+    }
+    fn send_on(box: DeliveryInbox, subject: str, reply: str, headers: Headers, data: [u8]) fails { Error } {
+        let body = std.bytes.Bytes.with_capacity(data.len())
+        body.push_bytes(data)
+        let job = Job.SendOn { box, subject: subject.clone(), reply: reply.clone(), headers: headers.clone(), data: body }
+        send_window(bus, box, move job)?
+    }
+    fn send_batch_on(box: DeliveryInbox, move messages: Vec<Message>) fails { Error } {
+        submit_batch(bus, .Some(box), move messages)?
+    }
+    fn listen(subject: str, queue: str) -> DeliveryInbox fails { Error } {
+        let job = Job.Listen { subject: subject.clone(), queue: queue.clone(), group: .None, limits: .None }
+        let .Opened(box) = call_driver(bus, move job, bus.timeout_ms)? else { fail driver_closed() }
+        box
+    }
+    fn push_inbox(subject: str, queue: str, limit: u64) -> DeliveryInbox fails { Error } {
+        let job = Job.PushInbox { subject: subject.clone(), queue: queue.clone(), limit }
+        let .Opened(box) = call_driver(bus, move job, bus.timeout_ms)? else { fail driver_closed() }
+        box
+    }
+    fn push_stats(box: DeliveryInbox) -> SubscriptionStats fails { Error } {
+        if box.owner != bus.owner.load(.Acquire) { fail invalid("push belongs to another connection") }
+        bus.subscription_stats(box.sid)?
+    }
+    fn next_before(box: DeliveryInbox, deadline_ns: u64) -> Message fails { Error } {
+        receive_inbox(bus, box, deadline_ns)?
+    }
+    fn next_batch_before(box: DeliveryInbox, limit: u64, deadline_ns: u64) -> Vec<Message> fails { Error } {
+        receive_batch(bus, box.sid, limit, .Some(box), deadline_ns)?
+    }
+    fn drain(box: DeliveryInbox) fails { Error } {
+        let _ = call_driver(bus, .DrainInbox { box, second: .None }, bus.timeout_ms)?
+    }
+    fn release(box: DeliveryInbox) { release_inbox(bus, box) }
+    fn snapshot() -> ConnectionState fails { Error } { bus.snapshot()? }
+    fn await_connection(deadline_ns: u64) fails { Error } {
+        let _ = call_before(bus, .AwaitConnection, deadline_ns) catch {
+            e => {
+                if retryable(e) && (bus.is_closed() || bus.failure().is_some()) { fail driver_closed() }
+                fail e
+            },
+        }
+    }
+    fn fetch(js: JetStream, key: Consumer, options: FetchOptions) -> MessageBatch fails { Error } {
+        bus.fetch(js, key, options)?
+    }
+    fn start_pull(js: JetStream, key: Consumer, options: FetchOptions) -> SharedFetch fails { Error } {
+        bus.start_fetch(js, key, options)?
+    }
+    fn start_priority(js: JetStream, key: Consumer, options: FetchOptions, limit: u64) -> SharedFetch fails { Error } {
+        start_shared_fetch(bus, js, key, options, .Some(limit))?
+    }
+    fn start_pull_before(js: JetStream, key: Consumer, options: FetchOptions, priority_limit: Option<u64>,
+                         submit_by: u64) -> SharedFetch fails { Error } {
+        start_shared_fetch(bus, js, key, options, priority_limit, submit_by)?
+    }
+    fn read_pull(box: DeliveryInbox, deadline_ns: u64) -> Message fails { Error } {
+        if deadline_ns > std.sys.Clock.now() { return receive_inbox(bus, box, deadline_ns)? }
+        // Queued messages precede expiry, even if the application was busy.
+        let .Message(m) = call_driver(bus, .PollInbox(box), bus.timeout_ms)? else { fail driver_closed() }
+        m
+    }
+    fn read_pair(first: DeliveryInbox, second: DeliveryInbox, deadline_ns: u64) -> Message fails { Error } {
+        let poll = deadline_ns <= std.sys.Clock.now()
+        let job = Job.ReceivePair { first, second, poll }
+        let end = if poll { deadline_ms(bus.timeout_ms) } else { deadline_ns }
+        let .Message(m) = call_before(bus, move job, end)? else { fail driver_closed() }
+        m
+    }
+    fn drain_pull(box: DeliveryInbox, second: Option<DeliveryInbox>) fails { Error } {
+        let _ = call_driver(bus, .DrainInbox { box, second }, bus.timeout_ms)?
+    }
+    fn pending_pull(box: DeliveryInbox) -> u64 fails { Error } {
+        if box.owner != bus.owner.load(.Acquire) { fail invalid("pull belongs to another connection") }
+        let stat = bus.subscription_stats(box.sid)?
+        if stat.dropped != 0 { fail Error { kind: .SlowConsumer, reason: "pull delivery dropped", sid: box.sid } }
+        stat.queued_data
+    }
+    fn release_pull(box: DeliveryInbox) { release_inbox(bus, box) }
+    fn publish(subject: str, reply: str, headers: Headers, data: [u8]) fails { Error } {
+        bus.publish_headers(subject, reply, headers, data)?
+    }
+    fn post(subject: str, data: [u8]) fails { Error } { bus.post(subject, data)? }
+    fn request(subject: str, headers: Headers, data: [u8], timeout_ms: u64) -> Message fails { Error } {
+        bus.request_headers(subject, headers, data, timeout_ms)?
+    }
+    fn request_until(subject: str, headers: Headers, data: [u8], deadline_ns: u64, _remaining_ms: u64)
+        -> Message fails { Error } {
+        let m = Message.new(subject, data)
+        m.headers = headers.clone()
+        let .Message(reply) = call_before(bus, .Request(m), deadline_ns)? else { fail driver_closed() }
+        reply
+    }
+    fn flush(timeout_ms: u64) fails { Error } { bus.flush_timeout(timeout_ms)? }
+}

@@ -1,0 +1,32 @@
+namespace nats
+
+/// Borrow a combined .creds buffer. Set identity to .Memory and keep the
+/// layer installed across reconnects. Call data.zeroize() after the scope.
+pub layer Signer.Credentials(data: std.bytes.Bytes): Signer needs { Native } {
+    fn sign(identity: Identity, nonce: str) -> UserProof fails { Error } {
+        if !(identity is .Memory) { fail auth_error("expected memory credentials") }
+        let raw = data.view_of()
+        sign_credentials(raw, raw, nonce)?
+    }
+}
+
+/// Borrow separate raw or decorated buffers. An empty JWT selects NKey auth.
+pub layer Signer.Split(jwt: std.bytes.Bytes, seed: std.bytes.Bytes): Signer needs { Native } {
+    fn sign(identity: Identity, nonce: str) -> UserProof fails { Error } {
+        if !(identity is .Memory) { fail auth_error("expected memory credentials") }
+        sign_credentials(jwt.view_of(), seed.view_of(), nonce)?
+    }
+}
+
+pub fn sign_credentials(jwt: [u8], seed: [u8], nonce: str) -> UserProof needs { Native } fails { Error } {
+    if seed.len() > MAX_CREDENTIAL_SIZE || jwt.len() > MAX_CREDENTIAL_SIZE {
+        fail auth_error("credentials too large")
+    }
+    let raw = credential_value(seed, "-----BEGIN USER NKEY SEED-----", "------END USER NKEY SEED------")?
+    let proof = sign_user_seed(raw, nonce)?
+    if jwt.len() != 0 {
+        proof.jwt = user_jwt(jwt)?
+        proof.public_key = ""
+    }
+    proof
+}

@@ -1,0 +1,141 @@
+namespace verify
+
+priv fn prefetch_stream() -> nats.StreamConfig {
+    nats.StreamConfig { name: "THRESHOLD", subjects: ["work"], storage: .Memory }
+}
+
+priv fn prefetch_options() -> nats.ConsumeOptions {
+    nats.ConsumeOptions {
+        fetch: nats.FetchOptions { batch: 4, max_bytes: 65536, wait_ms: 1500 },
+        prefetch_bytes: 65535, stop_after: 9,
+    }
+}
+
+priv fn direct_stream_fetch(js: nats.JetStream, mut c: nats.Client, key: nats.Consumer)
+    needs { nats.Network } fails { nats.Error } {
+    let f = js.start_fetch(mut c, key, nats.FetchOptions { batch: 3, wait_ms: 1500 })?
+    defer nats.release_fetch(mut c, move f)
+    let m = nats.Message.new("old", "stale")
+    expect((try f.next_timeout_into(mut c, mut m, 20)) is .Err(nats.Error { kind: .Timeout, .. }), "expected short wait")?
+    expect(m.subject.is_empty() && m.data.len() == 0 && !f.finished(), "timeout left stale data")?
+    for i in 0..3 {
+        let _ = js.publish(mut c, "work", "$i")?
+        expect(f.next_timeout_into(mut c, mut m, 500)? && !m.acknowledged(), "stale acknowledgment")?
+        expect(m.text()? == "$i", "wrong direct pull")?
+        m.ack(mut c)?
+    }
+    expect(f.received() == 3 && f.bytes() > 3 && f.finished(), "direct fetch progress")?
+    expect(!f.next_into(mut c, mut m)? && m.reply.is_empty() && !m.acknowledged(), "fetch retained data")?
+}
+
+priv fn direct_prefetch(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let _ = js.create_stream(mut c, prefetch_stream())?
+    let key = js.create_consumer(mut c, "THRESHOLD", nats.ConsumerConfig { durable_name: "work" })?.consumer()
+    direct_stream_fetch(js, mut c, key)?
+    for i in 3..20 { let _ = js.publish(mut c, "work", "$i")? }
+    let feed = js.messages(mut c, key, prefetch_options())?
+    defer nats.release_messages(mut c, move feed)
+    let m = nats.Message.empty()
+    for i in 3..12 {
+        expect(feed.next_into(mut c, mut m, 800)? && !m.acknowledged(), "direct prefetch ended early")?
+        expect(m.text()? == "$i", "direct prefetch delivery order")?
+        m.ack(mut c)?
+        if i == 4 { expect(feed.outstanding_pulls() == 2, "missing byte-triggered pull")? }
+    }
+    expect(!feed.next_into(mut c, mut m, 500)? && m.data.len() == 0, "direct overfetch")?
+    expect(js.consumer_info(mut c, key)?.num_pending == 8, "direct stop_after reserved extra messages")?
+    let last = js.start_fetch(mut c, key, nats.FetchOptions { batch: 20, wait_ms: 1000 })?
+    defer nats.release_fetch(mut c, move last)
+    while last.pending(c)? < 8 { expect(nats.poll(mut c, 500)?, "last fetch stalled")? }
+    last.drain(mut c)?
+    let n: u64 = 0
+    while last.next(mut c)? is .Some(msg) { n += 1; msg.ack(mut c)? }
+    expect(n == 8 && last.finished(), "partial pull failed to drain")?
+}
+
+priv fn shared_stream_fetch(js: nats.SharedJetStream, key: nats.Consumer)
+    needs { nats.Messaging, nats.Pulls, std.sys.Clock } fails { nats.Error } {
+    let f = js.start_fetch(key, nats.FetchOptions { batch: 3, wait_ms: 1500, heartbeat_ms: .Some(100) })?
+    defer nats.release_shared_fetch(move f)
+    expect((try f.next_timeout(20)) is .Err(nats.Error { kind: .Timeout, .. }), "expected short shared wait")?
+    for i in 0..3 {
+        let _ = js.publish("work", "$i")?
+        let .Some(m) = f.next_timeout(500)? else { fail invalid("short shared pull") }
+        expect(m.text()? == "$i", "wrong shared pull")?
+        m.ack_shared()?
+    }
+    expect(f.received() == 3 && f.bytes() > 3 && f.finished(), "shared fetch progress")?
+}
+
+priv fn streamed_ordered(js: nats.SharedJetStream, bus: nats.SharedClient)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let opts = nats.ConsumeOptions { fetch: nats.FetchOptions { batch: 4 }, prefetch: 2, stop_after: 17 }
+    let feed = js.ordered_messages("THRESHOLD", nats.OrderedConfig {}, opts)?
+    defer { let _ = nats.release_shared_messages(move feed) }
+    for i in 0..17 {
+        if i == 3 { js.delete_consumer(feed.consumer)? }
+        if i == 11 { bus.force_reconnect(1500)? }
+        let .Some(m) = feed.next(2000)? else { fail invalid("ordered shared prefetch ended early") }
+        expect(m.text()? == "$i", "gap in ordered shared prefetch")?
+        if i == 2 { expect(feed.outstanding_pulls() == 2, "missing count-triggered pull")? }
+    }
+    expect(feed.is_closed() && feed.recoveries == 2, "prefetch did not recover twice")?
+}
+
+priv fn streamed_drain(js: nats.SharedJetStream, key: nats.Consumer)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let opts = nats.ConsumeOptions { fetch: nats.FetchOptions { batch: 4 }, prefetch: 2 }
+    let feed = js.messages(key, opts)?
+    defer { let _ = nats.release_shared_messages(move feed) }
+    let i: u64 = 12
+    for _ in 0..3 {
+        let .Some(m) = feed.next(1000)? else { fail invalid("short prefetch before drain") }
+        expect(m.text()? == "$i", "shared prefetch drain order")?
+        m.ack_shared()?
+        i += 1
+    }
+    // The consumer info API and the delivery queue run independently.
+    // Only messages that have reached this driver are guaranteed to drain.
+    let deadline = std.sys.Clock.now() + 1000000000
+    while feed.pending()? < 5 {
+        if std.sys.Clock.now() > deadline { fail invalid("second pull not delivered") }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    feed.drain()?
+    let count = feed.consume(1000) { m =>
+        expect(m.text()? == "$i", "lost delivery order during drain")?
+        m.ack_shared()?
+        i += 1
+        nats.Flow.Continue
+    }?
+    expect(count == 5 && feed.outstanding_pulls() == 0, "lost pending messages on drain")?
+}
+
+priv fn use_prefetch(js: nats.SharedJetStream, bus: nats.SharedClient)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let _ = js.create_stream(prefetch_stream())?
+    let key = js.create_consumer("THRESHOLD", nats.ConsumerConfig { durable_name: "work" })?.consumer()
+    shared_stream_fetch(js, key)?
+    for i in 3..20 { let _ = js.publish("work", "$i")? }
+    let feed = js.messages(key, prefetch_options())?
+    defer { let _ = nats.release_shared_messages(move feed) }
+    for i in 3..12 {
+        let .Some(m) = feed.next(800)? else { fail invalid("shared prefetch ended early") }
+        expect(m.text()? == "$i", "shared prefetch delivery order")?
+        m.ack_shared()?
+        if i == 4 { expect(feed.outstanding_pulls() == 2, "missing byte-triggered shared pull")? }
+    }
+    expect(feed.next(500)?.is_none(), "shared overfetch")?
+    expect(js.consumer_info(key)?.num_pending == 8, "shared stop_after reserved extra messages")?
+    streamed_drain(js, key)?
+    streamed_ordered(js, bus)?
+    let empty = js.start_fetch(key, nats.FetchOptions { batch: 5 })?
+    defer nats.release_shared_fetch(move empty)
+    empty.drain()?
+    expect(empty.next_timeout(500)?.is_none() && empty.pending()? == 0, "empty shared pull never drained")?
+}
+
+priv fn shared_prefetch(bus: nats.SharedClient) needs { std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } { use_prefetch(nats.SharedJetStream {}, bus)? }
+    expect(bus.snapshot()?.subscriptions == 0, "streaming iterator leaked a subscription")?
+}

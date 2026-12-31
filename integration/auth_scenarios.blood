@@ -1,0 +1,140 @@
+namespace verify
+
+// Applications may keep the callback boundary here and replace the body
+// with a call to a hardware- or service-backed signer.
+priv layer ApplicationSigner: nats.Signer needs { nats.Signing, std.sys.Fs } {
+    fn sign(identity: nats.Identity, nonce: str) -> nats.UserProof fails { nats.Error } {
+        let .External(name) = identity else { fail invalid("expected external identity") }
+        let .Ok(seed) = try std.sys.Fs.read(name) else { fail invalid("fixture file") }
+        defer std.mem.volatile_zero(mut seed)
+        nats.sign_user_seed(seed, nonce)?
+    }
+}
+
+priv fn auth_scenarios(mode: str) needs { nats.Network, std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    let path = std.sys.Env.var("NATS_NKEY") ?? ""
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        randomize: false, max_reconnect: 2, reconnect_wait_ms: 0, reconnect_jitter_ms: 0,
+        identity: .SeedFile(path.clone()),
+    }
+    if mode == "auth-ws" {
+        opts.identity = .None
+        opts.websocket.header_provider = "gateway"
+        provide { ProxyHeaders } {
+            let c = nats.connect_with(opts)?
+            defer nats.close(move c)
+            expect(nats.server_info(c).websocket, "expected WebSocket handshake")?
+        }
+        return
+    }
+    if mode == "auth-memory" || mode == "auth-split" {
+        opts.identity = .Memory
+        auth_buffers(opts, mode == "auth-memory")?
+        return
+    }
+    if mode == "auth-expired" || mode == "auth-expired-ws" {
+        opts.identity = .Login("expired")
+        if mode == "auth-expired-ws" {
+            opts.servers = ["ws://${opts.servers[0]}"]
+            opts.websocket.header_provider = "expired"
+        }
+        provide { std.sys.Clock.Test } {
+            // Rebind the dialer under the same monotonic clock as the handshake.
+            provide { nats.Dialer.Tcp, ExpiredLogin } {
+                let c = nats.connect_with(opts) catch {
+                    nats.Error { kind: .Timeout, .. } => return,
+                    e => fail e,
+                }
+                nats.close(move c)
+                fail invalid("expected a connect timeout after slow login")
+            }
+        }
+    }
+    if mode == "auth-callback" {
+        opts.identity = .Login("service")
+        let first = std.sys.Env.var("NATS_FIRST") ?? ""
+        provide { ApplicationLogin(first) } { auth_roundtrip(opts)? }
+        return
+    }
+    if mode == "auth-token-file" { opts.identity = .TokenFile(path.clone()) }
+    if mode == "auth-external" {
+        opts.identity = .External(path)
+        provide { ApplicationSigner } {
+            let c = nats.connect_with(opts)?
+            defer nats.close(move c)
+            nats.flush(mut c)?
+        }
+        return
+    }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let previous = nats.connected_url(c)
+    std.sys.Fs.rename(std.sys.Env.var("NATS_NEXT_NKEY") ?? "", path)?
+    nats.force_reconnect(mut c, 1500)?
+    expect(previous != nats.connected_url(c), "credentials not reloaded on reconnect")?
+    nats.flush(mut c)?
+}
+
+// Advance the attempt's clock while obtaining the credential. A peer must
+// never receive CONNECT from an attempt whose budget was already exhausted.
+priv layer ExpiredLogin: nats.Login, nats.WebSocketHeaders needs { std.sys.Clock.TestControl } {
+    fn read(_identity: nats.Identity, _url: str) -> nats.LoginValue fails { nats.Error } {
+        std.sys.Clock.Test.advance(std.time.millis(2500))
+        .Token("late-login")
+    }
+    fn get(_provider: str, _server: str) -> nats.Headers fails { nats.Error } {
+        std.sys.Clock.Test.advance(std.time.millis(2500))
+        let headers = nats.Headers {}
+        headers.add("Authorization", "Bearer late-login")?
+        headers
+    }
+}
+
+// Credentials are selected at each handshake, with no URL userinfo exposed.
+priv layer ApplicationLogin(first: str): nats.Login {
+    fn read(identity: nats.Identity, url: str) -> nats.LoginValue fails { nats.Error } {
+        if !(identity is .Login("service")) || url.contains("@") { fail invalid("wrong login selector") }
+        if url == first { return .Token("first-token") }
+        .User { name: "second-user", password: "second-password" }
+    }
+}
+
+priv fn auth_roundtrip(opts: nats.Options) needs { nats.Network } fails { nats.Error } {
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let before = nats.connected_url(c)
+    nats.force_reconnect(mut c, 1500)?
+    if opts.identity is .Login(_) {
+        expect(before != nats.connected_url(c), "external login did not switch brokers")?
+    }
+    nats.flush(mut c)?
+}
+
+priv fn auth_buffers(opts: nats.Options, combined: bool)
+    needs { nats.Network, std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    let input = std.sys.Env.var("NATS_CREDS") ?? ""
+    let data = std.bytes.Bytes.new()
+    defer data.zeroize()
+    if !input.is_empty() { data = std.bytes.Bytes.from_vec(std.sys.Fs.read(input)?) }
+    if combined {
+        provide { nats.Signer.Credentials(data) } { auth_roundtrip(opts)? }
+        return
+    }
+    let path = std.sys.Env.var("NATS_NKEY") ?? ""
+    let seed = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+    defer seed.zeroize()
+    provide { nats.Signer.Split(data, seed) } { auth_roundtrip(opts)? }
+}
+
+priv layer ProxyHeaders: nats.WebSocketHeaders {
+    fn get(provider: str, server: str) -> nats.Headers fails { nats.Error } {
+        if provider != "gateway" || !server.starts_with("ws://") || server.contains("?") {
+            fail invalid("unexpected WebSocket header parameters")
+        }
+        let headers = nats.Headers {}
+        headers.add("Authorization", "Bearer fixture")?
+        headers.add("X-Server", server)?
+        headers
+    }
+}

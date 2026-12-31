@@ -1,0 +1,367 @@
+namespace nats
+
+@derive(Copy, Eq, Show)
+pub enum Status { Connected, Disconnected, Reconnecting, Draining, Closed }
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    Connected, Disconnected, Reconnecting, Reconnected, ReconnectFailed, LameDuck,
+    Discovered, SlowConsumer, ServerError, Draining, Drained, Closed,
+    SubscriptionActive, SubscriptionDraining, SubscriptionClosed,
+}
+
+pub struct Event {
+    kind: EventKind,
+    detail: str = "",
+    sid: u64 = 0,
+    priv cause: Option<ErrorKind> = .None,
+    priv code: u64 = 0,
+    priv err_code: u64 = 0,
+}
+
+/// A snapshot of the error that produced this event, independent of
+/// last_error and subsequent activity on the same connection.
+pub fn Event.error(e: Event) -> Option<Error> {
+    let .Some(kind) = e.cause else { return .None }
+    .Some(Error { kind, reason: e.detail.clone(), sid: e.sid, code: e.code, err_code: e.err_code })
+}
+
+priv fn error_event(kind: EventKind, e: Error) -> Event {
+    Event {
+        kind, detail: e.reason.clone(), sid: e.sid, cause: .Some(e.kind), code: e.code, err_code: e.err_code,
+    }
+}
+
+pub struct Stats {
+    /// Incoming message frames, including replies and internal deliveries.
+    in_msgs: u64 = 0,
+    /// Incoming payload and header bytes.
+    in_bytes: u64 = 0,
+    /// Publications accepted locally, including offline buffering. This is not a receipt.
+    out_msgs: u64 = 0,
+    /// Outgoing payload and header bytes.
+    out_bytes: u64 = 0,
+    /// Successful reconnects.
+    reconnects: u64 = 0,
+    /// Deliveries dropped locally due to queue limits.
+    dropped: u64 = 0,
+    /// Messages currently waiting in subscription queues.
+    pending_msgs: u64 = 0,
+    /// Queued payload and header bytes.
+    pending_bytes: u64 = 0,
+    /// Estimated bytes in subscription queues and unfinished driver fetches.
+    pending_memory: u64 = 0,
+    /// High-water mark of pending_memory for this connection.
+    peak_pending_memory: u64 = 0,
+    /// Portion of pending_memory held in shared batches awaiting reply.
+    fetch_memory: u64 = 0,
+    /// Subset of dropped due to the connection-wide memory budget.
+    memory_drops: u64 = 0,
+    /// Notifications lost to bounded event queues.
+    lost_events: u64 = 0,
+}
+
+/// One owner drives the protocol. Queues are bounded, and a message returned
+/// by next/next_for owns its data independently of the receive buffer.
+pub linear struct Client {
+    priv wire: Wire,
+    priv options: Options,
+    priv servers: Vec<Endpoint>,
+    priv current: Endpoint,
+    priv pool_revision: u64 = 0,
+    priv restoring: bool = false,
+    priv initial_connect: bool = false,
+    priv retry_now: bool = false,
+    priv tx: std.bytes.Bytes,
+    priv pub_header: PublishHeader = PublishHeader {},
+    priv buffered_acks: u64 = 0,
+    priv offline: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv offline_max: u64 = 0,
+    priv offline_headers: bool = false,
+    priv subs: Map<u64, Subscription>,
+    priv outputs: Vec<ChannelTarget> = [],
+    priv consumer_routes: Map<u64, ConsumerRoute> = Map.new(),
+    priv leases: Map<u64, ConsumerLease> = Map.new(),
+    priv callbacks: Map<u64, CallbackPosition> = Map.new(),
+    priv callback_id: u64 = 0,
+    priv sid: u64 = 0,
+    priv has_denials: bool = false,
+    priv mux_denied: bool = false,
+    priv mux_sid: u64 = 0,
+    priv inbox_base: str,
+    priv inbox_id: u64,
+    priv inbox_seq: u64 = 0,
+    priv events: std.VecDeque<Event>,
+    priv listeners: Listeners,
+    priv drains: std.VecDeque<DrainBarrier> = std.VecDeque.new(),
+    priv final_ping: u64 = 0,
+    priv ping_sent: u64 = 0,
+    priv pong_received: u64 = 0,
+    priv next_ping: u64 = 0,
+    priv unanswered_heartbeats: u64 = 0,
+    priv info: ServerInfo,
+    priv status: Status = .Connected,
+    priv stats: Stats = Stats {},
+    priv last_error: Option<Error> = .None,
+}
+
+pub fn server_info(c: Client) -> ServerInfo { c.info.clone() }
+pub fn status(c: Client) -> Status { c.status }
+pub fn stats(c: Client) -> Stats { c.stats.clone() }
+pub fn buffered(c: Client) -> u64 { c.tx.len() + c.offline.len() }
+/// Capacity in bytes of the client's wire, offline, and in-progress frame
+/// buffers. Excludes pending deliveries, returned messages and AWS-LC.
+pub fn buffer_capacity(c: Client) -> u64 {
+    c.tx.cap() + c.offline.cap() + c.pub_header.line.cap() + c.wire.rx.cap() +
+    c.wire.stream.ciphertext.cap() + c.wire.partial.message.data.cap() +
+    c.wire.ws.tx.cap() + c.wire.ws.rx.cap() + c.wire.ws.encoded.cap()
+}
+
+pub fn max_payload(c: Client) -> u64 { std.num.min(c.info.max_payload, c.options.max_payload) }
+pub fn num_subscriptions(c: Client) -> u64 { c.subs.len() }
+pub fn connected_url(c: Client) -> str {
+    if c.initial_connect || c.status == .Closed { return "" }
+    redacted(c.current)
+}
+pub fn last_error(c: Client) -> Option<Error> { c.last_error.clone() }
+pub fn next_event(mut c: Client) -> Option<Event> { c.events.pop_front() }
+
+priv fn event(mut c: Client, move e: Event) {
+    broadcast(c.listeners, e)
+    remember_event(mut c, move e)
+}
+
+priv fn remember_event(mut c: Client, move e: Event) {
+    if c.events.len() == 256 {
+        let _ = c.events.pop_front()
+        c.stats.lost_events += 1
+    }
+    c.events.push_back(move e)
+}
+
+priv fn reset_heartbeat(mut c: Client) needs { std.sys.Clock } {
+    if c.options.ping_interval_ms == 0 { c.next_ping = std.u64.MAX }
+    else { c.next_ping = deadline_ms(c.options.ping_interval_ms) }
+}
+
+priv linear struct Session {
+    wire: Wire,
+    info: ServerInfo,
+}
+
+priv fn establish(ep: Endpoint, o: Options, deadline: u64, mut initial: ServerInfo) -> Session needs { Network } fails { Error } {
+    let until = std.num.min(deadline, deadline_ms(o.connect_timeout_ms))
+    let w = dial(ep, o, until)?
+    errdefer close_wire(move w)
+    ConnectionAttempt.watch(mut w.stream.socket.poller)?
+    w.stream.socket.establishing = true
+    let info = handshake(mut w, ep, o, until, mut initial) catch {
+        e => {
+            if w.stream.tls_state.is_some() && (e.kind == .Disconnected || e.kind == .Tls) {
+                fail tls_error("connection failed after TLS handshake: ${e.reason}")
+            }
+            fail e
+        },
+    }
+    w.stream.socket.establishing = false
+    Session { wire: w, info }
+}
+
+pub fn connect_with(options: Options) -> Client needs { Network } fails { Error } {
+    let listeners = new_listeners()
+    defer release_listeners(move listeners)
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    connect_listening(options, listeners, stop)?
+}
+
+priv fn connect_listening(options: Options, listeners: Listeners, stop: std.sync.WaitFlag)
+    -> Client needs { Network } fails { Error } {
+    initial_connection(options, listeners, stop, false)?
+}
+
+priv fn initial_connection(source: Options, listeners: Listeners, stop: std.sync.WaitFlag, background: bool)
+    -> Client needs { Network } fails { Error } {
+    validate_options(source)?
+    let targets = endpoints(source)?
+    let inbox_base = new_inbox(source.inbox_prefix)?
+    let inbox_id = std.hash.xxh64(inbox_base, 0)
+    let options = source.clone()
+    options.primary = ""
+    options.servers.clear()
+    options.dialer = .Some(policy_for(source, inbox_id))
+    let failure = Error { kind: .Disconnected, reason: "no servers available" }
+    let retries: u64 = 0
+    let initial = ServerInfo { max_payload: options.max_payload, headers: true }
+    loop {
+        let eligible = false
+        let index = 0u64
+        while index < targets.len() {
+            let i = index
+            index += 1
+            if targets[i].exhausted { continue }
+            if stop.is_set() { fail Error { kind: .Closed, reason: "connection attempt stopped" } }
+            if std.tasks.scope_cancelled() { fail caller_cancelled() }
+            let announced = ServerInfo {}
+            let outcome = try establish(targets[i], options, std.u64.MAX, mut announced)
+            match move outcome {
+                .Ok(session) => {
+                    let Session { wire, info } = session
+                    targets[i].did_connect = true
+                    targets[i].error = .None
+                    let current = connected_endpoint(targets[i])
+                    let c = Client {
+                        wire, info, current, servers: targets, options,
+                        tx: std.bytes.Bytes.with_capacity(source.write_buffer),
+                        inbox_base, inbox_id, subs: Map.new(), events: std.VecDeque.new(),
+                        listeners: Listeners { state: listeners.state.share() },
+                    }
+                    reset_heartbeat(mut c)
+                    event(mut c, Event { kind: .Connected })
+                    apply_discovery(mut c, true)
+                    return c
+                },
+                .Err(e) => {
+                    if stop.is_set() { fail driver_closed() }
+                    if !announced.connect_urls.is_empty() && !options.ignore_discovered {
+                        let reporting = targets[i].clone()
+                        let _ = add_peers(mut targets, reporting, announced.connect_urls, false)
+                    }
+                    if announced.max_payload != 0 { initial = announced }
+                    record_attempt(mut targets[i], e, options)
+                    if !targets[i].exhausted { eligible = true }
+                    if options.retry_on_failed_connect {
+                        broadcast(listeners, error_event(.ReconnectFailed, e))
+                    }
+                    // A refused backup address must not obscure the original
+                    // broker's diagnostic or a credential provider failure.
+                    if e.kind != .Disconnected || failure.kind == .Disconnected { failure = e }
+                },
+            }
+        }
+        if !options.retry_on_failed_connect || retries >= options.max_reconnect ||
+           !eligible { break }
+        // endpoints() applies the strongest configured scheme to the whole
+        // pool. Preserve it before the driver accepts replacement addresses,
+        // even if no broker has yet sent INFO or completed a handshake.
+        if requires_tls(targets[0]) { options.tls.enabled = true }
+        if background {
+            initial.websocket = uses_websocket(targets[0])
+            let wire = waiting_wire(options.read_buffer)?
+            return Client {
+                wire, info: initial, current: Endpoint { host: "" },
+                servers: targets, options, initial_connect: true,
+                status: .Disconnected, last_error: .Some(failure),
+                tx: std.bytes.Bytes.with_capacity(source.write_buffer),
+                inbox_base, inbox_id, subs: Map.new(), events: std.VecDeque.new(),
+                listeners: Listeners { state: listeners.state.share() },
+            }
+        }
+        retries += 1
+        retry_pause(reconnect_wait(options), stop)?
+    }
+    fail failure
+}
+
+pub fn connect_url(url: str) -> Client needs { Network } fails { Error } {
+    connect_with(Options { servers: [url.clone()] })?
+}
+
+pub fn connect(addr: std.sys.SocketAddr) -> Client needs { Network } fails { Error } {
+    connect_url(addr.text())?
+}
+
+priv fn disconnect_local(mut c: Client) {
+    if c.status != .Connected { return }
+    c.status = .Disconnected
+    if !c.options.no_callbacks_after_client_close { event(mut c, Event { kind: .Disconnected }) }
+}
+
+/// Close is local and never blocks on a flush. Use drain for a final barrier.
+pub fn close(move c: Client) needs { Network } {
+    disconnect_local(mut c)
+    let silent = c.options.no_callbacks_after_client_close
+    let Client { wire, listeners, outputs, .. } = c
+    std.Vec.drain_with(move outputs) { move target => release_target(move target) }
+    broadcast(listeners, Event { kind: .Closed }, silent)
+    release_listeners(move listeners)
+    close_wire(move wire)
+}
+
+priv fn check_open(c: Client) fails { Error } {
+    if c.status == .Closed { fail Error { kind: .Closed, reason: "connection is closed" } }
+    if c.status != .Connected && c.status != .Draining {
+        fail Error { kind: .Disconnected, reason: "connection is disconnected" }
+    }
+}
+
+priv fn record_failure(mut c: Client, e: Error) {
+    c.last_error = .Some(e.clone())
+    if e.kind == .Server { event(mut c, error_event(.ServerError, e)) }
+    if e.kind == .Permission || e.kind == .MaxSubscriptions {
+        event(mut c, error_event(.ServerError, e))
+    } else if c.status != .Disconnected && c.status != .Closed {
+        c.status = if c.status == .Draining { .Closed } else { .Disconnected }
+        complete_drains(mut c, true)
+        event(mut c, error_event(.Disconnected, e))
+    }
+}
+
+// A single large HPUB or subscription burst can grow the buffer far
+// beyond the configured write threshold. Keep capacity for normal reuse.
+priv fn reset_output(mut c: Client) {
+    c.buffered_acks = 0
+    if c.tx.cap() > 524288 && c.tx.cap() > 4 * c.options.write_buffer {
+        c.tx = std.bytes.Bytes.with_capacity(c.options.write_buffer)
+    } else { c.tx.clear() }
+}
+
+priv fn send_pending_before(mut c: Client, deadline: u64) needs { Network } fails { Error } {
+    send_with_tail(mut c, deadline, "")?
+}
+
+priv fn send_with_tail(mut c: Client, deadline: u64, tail: [u8]) needs { Network } fails { Error } {
+    send_record(mut c, deadline, tail, false)?
+}
+
+priv fn send_record(mut c: Client, deadline: u64, tail: [u8], background: bool) needs { Network } fails { Error } {
+    if c.tx.len() == 0 { return }
+    check_open(c)?
+    let now = std.sys.Clock.now()
+    // No codec or socket state has changed. The caller can still unwind
+    // just its own commands without losing earlier buffered publications.
+    if now >= deadline { fail timed_out() }
+    let write_deadline = deadline_from_ms(now, c.options.write_timeout_ms)
+    let until = std.num.min(deadline, write_deadline)
+    c.wire.stream.socket.may_have_written = false
+    write_record(mut c.wire, c.tx, tail, until) catch {
+        e => {
+            // A zero-byte timeout on plain TCP leaves the entire prefix
+            // intact. TLS and WebSocket encoders can advance before send.
+            let intact = e.kind == .Timeout && !c.wire.stream.socket.may_have_written &&
+                !c.wire.ws.active && c.wire.stream.tls == 0
+            if background {
+                event(mut c, error_event(.ServerError, e))
+                if intact && !c.options.reconnect_on_flusher_error && c.status == .Connected {
+                    c.last_error = .Some(e)
+                    return
+                }
+            } else if intact && deadline <= write_deadline { fail e }
+            // The peer may have seen a partial write. Never replay an
+            // ambiguous publication on a fresh socket.
+            reset_output(mut c)
+            record_failure(mut c, e)
+            fail e
+        },
+    }
+    reset_output(mut c)
+}
+
+pub fn send_pending(mut c: Client) needs { Network } fails { Error } {
+    send_pending_before(mut c, std.u64.MAX)?
+}
+
+pub fn inbox(mut c: Client) -> str {
+    c.inbox_seq += 1
+    "${c.inbox_base}.${c.inbox_seq}"
+}

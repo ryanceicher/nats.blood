@@ -1,0 +1,106 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn test_service_config() -> ServiceConfig {
+    ServiceConfig { name: "test_service", version: "0.1.0" }
+}
+
+priv fn default_endpoint(subject: str) -> EndpointConfig {
+    EndpointConfig { name: "default", subject: subject.clone() }
+}
+
+priv fn check_metadata(data: Option<Map<str, str>>, key: str, expected: str) fails { Error } {
+    let .Some(map) = data else { fail invalid("missing metadata") }
+    check(map.get_view(key) == .Some(expected.clone()), "metadata $key")?
+}
+
+priv fn endpoint_at(info: ServiceInfo, name: str) -> EndpointInfo fails { Error } {
+    for ep in info.endpoints { if ep.name == name { return ep.clone() } }
+    fail invalid("endpoint $name is missing")
+}
+
+// A service handles control requests while waiting for the next application
+// message. Flush first to put the messages in its queue. Timeout is expected
+// only after the control messages have been processed.
+priv fn serve_controls(mut c: Client, mut s: MicroService) needs { Network } fails { Error } {
+    let group = service_anchor(s)?
+    check(group_delivery(mut c, group)?.is_some(), "control subject did not reach service")?
+    let result = try s.next(mut c, 10)
+    match move result {
+        .Ok(req) => { let ServiceRequest { .. } = req; fail invalid("unexpected application message") },
+        .Err(e) => { if e.kind != .Timeout { fail e } },
+    }
+    check(group_delivery(mut c, group)?.is_none(), "unprocessed control message")?
+    flush(mut c)?
+}
+
+priv fn query_service(mut c: Client, mut s: MicroService, subject: str) -> Message
+    needs { Network } fails { Error } {
+    let request = request_async(mut c, subject, Headers {}, "", 1000)?
+    flush(mut c)?
+    serve_controls(mut c, mut s)?
+    finish_request(mut c, request)?
+}
+
+priv fn inspect_control(mut c: Client, mut s: MicroService, verb: ServiceVerb) -> Message
+    needs { Network } fails { Error } {
+    let subject = control_subject(verb, s.identity().name, s.id)?
+    query_service(mut c, mut s, subject)?
+}
+
+priv fn serve_reply(mut c: Client, mut s: MicroService, subject: str, request_data: str,
+                    answer: ServiceReply) -> Message needs { Network } fails { Error } {
+    let request = request_async(mut c, subject, Headers {}, request_data, 1000)?
+    let req = s.next(mut c, 1000)?
+    let matches = req.message.subject == subject && std.bytes.eq(req.message.data.view_of(), request_data)
+    s.respond(mut c, move req, answer)?
+    check(matches, "delivery to $subject")?
+    finish_request(mut c, request)?
+}
+
+priv layer TestEcho: EndpointHandler {
+    fn handle(req: ServiceRequest) -> ServiceReply fails { Error } {
+        ServiceReply.new(req.message.data.view_of())
+    }
+}
+
+priv struct HookRecord {
+    subjects: Vec<str> = [],
+    failures: Vec<Error> = [],
+    stopped: Vec<str> = [],
+    queries: u64 = 0,
+}
+
+priv layer TestHooks(log: std.sync.Mutex<HookRecord>): ServiceHooks {
+    fn stats_data(_s: MicroService, _endpoint: EndpointStats) -> Option<std.json.Value> {
+        log.with { mut state => state.queries += 1 }
+        .None
+    }
+    fn failed(_s: MicroService, subject: str, e: Error) {
+        log.with { mut state =>
+            state.subjects.push(subject.clone())
+            state.failures.push(e.clone())
+        }
+    }
+    fn stopped(s: MicroService) {
+        log.with { mut state => state.stopped.push(s.id.clone()) }
+    }
+}
+
+priv fn stopped_count(log: std.sync.Mutex<HookRecord>) -> u64 {
+    log.with { mut state => state.stopped.len() }
+}
+
+priv fn failed_count(log: std.sync.Mutex<HookRecord>) -> u64 {
+    log.with { mut state => state.failures.len() }
+}
+
+priv fn check_bad_config(mut c: Client, cfg: ServiceConfig) needs { Network } fails { Error } {
+    let before = c.subs.len()
+    let r = try add_service(mut c, cfg)
+    match move r {
+        .Ok(s) => { release_service(mut c, move s); fail invalid("invalid service config accepted") },
+        .Err(e) => check(e.kind == .Invalid, "expected validation error")?,
+    }
+    check(c.subs.len() == before, "routes left behind after validation error")?
+}

@@ -1,0 +1,126 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+@derive(std.Json)
+priv struct CompatObjectStep {
+    bucket: str,
+    object: str,
+    link_name: str = "",
+    url: str = "",
+    config: Option<ObjectMeta> = .None,
+}
+
+@derive(std.Json)
+priv struct CompatBucket {
+    config: ObjectStoreConfig,
+}
+
+// The compatibility upload step uses an HTTP GET. The test peer serves
+// exactly one fixed-length payload on a fresh loopback listener. Never
+// follow a URL supplied by any other sender.
+priv fn compat_http(url: str) -> std.bytes.Bytes needs { Network, std.sys.Env } fails { Error } {
+    let prefix = "http://127.0.0.1:"
+    let path = "/payload"
+    check(url == setting("PORT_PAYLOAD_URL")? && url.starts_with(prefix) && url.ends_with(path), "unexpected HTTP URL")?
+    let port = parse_port(url[prefix.len()..url.len() - path.len()])?
+    let deadline = deadline_ms(10000)
+    let w = dial(Endpoint { host: "127.0.0.1", port }, Options {}, deadline)?
+    defer close_wire(move w)
+    let req = std.bytes.Bytes.new()
+    req.push_str("GET /payload HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    write_wire(mut w, req, deadline)?
+    let offset = loop {
+        read_wire(mut w, deadline)?
+        let n = w.rx.len()
+        let end = std.bytes.find(w.rx.view_of(), 0, n, "\r\n\r\n")
+        check(end < 16384, "HTTP response header limit")?
+        if end < n { break end + 4 }
+    }
+    let field = "\r\nContent-Length: "
+    let start = std.bytes.find(w.rx.view_of(), 0, offset, field)
+    check(start + field.len() < offset && std.bytes.find(w.rx.view_of(), 0, offset, "HTTP/1.1 200 ") == 0,
+          "expected HTTP 200 with a content length")?
+    let first = start + field.len()
+    let last = std.bytes.find(w.rx.view_of(), first, offset, "\r\n")
+    let length = decimal(w.rx.view_range(first, last))?
+    check(length <= 1048576, "HTTP fixture body limit")?
+    while w.rx.len() < offset + length { read_wire(mut w, deadline)? }
+    let result = std.bytes.Bytes.new()
+    result.push_bytes(w.rx.view_range(offset, offset + length))
+    result
+}
+
+priv fn compat_verdict(mut c: Client, sid: u64) needs { Network } fails { Error } {
+    let step = next_for(mut c, sid, 5000)?
+    check(!step.subject.contains("fail") && step.subject.ends_with(".pass"), "controller - ${step.subject}")?
+}
+
+priv fn compat_digest(mut c: Client, store: ObjectStore, updates_only: bool)
+    -> str needs { Network } fails { Error } {
+    let w = store.watch(mut c, WatchOptions { updates_only })?
+    defer release_object_watcher(mut c, move w)
+    let response = ""
+    if !updates_only {
+        let .Entry(first) = w.next(mut c, 30000)? else { fail invalid("missing watched snapshot") }
+        response.push("${first.digest},")
+        check(w.next(mut c, 30000)? is .Ready, "watch snapshot did not finish")?
+    }
+    let .Entry(latest) = w.next(mut c, 30000)? else { fail invalid("missing watched update") }
+    response.push(latest.digest)
+    response
+}
+
+priv fn compat_object_command(mut c: Client, msg: Message, which: str) needs { TestHost } fails { Error } {
+    let js = JetStream {}
+    if which == "default-bucket" || which == "custom-bucket" {
+        let cfg = if which == "default-bucket" { ObjectStoreConfig { bucket: "test" } }
+                  else { msg.decode_json<CompatBucket>()?.config }
+        let _ = js.create_object_store(mut c, cfg)?
+        respond(mut c, msg, "")?
+        return
+    }
+    let command = msg.decode_json<CompatObjectStep>()?
+    let store = js.object_store(mut c, command.bucket)?
+    if which == "get-object" || which == "get-link" {
+        let data = read_object(mut c, store, command.object)?
+        let hash = std.crypto.Sha256.new()
+        hash.update(data.view_of())
+        respond(mut c, msg, hash.finish())?
+    } else if which == "watch" || which == "watch-updates" {
+        let response = compat_digest(mut c, store, which == "watch-updates")?
+        respond(mut c, msg, response)?
+    } else if which == "put-link" {
+        let source = store.info(mut c, command.object)?
+        let _ = store.add_link(mut c, command.link_name, source)?
+        respond(mut c, msg, "")?
+    } else {
+        let .Some(meta) = command.config else { fail invalid("expected metadata") }
+        if which == "put-object" {
+            let payload = compat_http(command.url)?
+            let _ = store.put(mut c, meta, payload.view_of())?
+        } else {
+            check(which == "update-metadata", "unrecognized command")?
+            let _ = store.update_meta(mut c, command.object, meta)?
+        }
+        respond(mut c, msg, "")?
+    }
+}
+
+// @go test/compat.TestCompatibilityObjectStoreDefaultBucket compat-default-bucket
+// @go test/compat.TestCompatibilityObjectStoreCustomBucket compat-custom-bucket
+// @go test/compat.TestCompatibilityObjectStoreGetObject compat-get-object
+// @go test/compat.TestCompatibilityObjectStorePutObject compat-put-object
+// @go test/compat.TestCompatibilityObjectStoreUpdateMetadata compat-update-metadata
+// @go test/compat.TestCompatibilityObjectStoreWatch compat-watch
+// @go test/compat.TestCompatibilityObjectStoreWatchUpdates compat-watch-updates
+// @go test/compat.TestCompatibilityObjectStoreGetLink compat-get-link
+// @go test/compat.TestCompatibilityObjectStorePutLink compat-put-link
+priv fn compat_object() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let which = setting("PORT_SCENARIO")?
+    let sid = subscribe(mut c, "tests.object-store.$which.>")?
+    let msg = next_for(mut c, sid, 10000)?
+    compat_object_command(mut c, msg, which)?
+    compat_verdict(mut c, sid)?
+}

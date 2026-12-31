@@ -1,0 +1,17 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Reference bytes are generated offline by the pinned Go encoders. The
+// client never reads them. They serve only as independent wire assertions.
+priv fn go_sample(name: str) -> Vec<u8> needs { std.sys.Env } fails { Error } {
+    let encoded = setting("PORT_VECTOR_$name")?
+    std.enc.base64_decode_vec(encoded, .Standard) catch { _ => fail invalid("bad vector $name") }
+}
+
+priv fn ordered_keys(items: [str]) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in items { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+

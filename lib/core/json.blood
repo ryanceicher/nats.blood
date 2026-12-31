@@ -1,0 +1,89 @@
+namespace nats
+
+/// Encode directly into an owned payload, including for asynchronous sends.
+pub fn json_bytes<T: std.Json>(value: T) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    w.value(value)
+    w.finish_bytes()
+}
+
+/// Decode one complete JSON value. Application payload errors are distinct
+/// from wire protocol errors and leave the connection available for use.
+pub fn decode_json<T: std.Json>(data: [u8]) -> T fails { Error } {
+    std.json.decode_bytes<T>(data) catch {
+        e => fail Error { kind: .Decode, reason: e.format() },
+    }
+}
+
+pub fn Message.json<T: std.Json>(subject: str, value: T) -> Message {
+    Message { subject: subject.clone(), data: json_bytes(value) }
+}
+
+pub fn Message.decode_json<T: std.Json>(m: Message) -> T fails { Error } { nats.decode_json<T>(m.data.view_of())? }
+
+pub fn publish_json<T: std.Json>(mut c: Client, subject: str, value: T) needs { Network } fails { Error } {
+    publish(mut c, subject, json_bytes(value).view_of())?
+}
+
+pub fn respond_json<T: std.Json>(mut c: Client, request_msg: Message, value: T) needs { Network } fails { Error } {
+    respond(mut c, request_msg, json_bytes(value).view_of())?
+}
+
+priv fn json_response<R: std.Json>(m: Message) -> R fails { Error } {
+    if m.service_error() is .Some(e) {
+        let code = std.num.parse_u64(e.code) ?? 0
+        fail Error { kind: .Service, reason: "${e.code} ${e.description}", code }
+    }
+    if m.headers.status >= 300 { fail failure_status(m.headers) }
+    m.decode_json<R>()?
+}
+
+pub fn request_json<T: std.Json, R: std.Json>(mut c: Client, subject: str, value: T, timeout_ms: u64)
+    -> R needs { Network } fails { Error } {
+    let m = request(mut c, subject, json_bytes(value).view_of(), timeout_ms)?
+    json_response<R>(m)?
+}
+
+pub fn SharedClient.publish_json<T: std.Json>(bus: SharedClient, subject: str, value: T)
+    needs { std.sys.Clock } fails { Error } {
+    bus.publish_msg(Message.json(subject, value))?
+}
+
+pub fn SharedClient.respond_json<T: std.Json>(bus: SharedClient, req: Message, value: T)
+    needs { std.sys.Clock } fails { Error } {
+    bus.respond_msg(req, Message.json("", value))?
+}
+
+pub fn SharedClient.request_json<T: std.Json, R: std.Json>(bus: SharedClient, subject: str, value: T, timeout_ms: u64)
+    -> R needs { std.sys.Clock } fails { Error } {
+    let m = bus.request_msg(Message.json(subject, value), timeout_ms)?
+    json_response<R>(m)?
+}
+
+/// Share one monotonic deadline across a sequence of JSON requests.
+pub fn SharedClient.request_json_with_context<T: std.Json, R: std.Json>(bus: SharedClient, ctx: Option<RequestContext>,
+        subject: str, value: T) -> R needs { std.sys.Clock } fails { Error } {
+    if ctx.is_none() { fail invalid("invalid context") }
+    let job = Job.Request(Message.json(subject, value))
+    let .Message(msg) = call_with_context(bus, ctx, move job, false)? else { fail driver_closed() }
+    json_response<R>(msg)?
+}
+
+/// JSON request using the caller's Messaging layer. Choose the layer at
+/// the application boundary and keep the client out of business logic.
+pub fn call_json<T: std.Json, R: std.Json>(subject: str, value: T, timeout_ms: u64)
+    -> R needs { Messaging } fails { Error } {
+    let m = Messaging.request(subject, Headers {}, json_bytes(value).view_of(), timeout_ms)?
+    json_response<R>(m)?
+}
+
+test "application JSON requires a single value and respects service errors" {
+    let m = Message.json("a", 300u64)
+    assert m.decode_json<u64>()? == 300
+    assert (try m.decode_json<bool>()) is .Err(Error { kind: .Decode, .. })
+    assert (try decode_json<u64>("1 2")) is .Err(Error { kind: .Decode, .. })
+    assert (try decode_json<str>([255u8])) is .Err(Error { kind: .Decode, .. })
+    m.headers.set("Nats-Service-Error", "request rejected")?
+    m.headers.set("Nats-Service-Error-Code", "422")?
+    assert (try json_response<u64>(m)) is .Err(Error { kind: .Service, code: 422, .. })
+}

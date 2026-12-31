@@ -1,0 +1,123 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_async_target(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let _ = SharedJetStream {}.create_stream(StreamConfig { name: "TEST" })?
+    }
+}
+
+priv fn legacy_oob_publish(bus: SharedClient, custom: bool) needs { TestHost } fails { Error } {
+    // Match the legacy defaults for handling a publication with no interest.
+    let js = JetStream.legacy()
+    js.timeout_ms = 10000
+    let q = js.publish_queue()?
+    defer release_publish_queue(move q)
+    let body = if custom { "Hello JS with Custom Inbox" } else { "Hello JS" }
+    let log = with_observer(bus, q, false) { try {
+        let f = q.publish("foo", body)?
+        defer release_pub_ack(move f)
+        let r = f.wait(1000)?
+        want_error(r.result, .NoResponders)?
+        let .Some(m) = r.message() else { fail invalid("missing rejected message") }
+        check(m.subject == "foo" && m.text()? == body, "original rejected message")?
+        if !custom {
+            legacy_async_target(bus)?
+            let ok = q.publish("TEST", "Hello JS ASYNC PUB")?
+            defer release_pub_ack(move ok)
+            let ack = ok.wait_ack(1000)?
+            check(ack.stream == "TEST" && ack.seq == 1, "async success ack")?
+            let bad = q.publish("bar", "Hello JS ASYNC PUB")?
+            defer release_pub_ack(move bad)
+            want_error(try bad.wait_ack(1000), .NoResponders)?
+        }
+        q.drain(1000)?
+    } }?
+    if !custom {
+        check(log.len() == 3, "async observer count")?
+        let .Some(m) = log[2].original else { fail invalid("missing original message in callback") }
+        check(m.subject == "bar" && m.text()? == "Hello JS ASYNC PUB", "handler original message")?
+        want_error(log[2].value, .NoResponders)?
+    }
+}
+
+priv fn legacy_async_window(mut c: Client, n: u64) needs { Network } fails { Error } {
+    let js = JetStream.legacy()
+    js.max_pending = 10
+    let pub = js.publisher(mut c)?
+    defer release_publisher(mut c, move pub)
+    let resolved = 0u64
+    for _ in 0..n {
+        let _ = pub.publish_wait(mut c, "bar", "Hello JS ASYNC PUB", PublishOptions {}, 5000) { move previous =>
+            want_error(previous.result, .NoResponders)?
+            resolved += 1
+        }?
+        check(pub.pending() <= 10, "max async pending exceeded")?
+    }
+    let end = deadline_ms(5000)
+    pub.complete_with(mut c) { move result =>
+        want_error(result.result, .NoResponders)?
+        resolved += 1
+    }?
+    check(std.sys.Clock.now() < end && resolved == n && pub.pending() == 0, "$resolved of $n resolved")?
+}
+
+priv fn legacy_stall_error(mut c: Client) needs { Network } fails { Error } {
+    let js = JetStream.legacy()
+    js.max_pending = 10
+    let p = js.publisher(mut c)?
+    defer release_publisher(mut c, move p)
+    let result = try p.publish_wait(mut c, "foo", "Bad", PublishOptions {}, 0) { move _ => () }
+    let .Err(e) = result else { fail invalid("accepted a zero stall duration") }
+    check(e.reason == "stall wait should be more than 0", "unexpected stall diagnostic - ${e.reason}")?
+    let bad = Message.new("foo", "Bad")
+    let zero = PublishParameters { stall_ms: .Some(0) }
+    let invalid_wait = try p.publish_msg_with(mut c, mut bad, zero) { move _ => () }
+    let .Err(z) = invalid_wait else { fail invalid("zero stall option accepted") }
+    check(z == e, "inconsistent zero stall wait")?
+    let sync = PublishParameters { stall_ms: .Some(200) }
+    let other = Message.new("foo", "Also bad")
+    let .Err(s) = try js.publish_msg_with(mut c, mut other, sync) else { fail invalid("sync stall accepted") }
+    check(s == invalid("stall wait cannot be set to sync publish"), s.reason)?
+}
+
+// @go test/js.TestJetStreamPublishAsync reject-js
+priv fn legacy_publish_async() needs { TestHost } fails { Error } {
+    let o = opts()?
+    let issues = ""
+    let regular = try with_shared(o, SharedOptions {}) { bus => legacy_oob_publish(bus, false)? }
+    test_issues(mut issues, "futures", regular)
+    let c = connect_with(o)?
+    defer close(move c)
+    for n in [100u64, 500] { test_issues(mut issues, "max pending ($n)", try legacy_async_window(mut c, n)) }
+    test_issues(mut issues, "stall", try legacy_stall_error(mut c))
+    test_issues(mut issues, "sync", try type_rejected("sync_stall", "argument_arity_mismatch"))
+    o.inbox_prefix = "_BOX"
+    let custom = try with_shared(o, SharedOptions {}) { bus => legacy_oob_publish(bus, true)? }
+    test_issues(mut issues, "custom prefix", custom)
+    check(issues.is_empty(), issues)?
+}
+
+// @go test/js.TestJetStreamPublishAsyncPerf js
+priv fn legacy_async_perf() needs { TestHost } fails { Error } {
+    if std.sys.Env.var("BLOOD_CONFORMANCE_STRESS") != .Some("1") {
+        return port_skip("Upstream calls SkipNow. Use --stress for one million async JetStream publications.")?
+    }
+    let c = open_test()?
+    defer close(move c)
+    let data = random_blob(64)?
+    let js = JetStream { max_pending: 256 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "B" })?
+    let p = js.publisher(mut c)?
+    defer release_publisher(mut c, move p)
+    let total = 0u64
+    for _ in 0..1000000 {
+        let _ = p.publish_wait(mut c, "B", data.view_of(), PublishOptions {}, 5000) { move r =>
+            let _ = r.ack()?
+            total += 1
+        }?
+    }
+    let deadline = deadline_ms(5000)
+    p.complete_with(mut c) { move r => let _ = r.ack()?; total += 1 }?
+    check(std.sys.Clock.now() < deadline && total == 1000000, "received $total of 1000000 acknowledgments")?
+}

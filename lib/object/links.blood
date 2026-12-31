@@ -1,0 +1,29 @@
+namespace nats
+
+/// A resolved object reference, or a bucket reference for directory links.
+/// Accept borrowed optional handles so a failed lookup cannot accidentally
+/// create an empty link.
+pub trait ObjectLinkTarget {
+    fn reference(target: Option<view Self>) -> ObjectLink fails { Error };
+}
+
+impl ObjectLinkTarget for ObjectInfo {
+    fn reference(target: Option<view Self>) -> ObjectLink fails { Error } {
+        let .Some(info) = target else { fail invalid("object required") }
+        object_link(info)?
+    }
+}
+
+impl ObjectLinkTarget for ObjectStore {
+    fn reference(target: Option<view Self>) -> ObjectLink fails { Error } {
+        let .Some(store) = target else { fail invalid("bucket required") }
+        ObjectLink { bucket: store.bucket.clone() }
+    }
+}
+
+pub fn ObjectStore.link<T: ObjectLinkTarget>(store: ObjectStore, mut c: Client, name: str, target: Option<view T>)
+    -> ObjectInfo needs { Network } fails { Error } {
+    let reference = ObjectLinkTarget.reference(target)?
+    check_bucket(reference.bucket)?
+    write_link(store, mut c, name, move reference)?
+}

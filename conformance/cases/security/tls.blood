@@ -1,0 +1,263 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn tls_opts() -> Options needs { std.sys.Env } fails { Error } {
+    let o = quick_options()?
+    o.tls.ca_file = "ca.crt"
+    o
+}
+
+priv fn login_url(addr: str, scheme: str) -> str { "$scheme://derek:porkchop@$addr/" }
+
+priv fn verified(c: Client) fails { Error } {
+    let .Some(s) = tls_state(c) else { fail invalid("missing TLS connection state") }
+    check(s.version.starts_with("TLSv1.") && !s.cipher.is_empty() && s.peer_sha256.len() == 64, "TLS did not complete")?
+}
+
+priv fn tls_echo(o: Options, data: str) needs { Network } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    verified(c)?
+    let sid = subscribe(mut c, "foo")?
+    publish(mut c, "foo", data)?
+    flush(mut c)?
+    let received = listen(mut c, sid, 2000) { _conn, m =>
+        check(m.subject == "foo" && m.text()? == data, "TLS callback payload")?
+        .Stop
+    }?
+    check(received == 1, "missing TLS callback")?
+}
+
+// @go nats.TestMakeTLSConnUsesPreservedTLSName wire.sni
+priv fn sni_from_parent() needs { TestHost } fails { Error } {
+    let o = tls_opts()?
+    for preserved in [true, false] {
+        let ep = parse_url("tls://${o.servers[0]}")?
+        if preserved { ep.tls_name = "localhost" }
+        let w = dial(ep, o, deadline_ms(2000))?
+        defer close_wire(move w)
+        let hello = try enable_tls(mut w, ep, o.tls, deadline_ms(2000))
+        if preserved { check(joined(move hello)?.starts_with("TLS"), "missing TLS handshake")? }
+        else { want_error(hello, .Tls)? }
+        row_ok(if preserved { 0 } else { 1 })
+    }
+}
+
+// @go test/conn.TestServerSecureConnections reject-secure-login
+priv fn secure_connections() needs { TestHost } fails { Error } {
+    let o = tls_opts()?
+    let url = login_url(setting("NATS_ADDR")?, "nats")
+    o.servers = [url.clone()]
+    o.apply([.Some(.Secure([]))])?
+    tls_echo(o, "Hello World")?
+    o.tls.enabled = false
+    connect_ok(o)?
+    let plain = tls_opts()?
+    plain.servers = [setting("PORT_PLAIN")?]
+    plain.tls.enabled = true
+    check(connect_failure(plain)?.kind == .Tls, "accepted plaintext")?
+    o.tls.enabled = true
+    o.tls.server_name = "localhost"
+    connect_ok(o)?
+    type_rejected("two_tls_configs", "type_mismatch")?
+    let tls1 = o.tls.clone()
+    let tls2 = o.tls.clone()
+    tls2.server_name = "OtherHostName"
+    o.apply([.Some(.Secure([tls1.clone()]))])?
+    want_error(try o.apply([.Some(.ReconnectBuffer(1)), .Some(.Secure([tls1, tls2]))]), .Invalid)?
+    check(o.reconnect_buffer != 1 && o.tls.server_name == "localhost", "conflicting settings partially applied")?
+    o.tls.server_name = "OtherHostName"
+    check(connect_failure(o)?.kind == .Tls, "accepted wrong DNS identity")?
+}
+
+// @go test/conn.TestServerTLSHintConnections secure-login
+priv fn tls_scheme() needs { TestHost } fails { Error } {
+    let o = tls_opts()?
+    o.servers = [login_url(o.servers[0], "tls")]
+    o.tls.ca_file = "stranger/ca.crt"
+    check(connect_failure(o)?.kind == .Tls, "accepted unrelated CA")?
+    o.tls.ca_file = "ca.crt"
+    connect_ok(o)?
+}
+
+// @go test/conn.TestClientCertificate secure-mtls
+priv fn mutual_auth_files() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.tls.enabled = true
+    check(connect_failure(o)?.kind == .Tls, "empty trust config accepted")?
+    o.tls = TlsOptions { cert_file: "", key_file: "" }
+    let _ = connect_failure(o)?
+    o.tls.cert_file = "client.crt"
+    o.tls.key_file = "ca.crt"
+    check(connect_failure(o)?.kind == .Tls, "accepted certificate as key")?
+    o.tls.key_file = "client.key"
+    check(connect_failure(o)?.kind == .Tls, "missing CA")?
+    o.tls.ca_file = "ca.crt"
+    tls_echo(o, "Hello!")?
+}
+
+priv layer PortCertificate: TlsCredentials needs { std.sys.Fs } {
+    fn load(t: TlsOptions, _host: str, mut output: TlsMaterial) fails { Error } {
+        if t.credentials != "leaf" { append_roots("ca.crt", mut output.roots)? }
+        if t.credentials != "roots" {
+            append_pem("client.crt", mut output.chain, MAX_CHAIN)?
+            append_pem("client.key", mut output.key, MAX_KEY)?
+        }
+    }
+}
+
+// @go test/conn.TestClientTLSConfig secure-mtls
+priv fn mutual_auth_callbacks() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.tls.enabled = true
+    let _ = connect_failure(o)?
+    o.tls.credentials = "none"
+    // A provider is required when a named identity is configured.
+    let missing = connect_failure(o)?
+    check(missing.kind == .Tls && missing.reason.contains("TlsCredentials"), "missing TLS provider")?
+    provide { PortCertificate } {
+        o.tls.credentials = "leaf"
+        let verify = connect_failure(o)?
+        check(verify.kind == .Tls && verify.reason.contains("verification"), "untrusted server certificate")?
+        o.tls.credentials = "roots"
+        let cert = connect_failure(o)?
+        o.tls.credentials = "both"
+        tls_echo(o, "Hello!")?
+        let msg = cert.reason
+        check(msg.contains("bad certificate") || msg.contains("certificate required") ||
+              msg.contains("connection reset by peer") || msg.contains("after TLS handshake"),
+              "missing client certificate diagnostic - $msg")?
+    }
+}
+
+// @go test/conn.TestClientCertificateReloadOnServerRestart secure-rotate
+priv fn rotate_client_cert() needs { TestHost } fails { Error } {
+    let o = tls_opts()?
+    o.reconnect_wait_ms = 100
+    o.max_reconnect = std.u64.MAX
+    o.tls.cert_file = "active.crt"
+    o.tls.key_file = "active.key"
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("untrusted")?
+        control("restart 0")?
+        let _ = await_kind(events, .Disconnected, 2000)?
+        let end = deadline_ms(3000)
+        loop {
+            let e = await_kind(events, .ReconnectFailed, remaining_ms(end)?)?
+            if e.cause == .Some(.Tls) { break }
+            check(e.cause == .Some(.Disconnected), "expected TLS rejection")?
+        }
+        control("trusted")?
+        check((try await_kind(events, .Reconnected, 3000)).is_ok(), "no retry after restoring client certificate")?
+        let sid = bus.subscribe("foo")?
+        bus.publish("foo", "Hello!")?
+        check(bus.next_for(sid, 1000)?.text()? == "Hello!", "reloaded certificate")?
+    }?
+}
+
+// @go test/conn.TestTLSDontSkipVerify secure-dns The explicit insecure bypass is unavailable. Verify with a name override and a DNS URL.
+priv fn require_verified_name() needs { TestHost } fails { Error } {
+    let o = tls_opts()?
+    let ep = parse_url(o.servers[0])?
+    o.servers = [login_url(o.servers[0], "nats")]
+    let e = connect_failure(o)?
+    check(e.kind == .Tls && std.text.ascii_lower_str(e.reason).contains("ip address"), "expected IP SAN error - ${e.reason}")?
+    o.tls.server_name = "localhost"
+    tls_echo(o, "verified by name")?
+    o.tls.server_name = ""
+    check(connect_failure(o)?.kind == .Tls, "an earlier override disabled IP verification")?
+    o.servers = [login_url("localhost:${ep.port}", "nats")]
+    tls_echo(o, "DNS URL")?
+}
+
+// @go test/conn.TestTLSHandshakeFirst secure-first
+priv fn handshake_first() needs { TestHost } fails { Error } {
+    let o = tls_opts()?
+    o.tls.handshake_first = true
+    o.servers = [login_url(o.servers[0], "tls")]
+    let err = connect_failure(o)?
+    check(err.kind == .Tls, "expected failure against INFO-first server - ${err.reason}")?
+    o.servers = [login_url(setting("PORT_FIRST")?, "tls")]
+    let c = connect_with(o)?
+    defer close(move c)
+    verified(c)?
+}
+
+// @go test/conn.TestTLSHandshakeFirstMTLSReject secure-reject
+priv fn handshake_first_mtls_rejection() needs { TestHost } fails { Error } {
+    let o = tls_opts()?
+    o.tls.handshake_first = true
+    o.tls.cert_file = "stranger/client.crt"
+    o.tls.key_file = "stranger/client.key"
+    let e = connect_failure(o)?
+    check(e.kind == .Tls && e.reason.contains("TLS") && !e.reason.contains("EOF"), "expected TLS alert, got ${e.reason}")?
+}
+
+// @go test/conn.TestTLSHandshakeFirstEOFAfterHandshake wire.tls-eof-first
+// @go test/conn.TestTLSEOFAfterHandshakeNonTLSFirst wire.tls-eof
+// @go test/conn.TestTLSEOFAfterHandshakeBrokenPipe wire.tls-rst
+priv fn abrupt_tls_close() needs { TestHost } fails { Error } {
+    let o = tls_opts()?
+    o.tls.handshake_first = port_id().contains("HandshakeFirst")
+    let e = connect_failure(o)?
+    check(e.kind == .Tls, "lost TLS context on close - ${e.kind} ${e.reason}")?
+    if o.tls.handshake_first {
+        check(e.reason.contains("EOF") || e.reason.contains("closed"), "underlying EOF not preserved")?
+    }
+}
+
+// @go test/conn.TestRetryOnFailedConnectWithTLSError secure-short
+priv fn short_tls_timeout() needs { TestHost } fails { Error } {
+    let o = tls_opts()?
+    o.retry_on_failed_connect = true
+    o.max_reconnect = std.u64.MAX
+    o.reconnect_wait_ms = 15
+    let bus = SharedClient.new(16, 1500)?
+    defer release_shared(move bus)
+    let events = bus.watch_events(EventFilter { kinds: [.Connected] })?
+    defer release_listener(move events)
+    scope {
+        let worker = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move worker) }
+        wait_ms(100)?
+        check(events.pending() == 0, "initial 100us TLS timeout did not fire")?
+        control("relax")?
+        check((try await_kind(events, .Connected, 1000)).is_ok(), "no successful retry after extending handshake timeout")?
+    }
+}
+
+priv layer FailOneVerification(n: std.sync.Atomic<u64>): TlsCredentials needs { std.sys.Fs } {
+    fn load(_opts: TlsOptions, _name: str, mut output: TlsMaterial) fails { Error } {
+        let reject = n.fetch_add(1, .AcqRel) == 1
+        append_roots(if reject { "stranger/ca.crt" } else { "ca.crt" }, mut output.roots)?
+    }
+}
+
+priv fn one_bad_root(o: Options, n: std.sync.Atomic<u64>) needs { TestHost } fails { Error } {
+    provide { FailOneVerification(n) } {
+        with_test_driver(o) { bus =>
+            let events = bus.watch_events(EventFilter {})?
+            defer release_listener(move events)
+            let attempt = try bus.force_reconnect(2000)
+            let err = await_kind(events, .ReconnectFailed, 2000)?
+            let _ = bus.status()
+            check(err.cause == .Some(.Tls), "wrong verification callback")?
+            check(attempt.is_ok() && (try await_kind(events, .Reconnected, 5000)).is_ok(),
+                  "server trust restored but verification error ended reconnect")?
+            check(n.load(.Acquire) >= 3, "not enough TLS handshakes")?
+        }?
+    }
+}
+
+// @go test/reconnect.TestReconnectTLSVerificationError secure-verification
+priv fn retry_tls_verification() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.tls.credentials = "rotating-ca"
+    o.reconnect_wait_ms = 10
+    o.max_reconnect = std.u64.MAX
+    let handshakes = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move handshakes) }
+    one_bad_root(o, handshakes)?
+}

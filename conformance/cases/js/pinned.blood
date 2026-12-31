@@ -1,0 +1,145 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn validate_group(mut c: Client, p: PullConsumer, callbacks: bool, group: str) needs { Network } fails { Error } {
+    let options = ConsumeOptions { fetch: FetchOptions { group: group.clone() } }
+    let err = if callbacks {
+        let r = try p.consume(mut c, options, 500) { _conn, _m => .Stop }
+        let .Err(e) = r else { fail invalid("accepted unknown group") }
+        e.clone()
+    } else {
+        let r = try p.messages(mut c, options)
+        match move r {
+            .Ok(it) => { release_messages(mut c, move it); fail invalid("created iterator with unknown group") },
+            .Err(e) => e,
+        }
+    }
+    let text = if group.is_empty() { "priority group is required for priority consumer" } else { "invalid priority group" }
+    check(err.kind == .Invalid && err.reason == text, "group '$group' expected '$text', got '${err.reason}'")?
+}
+
+priv fn read_pinned(mut c: Client, mut p: PullConsumer, timeout: u64) -> str needs { Network } fails { Error } {
+    let batch = p.fetch(mut c, FetchOptions { group: "A", batch: 10, wait_ms: timeout })?
+    batch.check()?
+    check(batch.messages.len() == 10, "pinned fetch returned ${batch.messages.len()} of 10")?
+    let id = ""
+    for m in move batch.messages {
+        let current = m.headers.get("Nats-Pin-Id")
+        if id.is_empty() { id = current.clone() }
+        check(!current.is_empty() && current == id, "missing or inconsistent pin")?
+        m.ack(mut c)?
+    }
+    id
+}
+
+priv fn pinned_fetch(mut c: Client, mut p: PullConsumer) needs { Network } fails { Error } {
+    priority_publish(mut c, 100)?
+    let pin = read_pinned(mut c, mut p, 5000)?
+    let other = p.js.pull_consumer(mut c, p.key)?
+    let blocked = other.fetch(mut c, FetchOptions { batch: 10, group: "A", wait_ms: 200 })?
+    blocked.check()?
+    check(blocked.messages.is_empty(), "second client received a delivery while pinned")?
+    check(read_pinned(mut c, mut p, 3000)? == pin, "client lost pin before expiration")?
+    wait_ms(1500)?
+    let expired = try p.fetch(mut c, FetchOptions { group: "A", batch: 10, wait_ms: 500 })
+    let .Err(e) = expired else { fail invalid("stale pin accepted") }
+    check(e.is_pin_mismatch(), "expected pin ID mismatch")?
+    check(read_pinned(mut c, mut p, 500)? != pin, "same ID after expiry")?
+}
+
+priv fn pinned_case(i: u64) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    let p = policy_consumer(mut c, s, .PinnedClient, 1000000000)?
+    if i == 0 { pinned_fetch(mut c, mut p)?; return }
+    let first = s.consumer(mut c, "cons")?
+    priority_publish(mut c, 1000)?
+    let errors = ""
+    let callbacks = i == 1
+    for group in ["BAD", ""] {
+        test_issues(mut errors, "options", try validate_group(mut c, first, callbacks, group))
+    }
+    // The threshold belongs on the single, live consume operation below.
+    // A separate validation pull would take the first batch and acquire
+    // the pin before either worker starts.
+    test_issues(mut errors, "takeover", try competing_consumers(mut c, first, p, callbacks, true))
+    check(errors.is_empty(), errors)?
+}
+
+// @go jetstream/test/consumer.TestConsumerPinned js
+priv fn js_consumer_pinned() needs { TestHost } fails { Error } {
+    let errors = ""
+    go_row(mut errors, 2, try pinned_case(0))
+    go_row(mut errors, 1, try pinned_case(1))
+    go_row(mut errors, 0, try pinned_case(2))
+    check(errors.is_empty(), errors)?
+}
+
+priv fn stop_pinned_waiter(r: MessageReceiver) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    scope {
+        let worker = fork {
+            defer done.notify_all()
+            let m = r.next(10000)?
+            check(m.is_none(), "second reader received a pinned message")?
+        }
+        let early = done.wait_timeout(500000000)
+        r.stop()
+        let returned = done.wait_timeout(5000000000)
+        let result = std.tasks.Task.join(move worker)
+        joined(move result)?
+        check(!early && returned && r.is_closed(), "stop failed to interrupt a blocked reader")?
+    }
+}
+
+priv fn unpin_for_waiter(js: SharedJetStream, key: Consumer, r: MessageReceiver, id: str)
+    needs { std.sys.Clock, std.tasks.Tasks, Messaging } fails { Error } {
+    scope {
+        let worker = fork {
+            let .Some(new) = r.next(4000)? else { fail invalid("waiting iterator closed") }
+            let new_id = new.headers.get("Nats-Pin-Id")
+            check(!new_id.is_empty() && id != new_id, "new pin unavailable")?
+        }
+        let result = try js.unpin_consumer(key, "A")
+        let received = std.tasks.Task.join(move worker)
+        joined(move result)?
+        joined(move received)?
+    }
+}
+
+priv fn pin_handoff(bus: SharedClient, key: Consumer, id: str, options: ConsumeOptions)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let second = js.pull_consumer(key)?
+        let blocked = second.messages_shared(options)?
+        with_receiver(blocked.receiver(128)) { r => stop_pinned_waiter(r)? }?
+        let third = js.pull_consumer(key)?
+        let config = options.clone()
+        config.fetch.wait_ms = 1000
+        let waiting = third.messages_shared(config)?
+        with_receiver(waiting.receiver(128)) { r => unpin_for_waiter(js, key, r, id)? }?
+    }
+}
+
+// @go jetstream/test/consumer.TestConsumerUnpin js
+priv fn js_consumer_unpin() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    api_failure(try s.unpin_consumer(mut c, "cons", "A"), .NotFound, 10014)?
+    row_ok(1)
+    let p = policy_consumer(mut c, s, .PinnedClient, 50000000000)?
+    priority_publish(mut c, 1000)?
+    let options = ConsumeOptions { fetch: FetchOptions { group: "A", batch: 128 } }
+    let first = p.messages(mut c, options)?
+    defer release_messages(mut c, move first)
+    let .Some(m) = first.next(mut c, 2000)? else { fail invalid("first iterator closed") }
+    let id = m.headers.get("Nats-Pin-Id")
+    check(!id.is_empty(), "first pin missing")?
+    with_shared(opts()?, SharedOptions {}) { bus => pin_handoff(bus, p.key, id, options)? }?
+    row_ok(0)
+}

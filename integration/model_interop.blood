@@ -1,0 +1,30 @@
+namespace verify
+
+// Decode into the public models, then encode from typed values. Passing
+// through the original bytes would hide field and enum incompatibilities.
+@derive(std.Json)
+priv struct Models {
+    account: nats.AccountInfo,
+    stream: nats.StreamInfo,
+    consumer: nats.ConsumerInfo,
+    ordered: nats.OrderedConfig,
+    pause: nats.ConsumerPause,
+    purge: nats.PurgeOptions,
+    kv: nats.KeyValueConfig,
+    store: nats.ObjectStoreConfig,
+    object: nats.ObjectInfo,
+    ack: nats.PubAck,
+}
+
+priv fn model_interop() needs { nats.Network, std.sys.Env, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "models")?
+    nats.flush(mut c)?
+    std.sys.Stdio.write_out("ready\n")?
+    for _ in 0..6 {
+        let m = nats.next_for(mut c, sid, 5000)?
+        let dto: Models = m.decode_json()?
+        nats.respond_json(mut c, m, dto)?
+    }
+}

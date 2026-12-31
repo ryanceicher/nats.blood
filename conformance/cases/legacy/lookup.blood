@@ -1,0 +1,53 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_lookup_row(mut c: Client, s: Stream, row: str, info: u64, create: u64) needs { Network } fails { Error } {
+    let cfg = ConsumerConfig { filter_subject: "foo", durable_name: "cons", deliver_subject: "_INBOX.foo" }
+    if row == "update" {
+        cfg.ack_policy = .All
+        let result = try s.js.managed_push_with(mut c, "TEST", cfg, PushOptions { skip_lookup: true })
+        let e = match move result {
+            .Err(issue) => issue,
+            .Ok(sub) => { release_push(mut c, move sub); fail invalid("updated ack policy") },
+        }
+        check(e.reason.contains("ack policy can not be updated"), "expected ack policy error, got ${e.reason}")?
+        return
+    }
+    if row == "durable" || row == "named" {
+        cfg.deliver_subject = "_INBOX.foo1"
+        cfg.durable_name = "pp"
+        if row == "named" { cfg.name = "pp"; cfg.durable_name = "" }
+    } else if row == "ephemeral" { cfg.deliver_subject = "_INBOX.foo2"; cfg.durable_name = "" }
+    let options = PushOptions { skip_lookup: true, bind_only: row == "bind" }
+    let sub = s.js.managed_push_with(mut c, "TEST", cfg, options)?
+    defer release_push(mut c, move sub)
+    let observed = try next_for(mut c, info, 50)
+    let created = try next_for(mut c, create, 50)
+    let _ = s.js.publish(mut c, "foo", "msg")?
+    let _ = sub.next(mut c, 100)?
+    if row == "bind" { want_error(created, .Timeout)? } else { let _ = joined(move created)? }
+    if observed.is_ok() { fail invalid("observed an unexpected consumer INFO request") }
+    want_error(observed, .Timeout)?
+}
+
+// @go test/js.TestJetStreamSubscribe_SkipConsumerLookup js
+priv fn legacy_skip_lookup() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let _ = s.create_consumer(mut c, ConsumerConfig { name: "cons", deliver_subject: "_INBOX.foo" })?
+    let errors = ""
+    let rows = ["bind", "overwrite", "durable", "named", "ephemeral", "update"]
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let info = subscribe(mut c, r"$JS.API.CONSUMER.INFO.TEST.*")?
+        let create = subscribe(mut c, r"$JS.API.CONSUMER.CREATE.>")?
+        let result = try legacy_lookup_row(mut c, s, row, info, create)
+        go_row(mut errors, i, result)
+        unsubscribe(mut c, info)?
+        unsubscribe(mut c, create)?
+        // Each Go subtest defers Unsubscribe, removing the consumer it created.
+        if row == "durable" { s.delete_consumer(mut c, "pp")? }
+    }
+    check(errors.is_empty(), errors)?
+}

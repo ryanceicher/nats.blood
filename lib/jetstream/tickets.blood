@@ -1,0 +1,246 @@
+namespace nats
+
+// Both connection styles use the same ticket ordering, budget and timeout
+// rules. Only the exchange of a request for a server response is delegated.
+priv struct PublishWindow {
+    inbox: DeliveryInbox,
+    base: str,
+    reply: str = "",
+    context: JetStream,
+    seq: u64 = 0,
+    first: u64 = 1,
+    deadlines: Map<u64, u64> = Map.new(),
+    ready: Map<u64, Result<PubAck, Error>> = Map.new(),
+    retries: Map<u64, RetainedPublish> = Map.new(),
+    schedule: std.BinaryHeap<std.Reverse<RetryTicket>> = std.BinaryHeap.new(),
+    held: u64 = 0,
+    ack: AckTemplate = AckTemplate {},
+}
+
+pub struct PublishResult {
+    ticket: u64,
+    result: Result<PubAck, Error>,
+    priv saved: Option<std.Box<Message>> = .None,
+}
+
+/// Copy a retained message in an acknowledgment observer.
+pub fn PublishResult.message(result: PublishResult) -> Option<Message> {
+    let .Some(saved) = result.saved else { return .None }
+    .Some(saved.view().to_owned())
+}
+
+/// Transfer the subject, payload and headers from a retained publish.
+/// This works for rejections and cancellation as well as successful results.
+pub fn PublishResult.take_message(mut result: PublishResult) -> Option<Message> {
+    let .Some(saved) = result.saved.take() else { return .None }
+    .Some(saved.take())
+}
+
+pub fn PublishResult.ack(move p: PublishResult) -> PubAck fails { Error } {
+    match move p.result {
+        .Ok(ack) => ack,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn validate_window(js: JetStream) fails { Error } {
+    if js.max_pending == 0 || js.max_pending > 1000000 || js.timeout_ms == 0 || js.retry_wait_ms > 86400000 {
+        fail invalid("invalid asynchronous publish limits")
+    }
+}
+
+priv fn open_publish_inbox(mut c: Client, base: str, limit: u64) -> DeliveryInbox fails { Error } {
+    open_reply_window(mut c, base, limit, false)?
+}
+
+priv fn open_reply_window(mut c: Client, base: str, limit: u64, deep: bool) -> DeliveryInbox fails { Error } {
+    validate_subject(base, false)?
+    if limit == 0 || limit > 1000000 { fail invalid("invalid publish window") }
+    let pattern = if deep { "$base.>" } else { "$base.*" }
+    let sid = internal_sub(mut c, pattern, 0)?
+    errdefer retire(mut c, sid)
+    set_pending_limits(mut c, sid, PendingLimits { messages: limit, bytes: c.options.pending_bytes })?
+    delivery_inbox(c, sid, false)
+}
+
+priv fn window_pending(p: PublishWindow) -> u64 { p.deadlines.len() + p.ready.len() }
+
+priv fn keep_publication(p: PublishWindow, retry: PublishRetry) -> bool {
+    retry.attempts > 0 || p.context.retain_published
+}
+
+// Unlike the multi-producer queue, a ticket stores a compact copy. Charge
+// the larger of its encoded block and its owned header fields. Use the same
+// estimate on admission, release and restoration after a partial completion.
+priv fn retained_size(subject: str, data: [u8], headers: Headers, wire: u64) -> u64 {
+    let fields = header_charge(headers, headers.fields.len())
+    subject.len() + data.len() + std.num.max(wire, fields)
+}
+
+priv fn saved_size(m: Message) -> u64 {
+    retained_size(m.subject, m.data.view_of(), m.headers, m.header_bytes.to_u64())
+}
+
+priv fn finish_ticket(mut p: PublishWindow, id: u64) {
+    let _ = p.deadlines.remove(id)
+    if p.first == id { advance_first(mut p) }
+    if p.deadlines.is_empty() { p.schedule.clear() }
+}
+
+priv fn take_publication(mut p: PublishWindow, id: u64) -> Option<Message> {
+    let .Some(saved) = p.retries.remove(id) else { return .None }
+    p.held -= saved_size(saved.message)
+    .Some(saved.message)
+}
+
+priv fn remove_ticket(mut p: PublishWindow, id: u64) {
+    finish_ticket(mut p, id)
+    if !p.retries.is_empty() { let _ = take_publication(mut p, id) }
+}
+
+// A result collected out of order still owns its byte reservation. Only
+// transfer ownership to the application when returning that exact ticket.
+priv fn settle_ticket(mut p: PublishWindow, id: u64) {
+    if p.context.retain_published { finish_ticket(mut p, id) }
+    else { remove_ticket(mut p, id) }
+}
+
+priv fn deliver_result(mut p: PublishWindow, move value: PublishResult) -> PublishResult {
+    if p.context.retain_published && take_publication(mut p, value.ticket) is .Some(m) {
+        value.saved = .Some(std.Box.new(move m))
+    }
+    value
+}
+
+// A stalled ticket can outlive many millions of later publications. Limit
+// work to the live window even when the remaining ticket numbers are sparse.
+priv fn advance_first(mut p: PublishWindow) {
+    if p.deadlines.is_empty() { p.first = p.seq + 1; return }
+    for _ in 0..16 {
+        p.first += 1
+        if p.deadlines.contains(p.first) { return }
+    }
+    p.first = p.seq
+    for ticket in p.deadlines.keys_view() { p.first = std.num.min(p.first, ticket) }
+}
+
+// Disable retries and message retention to store ticket metadata only.
+// Reserve the sequence before sending, even when a driver timeout makes
+// the outcome ambiguous.
+priv fn queue_publication(mut p: PublishWindow, subject: str, data: [u8], headers: Headers,
+                          retry: PublishRetry, send: (DeliveryInbox, str) -> () fails E)
+    -> u64 needs { std.sys.Clock } fails { Error, E } {
+    if window_pending(p) >= p.context.max_pending {
+        fail Error { kind: .SlowConsumer, reason: "asynchronous publish window full" }
+    }
+    let keep = keep_publication(p, retry)
+    let header_bytes = if keep { headers.wire_size() } else { 0u64 }
+    let bytes = if keep { retained_size(subject, data, headers, header_bytes) } else { 0u64 }
+    if keep && full(p.context.max_retry_bytes, p.held, bytes) {
+        fail Error { kind: .SlowConsumer, reason: "asynchronous retry buffer full" }
+    }
+    if p.seq >= std.u64.MAX - 1 { fail invalid("publish ticket space exhausted") }
+    p.seq += 1
+    let id = p.seq
+    errdefer remove_ticket(mut p, id)
+    // Submissions borrow this scratch subject only for the call. Shared
+    // drivers copy it into the queued command. Retry records use the ID.
+    std.text.clear(mut p.reply)
+    p.reply.push(p.base)
+    p.reply.push(".")
+    std.text.push_u64(mut p.reply, id)
+    send(p.inbox, p.reply)?
+    let expiry = p.context.ack_timeout_ms ?? p.context.timeout_ms
+    p.deadlines.insert(id, if expiry == 0 { std.u64.MAX } else { deadline_ms(expiry) })
+    if keep {
+        let m = Message.new(subject, data)
+        m.headers = headers.clone()
+        m.header_bytes = header_bytes.to_u32()
+        p.retries.insert(id, RetainedPublish { message: m, remaining: retry.attempts, wait_ms: retry.wait_ms })
+        p.held += bytes
+    }
+    id
+}
+
+@derive(Copy)
+priv enum TicketStep { Read(u64), Retry(u64) }
+
+priv fn accept_ticket(mut p: PublishWindow, m: Message) -> Option<PublishResult> needs { std.sys.Clock } {
+    let raw: [u8] = m.subject
+    let n = p.base.len()
+    if raw.len() <= n + 1 || raw[n] != '.' || raw[n + 1] == '0' || !std.bytes.eq(raw[0..n], p.base) {
+        return .None
+    }
+    let .Ok(id) = try decimal(raw[n + 1..raw.len()]) else { return .None }
+    if !p.deadlines.contains(id) { return .None }
+    if m.data.len() == 0 && m.headers.status == 503 && schedule_retry(mut p, id) { return .None }
+    settle_ticket(mut p, id)
+    .Some(PublishResult { ticket: id, result: try window_ack(mut p.ack, m) })
+}
+
+// Ticket zero means any completion. A short caller timeout never consumes a
+// ticket. An expired publication is reported with its own ticket and error.
+priv fn collect_ticket(mut p: PublishWindow, wanted: u64, deadline: u64,
+                       mut reply: Message, exchange: (PublishWindow, TicketStep, mut Message) -> Result<(), Error>)
+    -> PublishResult needs { std.sys.Clock } fails { Error } {
+    if !p.ready.is_empty() {
+        let ticket = if wanted == 0 { p.ready.keys_view()[0] } else { wanted }
+        if p.ready.remove(ticket) is .Some(result) {
+            return deliver_result(mut p, PublishResult { ticket, result })
+        }
+    }
+    if wanted != 0 && !p.deadlines.contains(wanted) { fail invalid("unknown publish ticket") }
+    loop {
+        let first = p.first
+        let .Some(expires) = p.deadlines.get_cloned(first) else { fail invalid("no outstanding publications") }
+        let limit = std.num.min(deadline, expires)
+        let step = if p.schedule.is_empty() { TicketStep.Read(limit) } else { retry_step(mut p, limit) }
+        let received = exchange(p, step, mut reply)
+        let completed = match move received {
+            .Ok(_) => {
+                if step is .Retry(_) { continue }
+                let .Some(result) = accept_ticket(mut p, reply) else { continue }
+                result
+            },
+            .Err(e) => {
+                let .Read(until) = step else { fail e }
+                if e.kind != .Timeout { fail e }
+                if until < limit { continue }
+                if until != expires { fail e }
+                settle_ticket(mut p, first)
+                PublishResult { ticket: first, result: .Err(timed_out()) }
+            },
+        }
+        if wanted == 0 || wanted == completed.ticket { return deliver_result(mut p, move completed) }
+        p.ready.insert(completed.ticket, move completed.result)
+    }
+}
+
+// complete() returns one vector or an operation error. If the connection
+// breaks partway through, collected receipts were never returned to the
+// application. Restore them, including ownership of retained messages.
+priv fn restore_results(mut p: PublishWindow, move collected: Vec<PublishResult>) {
+    for receipt in move collected {
+        if receipt.take_message() is .Some(m) {
+            p.held += saved_size(m)
+            p.retries.insert(receipt.ticket, RetainedPublish { message: m })
+        }
+        p.ready.insert(receipt.ticket, move receipt.result)
+    }
+}
+
+priv fn cancel_tickets(mut p: PublishWindow) -> Vec<PublishResult> {
+    let results: Vec<PublishResult> = []
+    for ticket in p.ready.keys() {
+        if p.ready.remove(ticket) is .Some(result) {
+            results.push(deliver_result(mut p, PublishResult { ticket, result }))
+        }
+    }
+    while !p.deadlines.is_empty() {
+        let ticket = p.first
+        settle_ticket(mut p, ticket)
+        let error = Error { kind: .Cancelled, reason: "publish acknowledgment abandoned" }
+        results.push(deliver_result(mut p, PublishResult { ticket, result: .Err(error) }))
+    }
+    results
+}

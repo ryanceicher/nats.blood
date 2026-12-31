@@ -1,0 +1,204 @@
+namespace nats
+
+@derive(Copy)
+priv enum DrainAction {
+    Subscription(u64),
+    Pair { first: u64, second: u64 },
+    Group(u64),
+    Start,
+    Finish,
+}
+
+@derive(Copy)
+priv struct DrainBarrier {
+    target: u64,
+    action: DrainAction,
+}
+
+priv fn barrier(mut c: Client, action: DrainAction) -> u64 {
+    let target = queue_ping(mut c)
+    c.drains.push_back(DrainBarrier { target, action })
+    target
+}
+
+// Drain state belongs to the connection. Even if a waiting task times out
+// or gets cancelled, PONG must finish the already-sent UNSUB.
+priv fn queue_subscription_drain(mut c: Client, sid: u64) -> u64 fails { Error } {
+    check_open(c)?
+    let i = subscription_index(c, sid)?
+    let sub = c.subs.values_view()[i]
+    if sub.multiplexed { fail invalid("cancel the request to stop its inbox") }
+    if sub.stats.draining { return c.pong_received }
+    if sub.drain_target != 0 { return sub.drain_target }
+    if c.status == .Draining { return queue_start_drain(mut c)? }
+    if c.drains.len() >= 65536 { fail Error { kind: .Busy, reason: "too many pending drains" } }
+    c.tx.push_str("UNSUB $sid\r\n")
+    let target = barrier(mut c, .Subscription(sid))
+    let values = c.subs.values_view_mut()
+    values[i].drain_target = target
+    target
+}
+
+priv fn finish_unsubscribe(mut c: Client, sid: u64) {
+    let .Ok(i) = try c.subs.index_of(sid) else { return }
+    let values = c.subs.values_view_mut()
+    let notify = !values[i].internal && !values[i].stats.draining
+    values[i].stats.draining = true
+    values[i].drain_target = 0
+    let empty = values[i].stats.queued == 0
+    if notify { event(mut c, Event { kind: .SubscriptionDraining, sid }) }
+    if empty { forget(mut c, sid) }
+}
+
+// Both pulls belong to the same feed. Pipelining the UNSUBs avoids a
+// round trip between them and orders both against the same PONG.
+priv fn queue_pair_drain(mut c: Client, first: u64, second: u64) -> u64 fails { Error } {
+    if second == 0 { return queue_subscription_drain(mut c, first)? }
+    check_open(c)?
+    let a = subscription_index(c, first)?
+    let b = subscription_index(c, second)?
+    if c.status == .Draining { return queue_start_drain(mut c)? }
+    let values = c.subs.values_view()
+    if values[a].drain_target != 0 || values[b].drain_target != 0 || values[a].stats.draining || values[b].stats.draining {
+        let target = queue_subscription_drain(mut c, first)?
+        return std.num.max(target, queue_subscription_drain(mut c, second)?)
+    }
+    if c.drains.len() >= 65536 { fail busy() }
+    c.tx.push_str("UNSUB $first\r\nUNSUB $second\r\n")
+    let target = barrier(mut c, .Pair { first, second })
+    let subs = c.subs.values_view_mut()
+    subs[a].drain_target = target
+    subs[b].drain_target = target
+    target
+}
+
+priv fn queue_start_drain(mut c: Client) -> u64 fails { Error } {
+    check_open(c)?
+    if c.status == .Draining {
+        if c.drains.back() is .Some(last) { return last.target }
+        return c.pong_received
+    }
+    c.status = .Draining
+    event(mut c, Event { kind: .Draining })
+    if c.mux_sid != 0 { c.tx.push_str("UNSUB ${c.mux_sid}\r\n") }
+    for i in 0..c.subs.len() {
+        let sub = c.subs.values_view()[i]
+        if !sub.multiplexed && !sub.stats.draining && sub.drain_target == 0 {
+            c.tx.push_str("UNSUB ${c.subs.keys_view()[i]}\r\n")
+        }
+    }
+    barrier(mut c, .Start)
+}
+
+priv fn queue_finish_drain(mut c: Client) -> u64 fails { Error } {
+    if c.status != .Draining || c.stats.pending_msgs != 0 {
+        fail invalid("drain requires all queued messages to be consumed")
+    }
+    if c.final_ping != 0 { return c.final_ping }
+    if !c.drains.is_empty() { fail invalid("subscription drain is still in progress") }
+    let target = barrier(mut c, .Finish)
+    c.final_ping = target
+    target
+}
+
+priv fn complete_drains(mut c: Client, lost: bool) {
+    while c.drains.front() is .Some(first) {
+        if !lost && c.pong_received < first.target { return }
+        let .Some(entry) = c.drains.pop_front() else { return }
+        match entry.action {
+            // On disconnect the old session can send no more deliveries.
+            // Never restore a draining subscription on the new session.
+            .Subscription(sid) => finish_unsubscribe(mut c, sid),
+            .Pair { first, second } => {
+                finish_unsubscribe(mut c, first)
+                finish_unsubscribe(mut c, second)
+            },
+            .Group(id) => {
+                for sid in c.subs.keys() {
+                    if c.subs.get_view(sid) is .Some(sub) && sub.group == id {
+                        finish_unsubscribe(mut c, sid)
+                    }
+                }
+            },
+            .Start => {
+                for sid in c.subs.keys() { finish_unsubscribe(mut c, sid) }
+            },
+            .Finish => {
+                if !lost {
+                    c.status = .Closed
+                    event(mut c, Event { kind: .Drained })
+                }
+            },
+        }
+    }
+}
+
+priv fn wait_drain(mut c: Client, target: u64) needs { Network } fails { Error } {
+    let until = deadline_ms(c.options.timeout_ms)
+    drain_before(mut c, target, until)?
+}
+
+priv fn drain_before(mut c: Client, target: u64, until: u64) needs { Network } fails { Error } {
+    if target <= c.pong_received { return }
+    send_pending_before(mut c, until)?
+    while c.pong_received < target { pump(mut c, until)? }
+}
+
+pub fn drain_subscription(mut c: Client, sid: u64) needs { Network } fails { Error } {
+    let target = queue_subscription_drain(mut c, sid)?
+    wait_drain(mut c, target)?
+}
+
+/// Stop the server sending more messages. Queued deliveries remain readable
+/// and can still be answered until finish_drain sends the final barrier.
+pub fn start_drain(mut c: Client) needs { Network } fails { Error } {
+    let target = queue_start_drain(mut c)?
+    wait_drain(mut c, target)?
+}
+
+pub fn finish_drain(mut c: Client) needs { Network } fails { Error } {
+    drain_leases(mut c, deadline_ms(c.options.timeout_ms))?
+    let target = queue_finish_drain(mut c)?
+    wait_drain(mut c, target)?
+}
+
+/// Stop subscriptions and flush all writes, with one deadline for both
+/// barriers. If unread messages remain, the connection stays in Draining.
+/// Read those messages and call finish_drain, or use drain_with.
+pub fn drain(mut c: Client, timeout_ms: u64) needs { Network } fails { Error } {
+    if timeout_ms == 0 { fail timed_out() }
+    let until = deadline_ms(timeout_ms)
+    let started = queue_start_drain(mut c)?
+    drain_before(mut c, started, until)?
+    if c.status == .Closed { return }
+    finish_before(mut c, until)?
+}
+
+priv fn finish_before(mut c: Client, until: u64) needs { Network } fails { Error } {
+    let _ = remaining(until)?
+    drain_leases(mut c, until)?
+    let target = queue_finish_drain(mut c)?
+    drain_before(mut c, target, until)?
+}
+
+/// Process regular subscriptions in arrival order and flush responses.
+/// The timeout is checked between callbacks. A failing callback consumes
+/// its message and leaves later deliveries available for a subsequent call.
+/// Private JetStream and request inboxes remain with their own handles.
+pub fn drain_with(mut c: Client, timeout_ms: u64, handle: (mut Client, mut Message) -> () fails E)
+    -> u64 needs { Network } fails { Error, E } {
+    if timeout_ms == 0 { fail timed_out() }
+    let until = deadline_ms(timeout_ms)
+    let started = queue_start_drain(mut c)?
+    drain_before(mut c, started, until)?
+    if c.status == .Closed { return 0 }
+    let processed: u64 = 0
+    while c.stats.pending_msgs > 0 {
+        let _ = remaining(until)?
+        let .Some(m) = take_queued(mut c, 0) else { break }
+        handle(mut c, mut m)?
+        processed += 1
+    }
+    finish_before(mut c, until)?
+    processed
+}

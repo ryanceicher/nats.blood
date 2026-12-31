@@ -1,0 +1,111 @@
+namespace nats
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DeliverPolicy { All, Last, New, ByStartSequence, ByStartTime, LastPerSubject }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AckPolicy { Explicit, All, None, FlowControl }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ReplayPolicy { Instant, Original }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PriorityPolicy { PinnedClient, Overflow, Prioritized }
+
+/// Leave both name and durable_name empty for an ephemeral consumer.
+/// Setting deliver_subject selects push delivery. Time fields are integer
+/// nanoseconds except for RFC3339 opt_start_time and pause_until.
+@derive(std.Json)
+pub struct ConsumerConfig {
+    @std.Json(omit_empty) name: str = "",
+    @std.Json(omit_empty) durable_name: str = "",
+    @std.Json(omit_empty) description: str = "",
+    deliver_policy: DeliverPolicy = .All,
+    opt_start_seq: u64 = 0,
+    @std.Json(omit_empty) opt_start_time: Option<str> = .None,
+    ack_policy: AckPolicy = .Explicit,
+    ack_wait: u64 = 0,
+    max_deliver: i64 = 0,
+    @std.Json(omit_empty) backoff: Vec<u64> = [],
+    @std.Json(omit_empty) filter_subject: str = "",
+    replay_policy: ReplayPolicy = .Instant,
+    rate_limit_bps: u64 = 0,
+    @std.Json(omit_empty) sample_freq: str = "",
+    max_waiting: i64 = 0,
+    max_ack_pending: i64 = 0,
+    headers_only: bool = false,
+    max_batch: i64 = 0,
+    max_expires: u64 = 0,
+    max_bytes: i64 = 0,
+    inactive_threshold: u64 = 0,
+    num_replicas: u64 = 0,
+    mem_storage: bool = false,
+    @std.Json(omit_empty) filter_subjects: Vec<str> = [],
+    @std.Json(omit_empty) metadata: Map<str, str> = Map.new(),
+    @std.Json(omit_empty) pause_until: Option<str> = .None,
+    @std.Json(omit_empty) priority_policy: Option<PriorityPolicy> = .None,
+    priority_timeout: u64 = 0,
+    @std.Json(omit_empty) priority_groups: Vec<str> = [],
+    @std.Json(omit_empty) deliver_subject: str = "",
+    @std.Json(omit_empty) deliver_group: str = "",
+    flow_control: bool = false,
+    idle_heartbeat: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct SequenceInfo {
+    consumer_seq: u64 = 0,
+    stream_seq: u64 = 0,
+    last_active: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct PriorityGroupState {
+    group: str,
+    pinned_client_id: str = "",
+    pinned_ts: str = "",
+}
+
+@derive(std.Json)
+pub struct ConsumerInfo {
+    stream_name: str,
+    name: str,
+    created: str,
+    config: ConsumerConfig,
+    delivered: SequenceInfo = SequenceInfo {},
+    ack_floor: SequenceInfo = SequenceInfo {},
+    num_ack_pending: u64 = 0,
+    num_redelivered: u64 = 0,
+    num_waiting: u64 = 0,
+    num_pending: u64 = 0,
+    cluster: Option<ClusterInfo> = .None,
+    push_bound: bool = false,
+    ts: str = "",
+    priority_groups: Vec<PriorityGroupState> = [],
+    paused: bool = false,
+    pause_remaining: i64 = 0,
+    reset_seq: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct ConsumerPause {
+    paused: bool = false,
+    pause_until: str = "",
+    pause_remaining: i64 = 0,
+}
+
+/// A consumer reference can be saved and reused without an Info round trip.
+@derive(Eq)
+pub struct Consumer {
+    stream: str,
+    name: str,
+}
+
+pub fn ConsumerInfo.consumer(info: ConsumerInfo) -> Consumer {
+    Consumer { stream: info.stream_name.clone(), name: info.name.clone() }
+}
+

@@ -1,0 +1,69 @@
+namespace verify
+
+priv fn scoped_opts() -> nats.SubscriptionOptions {
+    nats.SubscriptionOptions {
+        subject: "scope.*", queue: "workers", auto_limit: 3,
+        limits: .Some(nats.PendingLimits { messages: 4, bytes: 1024 }),
+    }
+}
+
+priv fn check_sub_info(info: nats.SubscriptionInfo) fails { nats.Error } {
+    expect(info.subject == "scope.*" && info.queue == "workers" && info.kind == .Sync &&
+           info.status == .Active && info.stats.auto_limit == 3 && info.stats.limits.messages == 4 &&
+           info.stats.limits.bytes == 1024, "subscription settings missing")?
+}
+
+priv fn direct_sub_scope(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let other = nats.subscribe(mut c, "outside")?
+    let count = nats.with_subscription(mut c, scoped_opts()) { client, sid =>
+        check_sub_info(nats.subscription_info(client, sid)?)?
+        for i in 0..4 { nats.publish(mut client, "scope.live", "$i")? }
+        nats.publish(mut client, "outside", "outer")?
+        let seq: u64 = 0
+        nats.listen(mut client, sid, 1000) { conn, m =>
+            expect(m.text()? == "$seq", "callback message order")?
+            if seq == 0 {
+                expect(nats.subscription_info(conn, sid)?.kind == .Callback, "missing callback type")?
+                expect(nats.next_timeout(mut conn, 500)?.sid == other, "nested receive took a callback delivery")?
+            }
+            seq += 1
+            nats.Flow.Continue
+        }?
+    }?
+    expect(count == 3 && nats.num_subscriptions(c) == 1, "auto limit ignored")?
+    nats.unsubscribe(mut c, other)?
+    let result = try nats.with_subscription(mut c, scoped_opts()) { _, _ => fail invalid("end scope") }
+    expect(result is .Err(nats.Error { kind: .Invalid, .. }) && nats.num_subscriptions(c) == 0,
+           "subscription leaked after callback failure")?
+    nats.flush(mut c)?
+}
+
+priv fn shared_sub_scope(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    let sid = bus.with_subscription(scoped_opts()) { sid =>
+        check_sub_info(bus.subscription_info(sid)?)?
+        for i in 0..4 { bus.publish("scope.live", "$i")? }
+        let n = bus.listen(sid, 1000) { m =>
+            expect(m.sid == sid, "wrong scoped delivery")?
+            if m.text()? == "0" {
+                // This subscription may already have received all three
+                // frames. It remains registered until the last is taken.
+                expect(bus.subscription_info(sid)?.kind == .Callback, "missing shared callback type")?
+            }
+            nats.Flow.Continue
+        }?
+        expect(n == 3, "shared auto limit ignored")?
+        sid
+    }?
+    expect(bus.subscription_status(sid) == .Closed && bus.snapshot()?.subscriptions == 0, "shared scope leak")?
+    let failed = try bus.with_subscription(scoped_opts()) { _ => fail invalid("expected subscription failure") }
+    bus.flush()?
+    expect(failed is .Err(nats.Error { kind: .Invalid, .. }) && bus.snapshot()?.subscriptions == 0, "scope error cleanup")?
+    let once = bus.with_subscription(scoped_opts()) { active => active }?
+    expect(bus.subscription_status(once) == .Closed, "early return did not unsubscribe")?
+}
+
+priv fn subscription_scopes() needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let opts = nats.Options { servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL] }
+    nats.with_client(opts) { c => direct_sub_scope(mut c)? }?
+    nats.with_shared(opts, nats.SharedOptions {}) { bus => shared_sub_scope(bus)? }?
+}

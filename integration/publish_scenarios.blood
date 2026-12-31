@@ -1,0 +1,121 @@
+namespace verify
+
+priv fn scenario_publish(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let config = nats.StreamConfig {
+        name: "ORDERS", subjects: ["orders.>"], storage: .Memory, allow_direct: true,
+        allow_rollup_hdrs: true, allow_msg_ttl: true,
+    }
+    let _ = js.create_stream(mut c, config)?
+    let missing = try js.publish(mut c, "outside", "no stream")
+    expect(missing is .Err(nats.Error { kind: .NoResponders, .. }), "unknown stream publish")?
+    let opts = nats.PublishOptions { msg_id: "order-A", expected_stream: "ORDERS", ttl: "60s" }
+    opts.headers.add("Trace", "east")?
+    opts.headers.add("Trace", "west")?
+    let first = js.publish_with(mut c, "orders.new", "one", opts)?
+    expect(first.seq == 1 && first.stream == "ORDERS" && !first.duplicate, "first ack")?
+    let duplicate = js.publish_with(mut c, "orders.new", "two", opts)?
+    expect(duplicate.duplicate && duplicate.seq == first.seq, "deduplication ack")?
+    let expect_seq = nats.PublishOptions { expected_last_seq: .Some(0) }
+    let conflict = try js.publish_with(mut c, "orders.new", "stale", expect_seq)
+    let .Err(err) = conflict else { fail invalid("expected sequence error") }
+    expect(err.kind == .Conflict && (err.err_code == 10071 || err.err_code == 10164), "unexpected sequence error ${err.err_code}")?
+    expect_seq.expected_last_seq = .Some(1)
+    expect_seq.expected_last_msg_id = "order-A"
+    let ack = js.publish_with(mut c, "orders.new", "two", expect_seq)?
+    expect(ack.seq == 2, "matching expectation")?
+    let body: [u8] = [0, 13, 10, 255]
+    let create = nats.PublishOptions { expected_last_subject_seq: .Some(0) }
+    let last = js.publish_with(mut c, "orders.old", body, create)?
+    expect(last.seq == 3, "first on subject")?
+    let clash = try js.publish_with(mut c, "orders.old", "stale", create)
+    expect(clash is .Err(nats.Error { kind: .Conflict, .. }), "subject conflict")?
+    let m = js.get_msg(mut c, "ORDERS", 1)?
+    expect(m.text()? == "one" && m.headers.values("Trace").len() == 2, "stored message headers")?
+    let direct = js.direct_get(mut c, "ORDERS", 1)?
+    expect(direct.text()? == "one" && direct.headers.get("Trace") == "east", "direct get")?
+    let binary = js.direct_last(mut c, "ORDERS", "orders.old")?
+    expect(binary.data.len() == 4 && binary.data.view_of()[3] == 255, "direct binary")?
+    let json = js.get_last_msg(mut c, "ORDERS", "orders.old")?
+    expect(json.data.len() == 4 && json.data.view_of()[3] == 255, "JSON binary")?
+    let opts2 = nats.GetOptions { seq: 2, next_by_subj: "orders.old" }
+    expect(js.get_message(mut c, "ORDERS", opts2, false)?.seq == 3, "next subject")?
+    let info = js.stream_details(mut c, "ORDERS", "orders.>", true)?
+    expect(info.state.subjects.get_cloned("orders.new") == .Some(2), "subject histogram")?
+    js.delete_msg(mut c, "ORDERS", 2)?
+    let gone = try js.direct_get(mut c, "ORDERS", 2)
+    expect(gone is .Err(nats.Error { kind: .NotFound, .. }), "direct removed message")?
+    let hole = try js.get_msg(mut c, "ORDERS", 2)
+    expect(hole is .Err(nats.Error { err_code: 10037, .. }), "JSON removed message")?
+    expect(js.stream_details(mut c, "ORDERS", "", true)?.state.deleted.contains(2), "deleted sequence")?
+    js.secure_delete_msg(mut c, "ORDERS", 3)?
+    let _ = js.publish(mut c, "orders.new", "four")?
+    let purge = nats.PurgeOptions { filter: "orders.new", keep: 1 }
+    expect(js.purge_stream(mut c, "ORDERS", purge)? == 1, "filtered purge")?
+    expect(js.stream_info(mut c, "ORDERS")?.state.messages == 1, "remaining message")?
+    expect(js.purge_stream(mut c, "ORDERS", nats.PurgeOptions {})? == 1, "purge all")?
+    expect(nats.num_subscriptions(c) == 0, "leaked API inbox")?
+}
+
+
+priv fn scenario_publisher(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let cfg = nats.StreamConfig { name: "ASYNC", subjects: ["async"], storage: .Memory }
+    let _ = js.create_stream(mut c, cfg)?
+    let context = js.clone()
+    context.max_pending = 4
+    // Four subjects and payloads take 44 bytes. The conditional write
+    // retains one header with a 27-byte name and a one-byte value.
+    context.max_retry_bytes = 44 + 28 + std.mem.size_of<nats.Header>()
+    let p = context.publisher(mut c)?
+    defer nats.release_publisher(mut c, move p)
+    let excess = std.bytes.Bytes.zeroed(context.max_retry_bytes - 4)
+    let over = try p.publish(mut c, "async", excess.view_of())
+    expect(over is .Err(nats.Error { kind: .SlowConsumer, .. }), "retry bytes limit")?
+    let a = p.publish(mut c, "async", "first")?
+    let opts = nats.PublishOptions { expected_last_seq: .Some(0) }
+    let bad = p.publish_with(mut c, "async", "second", opts)?
+    let b = p.publish(mut c, "async", "third")?
+    let missing = p.publish(mut c, "nobody", "missing")?
+    let extra = try p.publish(mut c, "async", "extra")
+    expect(extra is .Err(nats.Error { kind: .SlowConsumer, .. }), "publish window limit")?
+    expect(p.pending() == 4 && p.retained_bytes() == context.max_retry_bytes, "asynchronous accounting")?
+    expect(p.wait_ack(mut c, b)?.seq == 2, "out of order wait")?
+    let error = try p.wait_ack(mut c, bad)
+    expect(error is .Err(nats.Error { kind: .Conflict, .. }), "rejection attached to wrong ticket")?
+    expect(p.wait_ack(mut c, a)?.seq == 1, "lost first result")?
+    let none = try p.wait_ack(mut c, missing)
+    expect(none is .Err(nats.Error { kind: .NoResponders, .. }), "missing retry result")?
+    expect(p.pending() == 0 && p.retained_bytes() == 0, "retry buffer still held")?
+    for i in 0..4 { let _ = p.publish(mut c, "async", "$i")? }
+    let acks = p.complete(mut c)?
+    expect(acks.len() == 4 && p.pending() == 0, "complete pipeline")?
+    for ack in move acks { expect(ack.ack()?.seq >= 3, "bad ack sequence")? }
+    expect(js.stream_info(mut c, "ASYNC")?.state.messages == 6, "async message count")?
+}
+
+priv fn scenario_extended_publish(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let _ = js.create_stream(mut c, nats.StreamConfig {
+        name: "TOTAL", subjects: ["total.*"], storage: .Memory, allow_msg_counter: true,
+    })?
+    expect(js.increment(mut c, "total.views", 11)?.value == "11", "positive counter delta")?
+    expect(js.increment(mut c, "total.views", -15)?.value == "-4", "negative counter delta")?
+    let _ = js.increment(mut c, "total.views", 9223372036854775807)?
+    let _ = js.increment(mut c, "total.views", 7)?
+    expect(js.counter_value(mut c, "TOTAL", "total.views")? == "9223372036854775810", "counter truncated")?
+    let _ = js.create_stream(mut c, nats.StreamConfig {
+        name: "TIMERS", subjects: ["timers.>"], storage: .Memory, allow_msg_schedules: true,
+    })?
+    let cfg = nats.ConsumerConfig { filter_subject: "timers.result", ack_policy: .None }
+    let key = js.create_consumer(mut c, "TIMERS", cfg)?.consumer()
+    let at = std.time.add(std.sys.Clock.wall(), std.time.millis(1200)) catch { _ => fail invalid("system clock") }
+    let once = nats.Schedule.at(at, "timers.result")
+    let _ = js.publish_with(mut c, "timers.job", "one", nats.PublishOptions { schedule: .Some(once) })?
+    let delivered = js.next_msg(mut c, key, 4000)?
+    expect(delivered.text()? == "one" && delivered.headers.get("Nats-Scheduler") == "timers.job", "scheduled message")?
+    let too_often = try nats.Schedule.every(std.time.millis(999), "timers.result")
+    expect(too_often.is_err(), "invalid interval")?
+    // 2.12 accepts delayed single messages. Recurrence arrived in 2.14.
+    if !nats.server_info(c).version_at_least(2, 14, 0) { return }
+    let recurring = nats.Schedule.every(std.time.seconds(1), "timers.result")?
+    let _ = js.publish_with(mut c, "timers.again", "repeat", nats.PublishOptions { schedule: .Some(recurring) })?
+    expect(js.next_msg(mut c, key, 3000)?.text()? == "repeat", "recurring message")?
+}

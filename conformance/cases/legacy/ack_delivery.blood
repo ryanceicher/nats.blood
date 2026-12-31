@@ -1,0 +1,118 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_observe_acks(policy: AckPolicy, mode: str) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    defer { let _ = try s.js.delete_stream(mut c, "TEST") }
+    let _ = s.js.publish(mut c, "foo", "hello")?
+    let sid = subscribe(mut c, r"$JS.ACK.>")?
+    flush(mut c)?
+    let cfg = ConsumerConfig { ack_policy: policy, filter_subject: "foo" }
+    if mode == "progress" { cfg.durable_name = "WQ" }
+    let sub = s.js.managed_push(mut c, "TEST", cfg)?
+    defer release_push(mut c, move sub)
+    let n = sub.consume(mut c, 500) { conn, msg =>
+        if mode == "progress" {
+            msg.in_progress(mut conn)?
+            msg.in_progress(mut conn)?
+            msg.ack(mut conn)?
+        } else if mode == "duplicate" {
+            msg.ack(mut conn)?
+            want_error(try msg.ack(mut conn), .AlreadyAcked)?
+            want_error(try msg.nak(mut conn), .AlreadyAcked)?
+            want_error(try msg.double_ack(mut conn, 1000), .AlreadyAcked)?
+            want_error(try msg.term(mut conn), .AlreadyAcked)?
+            want_error(try msg.in_progress(mut conn), .AlreadyAcked)?
+        }
+        .Stop
+    }?
+    check(n == 1, "callback count")?
+    wait_ms(500)?
+    flush(mut c)?
+    let expected = if policy == .None { 0u64 } else if mode == "progress" { 3u64 } else { 1u64 }
+    let got = subscription_stats(c, sid)?.queued
+    check(got == expected, "expected $expected acknowledgments on the wire, got $got")?
+}
+
+// @go test/js.TestJetStreamSubscribe_AckDup js
+// @go test/js.TestJetStreamSubscribe_AckDupInProgress js
+// @go test/js.TestJetStreamSubscribe_AutoAck js
+priv fn legacy_ack_observation() needs { TestHost } fails { Error } {
+    let id = port_id()
+    if id.ends_with("AutoAck") {
+        let errors = ""
+        let policies = [AckPolicy.Explicit, .All, .None]
+        for i in 0..policies.len() { go_row(mut errors, i, try legacy_observe_acks(policies[i], "auto")) }
+        check(errors.is_empty(), errors)?
+    } else { legacy_observe_acks(.Explicit, if id.ends_with("InProgress") { "progress" } else { "duplicate" })? }
+}
+
+priv fn wait_ack_state(mut c: Client, p: PullConsumer, inflight: u64, pending: u64) needs { Network } fails { Error } {
+    let end = deadline_ms(2000)
+    loop {
+        let info = p.js.consumer_info(mut c, p.key)?
+        if info.num_ack_pending == inflight && info.num_pending == pending { return }
+        if std.sys.Clock.now() >= end {
+            fail invalid("expected $inflight in flight and $pending pending, got ${info.num_ack_pending}/${info.num_pending}")
+        }
+        wait_ms(15)?
+    }
+}
+
+priv fn legacy_ack_metadata(m: Message, consumer: u64, seq: u64, times: u64) fails { Error } {
+    let md = m.metadata()?
+    check(md.consumer_seq == consumer && md.stream_seq == seq && md.num_delivered == times,
+          "expected consumer=$consumer stream=$seq delivery=$times, got ${md.consumer_seq}/${md.stream_seq}/${md.num_delivered}")?
+}
+
+// @go test/js.TestJetStreamPullSubscribe_AckPending js
+priv fn legacy_ack_pending() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    for i in 0..10 { let _ = s.js.publish(mut c, "foo", "i:$i")? }
+    let p = s.js.bind_pull(s.create_consumer(mut c, ConsumerConfig {
+        durable_name: "wq", filter_subject: "foo", ack_wait: 200000000, max_ack_pending: 5,
+    })?)?
+    wait_ack_state(mut c, p, 0, 10)?
+    for i in 1..=2 {
+        let msg = fetch_one(mut c, p)?
+        if i == 1 { msg.ack(mut c)? } else { msg.double_ack(mut c, 2000)? }
+        wait_ack_state(mut c, p, 0, 10 - i)?
+        legacy_ack_metadata(msg, i, i, 1)?
+    }
+    for attempt in 1..=3 {
+        let msg = fetch_one(mut c, p)?
+        if attempt == 3 { msg.term(mut c)? } else { msg.nak(mut c)? }
+        wait_ack_state(mut c, p, if attempt == 3 { 0 } else { 1 }, 7)?
+        legacy_ack_metadata(msg, attempt + 2, 3, attempt)?
+        check(msg.text()? == "i:2", "changed payload on redelivery")?
+    }
+    let progress = fetch_one(mut c, p)?
+    check(progress.text()? == "i:3", "fourth payload")?
+    progress.in_progress(mut c)?
+    progress.in_progress(mut c)?
+    wait_ack_state(mut c, p, 1, 6)?
+    legacy_ack_metadata(progress, 6, 4, 1)?
+    progress.double_ack(mut c, 2000)?
+    wait_ack_state(mut c, p, 0, 6)?
+    let original = fetch_one(mut c, p)?
+    wait_ack_state(mut c, p, 1, 5)?
+    legacy_ack_metadata(original, 7, 5, 1)?
+    wait_ms(500)?
+    wait_ack_state(mut c, p, 1, 5)?
+    let again = fetch_one(mut c, p)?
+    wait_ack_state(mut c, p, 1, 5)?
+    legacy_ack_metadata(again, 8, 5, 2)?
+    again.double_ack(mut c, 2000)?
+    let left = 5u64
+    while left > 0 {
+        let batch = p.fetch(mut c, FetchOptions { batch: left })?
+        batch.check()?
+        check(!batch.messages.is_empty(), "pull returned no remaining messages")?
+        for m in mut batch.messages { let _ = m.metadata()?; m.ack(mut c)?; left -= 1 }
+    }
+    wait_ack_state(mut c, p, 0, 0)?
+}

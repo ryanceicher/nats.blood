@@ -1,0 +1,30 @@
+namespace natscli
+
+priv fn reply_options() -> nats.ReplyOptions needs { std.sys.Env } fails { nats.Error } {
+    let opts = nats.ReplyOptions {
+        limit: env_number("NATS_REPLY_LIMIT", 1024)?,
+        max_bytes: env_number("NATS_REPLY_BYTES", 16777216)?,
+        timeout_ms: env_number("NATS_TIMEOUT_MS", 1000)?,
+        idle_ms: env_number("NATS_REPLY_IDLE_MS", 100)?,
+        stop_on_empty: enabled("NATS_REPLY_END_EMPTY")?,
+    }
+    opts.validate()?
+    opts
+}
+
+priv fn many(mut c: nats.Client, p: Publication, opts: nats.ReplyOptions, out: Output)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let data = publication_data(c, p)?
+    let replies = nats.request_replies(mut c, p.subject, p.headers, data.view_of(), opts)?
+    defer nats.release_replies(mut c, move replies)
+    while replies.next(mut c)? is .Some(m) { print_message(out, m)? }
+}
+
+priv fn discovery(mut c: nats.Client, verb: nats.ServiceVerb, name: str, id: str, opts: nats.ReplyOptions)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    match verb {
+        .Ping => output_line(std.json.encode(nats.service_pings(mut c, name, id, opts)?))?,
+        .Info => output_line(std.json.encode(nats.service_infos(mut c, name, id, opts)?))?,
+        .Stats => output_line(std.json.encode(nats.service_stats_all(mut c, name, id, opts)?))?,
+    }
+}

@@ -1,0 +1,44 @@
+namespace nats
+
+priv fn ordered_setting(field: str) -> Error {
+    invalid("$field cannot be set for an ordered consumer")
+}
+
+// Validate dynamic options before resolving a stream or reserving an inbox.
+priv fn ordered_settings(plan: SubscriptionPlan) -> (OrderedConfig, OrderedPushOptions) fails { Error } {
+    let spec = plan.cfg
+    if !spec.durable_name.is_empty() { fail ordered_setting("durable") }
+    if plan.requested.ack { fail ordered_setting("ack policy") }
+    if spec.max_deliver != 1 && spec.max_deliver != 0 { fail ordered_setting("max deliver") }
+    if !spec.deliver_subject.is_empty() { fail ordered_setting("deliver subject") }
+    if !spec.deliver_group.is_empty() { fail ordered_setting("queue") }
+    if plan.push_options.bind_only { fail ordered_setting("existing consumer") }
+    if spec.max_waiting != 0 || spec.max_ack_pending != 0 || spec.ack_wait != 0 {
+        fail ordered_setting("pull or acknowledgement limits")
+    }
+    if spec.rate_limit_bps != 0 || !spec.description.is_empty() { fail ordered_setting("rate or description") }
+    let cfg = OrderedConfig {
+        name_prefix: spec.name.clone(), deliver_policy: spec.deliver_policy, opt_start_seq: spec.opt_start_seq,
+        opt_start_time: spec.opt_start_time.clone(), replay_policy: spec.replay_policy, headers_only: spec.headers_only,
+    }
+    if !spec.filter_subject.is_empty() { cfg.filter_subjects.push(spec.filter_subject.clone()) }
+    if spec.inactive_threshold != 0 { cfg.inactive_threshold = spec.inactive_threshold }
+    let limits = OrderedPushOptions {}
+    if spec.idle_heartbeat != 0 { limits.heartbeat_ms = spec.idle_heartbeat / 1000000 }
+    (cfg, limits)
+}
+
+pub fn SubscriptionPlan.ordered_push(plan: SubscriptionPlan, js: JetStream, mut c: Client)
+    -> OrderedPush needs { Network } fails { Error } {
+    let (cfg, limits) = ordered_settings(plan)?
+    let stream = subscription_stream(js, mut c, plan.stream, plan.cfg)?
+    js.ordered_push(mut c, stream, cfg, limits)?
+}
+
+pub fn SubscriptionPlan.ordered_push_shared(plan: SubscriptionPlan, js: SharedJetStream)
+    -> SharedOrderedPush needs { Messaging, Inboxes, std.sys.Random } fails { Error } {
+    let (cfg, limits) = ordered_settings(plan)?
+    let stream = if plan.stream.is_empty() { js.stream_name_by_subject(plan.cfg.filter_subject)? }
+                 else { plan.stream.clone() }
+    js.ordered_push(stream, cfg, limits)?
+}

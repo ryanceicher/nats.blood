@@ -1,0 +1,72 @@
+namespace verify
+
+priv fn shared_early_push(js: nats.SharedJetStream, bus: nats.SharedClient)
+    -> nats.Consumer needs { nats.Messaging, nats.Inboxes, std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    let cfg = nats.ConsumerConfig { durable_name: "events", flow_control: true, idle_heartbeat: 100000000 }
+    let sub = js.subscribe_push("PUSH", cfg)?
+    defer nats.release_shared_push(move sub)
+    let msg = sub.next(1500)?
+    expect(msg.text()? == "early" && msg.metadata()?.stream_seq == 1, "missing early shared push")?
+    msg.double_ack_shared(1000)?
+    expect((try sub.next(310)) is .Err(nats.Error { kind: .Timeout, .. }), "unexpected heartbeat delivery")?
+    let result = try js.bind_push(sub.consumer)
+    match move result {
+        .Ok(other) => { nats.release_shared_push(move other); fail invalid("duplicate push binding") },
+        .Err(e) => expect(e.is_conflict(), "unexpected duplicate binding error")?,
+    }
+    bus.force_reconnect(2000)?
+    let _ = js.publish("push", "after reconnect")?
+    let m = sub.next(1000)?
+    expect(m.text()? == "after reconnect", "push reconnect")?
+    m.double_ack_shared(1000)?
+    let _ = js.publish("push", "queued")?
+    // Wait for the payload to reach the client before initiating drain.
+    let deadline = std.sys.Clock.now() + 1000000000
+    while bus.subscription_stats(sub.sid())?.queued_data == 0 {
+        if std.sys.Clock.now() >= deadline { fail invalid("push not queued") }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    sub.drain()?
+    let .Some(last) = sub.next_optional(1000)? else { fail invalid("drain discarded delivery") }
+    expect(last.text()? == "queued", "drain payload")?
+    last.double_ack_shared(1000)?
+    expect(sub.next_optional(1000)?.is_none() && sub.is_closed(), "missing end of drain")?
+    sub.consumer.clone()
+}
+
+priv fn push_callback(js: nats.SharedJetStream, key: nats.Consumer)
+    needs { nats.Messaging, nats.Inboxes, std.sys.Clock } fails { nats.Error } {
+    let sub = js.bind_push(key)?
+    defer nats.release_shared_push(move sub)
+    for i in 4..=6 { let _ = js.publish("push", "m$i")? }
+    let total = sub.consume(1500) { m =>
+        let seq = m.metadata()?.stream_seq
+        expect(m.text()? == "m$seq", "callback payload")?
+        m.double_ack_shared(1000)?
+        if seq == 6 { nats.Flow.Stop } else { nats.Flow.Continue }
+    }?
+    expect(total == 3 && sub.is_closed(), "push callback stop")?
+}
+
+priv fn shared_push_service(js: nats.SharedJetStream, bus: nats.SharedClient)
+    needs { nats.Messaging, nats.Inboxes, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let stream = nats.StreamConfig { name: "PUSH", subjects: ["push"], storage: .Memory }
+    let _ = js.create_stream(stream)?
+    let _ = js.publish("push", "early")?
+    let key = shared_early_push(js, bus)?
+    bus.flush()?
+    push_callback(js, key)?
+    bus.flush()?
+    expect(js.consumer_info(key)?.ack_floor.stream_seq == 6, "wrong durable position")?
+    js.delete_consumer(key)?
+    let bad = try js.subscribe_push("UNKNOWN", nats.ConsumerConfig { durable_name: "missing" })
+    match move bad {
+        .Ok(sub) => { nats.release_shared_push(move sub); fail invalid("push on missing stream") },
+        .Err(e) => expect(e.is_not_found(), "missing stream error")?,
+    }
+}
+
+priv fn shared_push(bus: nats.SharedClient) needs { std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } { shared_push_service(nats.SharedJetStream {}, bus)? }
+    expect(bus.snapshot()?.subscriptions == 0, "shared push leaked an inbox")?
+}

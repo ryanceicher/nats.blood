@@ -1,0 +1,173 @@
+namespace nats
+
+@derive(Copy, Eq, Show)
+pub enum ServiceVerb { Ping, Info, Stats }
+
+/// Decode the numeric control verbs used by nats.go.
+pub fn ServiceVerb.from_code(code: i64) -> ServiceVerb fails { Error } {
+    match code {
+        0 => .Ping,
+        1 => .Stats,
+        2 => .Info,
+        _ => fail Error { kind: .Unsupported, reason: "service verb not supported" },
+    }
+}
+
+pub struct ServiceConfig {
+    name: str,
+    version: str,
+    description: str = "",
+    metadata: Map<str, str> = Map.new(),
+    queue_group: str = "q",
+    /// Register this endpoint atomically with the control subscriptions.
+    endpoint: Option<EndpointConfig> = .None,
+}
+
+pub struct EndpointConfig {
+    name: str,
+    subject: str = "",
+    /// None inherits the service group, Some("") disables queueing.
+    queue_group: Option<str> = .None,
+    metadata: Map<str, str> = Map.new(),
+    limits: Option<PendingLimits> = .None,
+}
+
+/// Match the endpoint option used by other NATS clients. An empty
+/// option inherits the parent, while Some("") in the record opts out.
+pub fn EndpointConfig.with_queue_group(cfg: EndpointConfig, group: str) -> EndpointConfig {
+    let out = cfg.clone()
+    if !group.is_empty() { out.queue_group = .Some(group.clone()) }
+    out
+}
+
+priv fn grouped_subject(prefix: str, suffix: str) -> str {
+    if prefix.is_empty() { return suffix.clone() }
+    if suffix.is_empty() { return prefix.clone() }
+    "$prefix.$suffix"
+}
+
+pub struct ServiceGroup {
+    prefix: str,
+    queue_group: Option<str> = .None,
+}
+
+pub fn ServiceGroup.group(g: ServiceGroup, suffix: str) -> ServiceGroup {
+    ServiceGroup { prefix: grouped_subject(g.prefix, suffix), queue_group: g.queue_group.clone() }
+}
+
+pub fn ServiceGroup.endpoint(g: ServiceGroup, cfg: EndpointConfig) -> EndpointConfig {
+    let out = cfg.clone()
+    if out.queue_group.is_none() { out.queue_group = g.queue_group.clone() }
+    let subject = if cfg.subject.is_empty() { cfg.name.clone() } else { cfg.subject.clone() }
+    out.subject = grouped_subject(g.prefix, subject)
+    out
+}
+
+@derive(std.Json)
+pub struct ServiceIdentity {
+    name: str,
+    id: str,
+    version: str,
+    metadata: Option<Map<str, str>> = .None,
+}
+
+@derive(std.Json)
+pub struct ServicePing {
+    @std.Json(rename: "type") response_type: str = "io.nats.micro.v1.ping_response",
+    @std.Json(flatten) identity: ServiceIdentity,
+}
+
+@derive(std.Json)
+pub struct EndpointInfo {
+    name: str,
+    subject: str,
+    queue_group: str,
+    metadata: Option<Map<str, str>> = .None,
+}
+
+@derive(std.Json)
+pub struct ServiceInfo {
+    @std.Json(rename: "type") response_type: str = "io.nats.micro.v1.info_response",
+    @std.Json(flatten) identity: ServiceIdentity,
+    description: str,
+    endpoints: Vec<EndpointInfo> = [],
+}
+
+@derive(std.Json)
+pub struct EndpointStats {
+    name: str,
+    subject: str,
+    queue_group: str,
+    num_requests: u64 = 0,
+    num_errors: u64 = 0,
+    last_error: str = "",
+    processing_time: u64 = 0,
+    average_processing_time: u64 = 0,
+    @std.Json(raw) data: str = "null",
+}
+
+@derive(std.Json)
+pub struct ServiceStats {
+    @std.Json(rename: "type") response_type: str = "io.nats.micro.v1.stats_response",
+    @std.Json(flatten) identity: ServiceIdentity,
+    started: str,
+    endpoints: Vec<EndpointStats> = [],
+}
+
+priv fn service_name(name: str) fails { Error } {
+    if name.is_empty() { fail invalid("empty service or endpoint name") }
+    let name_bytes: [u8] = name
+    for b in name_bytes {
+        if !name_char(b) { fail invalid("invalid service or endpoint name") }
+    }
+}
+
+priv fn version_identifiers(s: str, numeric: bool, leading_zero: bool) -> bool {
+    for part in s.split_views(".") {
+        if part.is_empty() { return false }
+        let digits = true
+        let part_bytes: [u8] = part
+        for b in part_bytes {
+            if b >= '0' && b <= '9' { continue }
+            if numeric || !name_char(b) || b == '_' { return false }
+            digits = false
+        }
+        if digits && !leading_zero && part.len() > 1 && part.byte(0) == '0' { return false }
+    }
+    true
+}
+
+pub fn valid_service_version(version: str) -> bool {
+    let core = version.clone()
+    if (try core.split_once("+")) is .Ok(parts) {
+        if !version_identifiers(parts.after, false, true) { return false }
+        core = parts.before.clone()
+    }
+    if (try core.split_once("-")) is .Ok(parts) {
+        if !version_identifiers(parts.after, false, false) { return false }
+        core = parts.before.clone()
+    }
+    core.split_views(".").len() == 3 && version_identifiers(core, true, false)
+}
+
+pub fn control_subject(verb: ServiceVerb, name: str, id: str) -> str fails { Error } {
+    let action = match verb { .Ping => "PING", .Info => "INFO", .Stats => "STATS" }
+    if name.is_empty() {
+        if !id.is_empty() { fail invalid("instance ID requires a service name") }
+        return "$$SRV.$action"
+    }
+    service_name(name)?
+    if id.is_empty() { return "$$SRV.$action.$name" }
+    valid_name(id)?
+    "$$SRV.$action.$name.$id"
+}
+
+test "micro service versions and discovery subjects" {
+    for valid in ["0.0.0", "1.0.0-rc.1+build.009", "2.3.4+other"] { assert valid_service_version(valid) }
+    for bad in ["", "1.0", "01.0.0", "a.2.3", "1.2.3.4", "1.2.3-01", "2.3.4-rc..3", "1.2.3+"] {
+        assert !valid_service_version(bad)
+    }
+    assert control_subject(.Ping, "", "")? == r"$SRV.PING"
+    assert control_subject(.Stats, "Quotes", "a1")? == r"$SRV.STATS.Quotes.a1"
+}
+

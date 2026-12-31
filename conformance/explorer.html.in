@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Blood NATS client · Go test results</title>
+<style>
+:root {
+  --background:#f9fafb; --foreground:#16222c; --muted-foreground:#64717e;
+  --border:#dce3e8; --card:#fff; --accent:#075ca8; --subtle:#f2f6f9;
+  --success:#138465; --destructive:#c74742; --warning:#d69717; --info:#4169bf;
+  font:15px/1.5 system-ui,sans-serif
+}
+@media (prefers-color-scheme:dark) {
+  :root { --background:#13161b; --foreground:#e9edf4; --muted-foreground:#9caabc;
+    --border:#353d45; --card:#1c2229; --accent:#80befe; --subtle:#242c35;
+    --success:#46bf9e; --destructive:#f27a75; --warning:#e8b751; --info:#8aa3f7 }
+}
+/* BARS */
+* { box-sizing:border-box }
+body { margin:0; background:var(--background); color:var(--foreground) }
+main { max-width:1020px; margin:auto; padding:32px 24px 80px }
+h1, h2, p { margin:0 0 10px }
+h1 { font-size:clamp(22px,4vw,32px); letter-spacing:-.04em; line-height:1.2 }
+h2 { font-size:19px; letter-spacing:-.02em }
+a { color:var(--accent); text-underline-offset:3px }
+button, input, select { font:inherit; color:inherit; background:var(--card); padding:8px 11px;
+  border:1px solid var(--border); border-radius:7px; min-width:0 }
+button, select, summary { cursor:pointer }
+button:disabled { opacity:.45; cursor:default }
+button:enabled:hover, summary:hover { background:var(--subtle) }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
+  outline:2px solid var(--accent); outline-offset:2px }
+code, .cmd { font:13px/1.5 ui-monospace,Consolas,monospace; overflow-wrap:anywhere }
+small, .hint { font-size:13px; color:var(--muted-foreground) }
+.eyebrow { font-size:11px; letter-spacing:.12em; text-transform:uppercase; font-weight:650;
+  margin-bottom:8px; color:var(--accent) }
+.block { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px; margin:19px 0 }
+.chart .entry { height:32px }
+.chart .band { height:13px }
+#changes { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:16px 0;
+  font-size:14px; font-variant-numeric:tabular-nums }
+#changes:empty { display:none }
+#changes button { font-size:13px; padding:5px 10px }
+#changes .gain { color:var(--success); font-weight:600 }
+#changes .switch { margin-left:auto }
+#changes button { min-height:32px }
+#children, #go { font-size:14px; margin-top:12px }
+#go { margin-bottom:0 }
+#runs { font-size:13px; margin:16px 0 30px; overflow-wrap:anywhere }
+#runs summary { font-weight:600 }
+#runs ul { margin:10px 0; padding-left:19px }
+#runs li { margin-bottom:6px }
+form { display:grid; grid-template-columns:minmax(190px,1fr) auto auto auto; gap:8px; font-size:14px }
+form.comparing { grid-template-columns:minmax(150px,1fr) auto auto auto auto }
+@media(max-width:940px) {
+  form.comparing { grid-template-columns:1fr 1fr }
+  form.comparing input[type=search] { grid-column:1 / -1 }
+}
+#summary { margin:11px 0; display:flex; flex-wrap:wrap; gap:5px 12px; align-items:baseline; font-size:13px }
+#matches { font-weight:650; font-size:14px }
+#cases { border:1px solid var(--border); border-radius:9px; overflow:hidden; background:var(--card) }
+#cases details+details { border-top:1px solid var(--border) }
+#cases summary { display:grid; gap:7px; grid-template-columns:12px 108px minmax(0,1fr) 145px;
+  align-items:center; list-style:none; padding:12px 14px; font-size:13px }
+#cases summary::-webkit-details-marker { display:none }
+#cases summary::before { content:"›"; font-size:19px; line-height:1; color:var(--muted-foreground) }
+#cases details[open] summary { background:var(--subtle) }
+#cases details[open] summary::before { transform:rotate(90deg) }
+#cases summary small { font-size:12px; text-align:right }
+.status { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:620 }
+.status::before { content:""; flex:0 0 9px; height:9px; border-radius:3px; background:var(--state) }
+.body { padding:15px 20px 17px 32px; font-size:14px; overflow-wrap:anywhere }
+.body .links { display:flex; gap:4px 18px; flex-wrap:wrap; margin:4px 0 10px; font-size:13px }
+.diagnostic { white-space:pre-wrap; background:var(--subtle); padding:9px 12px;
+  border-left:3px solid var(--destructive); line-height:1.5; border-radius:2px }
+.body .cmd { width:100%; padding:5px 9px; margin:2px 0 12px }
+.body ul { list-style:none; padding:0; margin:0 }
+.body li { display:grid; grid-template-columns:109px 1fr; gap:4px 10px; padding:7px 0;
+  align-items:baseline; border-top:1px solid var(--border); font-size:13px }
+.body li p { grid-column:2; margin:0 }
+nav { display:flex; gap:14px; font-size:14px; justify-content:center; align-items:center; margin-top:15px }
+#empty { padding:24px; margin:0 }
+@media(max-width:740px) {
+  main { padding:23px 14px 60px }
+  form { grid-template-columns:1fr 1fr auto }
+  input[type=search] { grid-column:1 / -1 }
+  #cases summary { grid-template-columns:10px 1fr auto; gap:4px 8px; padding:10px }
+  #cases summary code { grid-column:2 / -1; grid-row:2 }
+  #cases summary small { grid-row:1; grid-column:3 }
+  .body { padding:12px }
+  .body li { display:flex; flex-wrap:wrap }
+  .body li p { flex-basis:100% }
+  .block { padding:13px }
+  button, input, select { padding:9px 7px }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="eyebrow">Blood · NATS client</div>
+    <h1>Blood against the nats.go tests</h1>
+    <p id="headline"></p>
+    <p id="meta" class="hint"></p>
+  </header>
+  <section class="block" aria-label="Test outcomes by feature">
+    <!-- CHART -->
+    <div id="changes"></div>
+    <p id="children"></p>
+    <p id="go"></p>
+  </section>
+  <details id="runs">
+    <summary>How the tests were counted</summary>
+    <p>Each Go test function counts once. A pass requires every attempt and all of its named subtests to pass.
+    Partial means the checks that ran succeeded, with at least one difference in coverage.
+    Intermittent means the outcome changed across runs. A failed assertion takes precedence over
+    partial coverage within a run.</p>
+    <p>Go subtests are counted separately and include named parent groups. The utilities cover
+    the benchmark library, synchronized map and timer. The compatibility tests use a local controller.</p>
+    <ul id="builds"></ul>
+    <div id="hashes"></div>
+  </details>
+  <section>
+    <h2>Find a test</h2>
+    <form id="filter">
+      <input type="search" id="query" placeholder="Test, subtest, file or error" aria-label="Search tests" autocomplete="off">
+      <select id="area" aria-label="Feature"><option value="">All features</option></select>
+      <select id="status" aria-label="Outcome"><option value="">All outcomes</option></select>
+      <select id="previous" aria-label="Compare with baseline" hidden><option value="">All histories</option></select>
+      <button type="reset">Reset</button>
+    </form>
+    <div id="summary" aria-live="polite"><span id="matches"></span><span class="hint" id="totals"></span></div>
+    <div id="cases"></div>
+    <nav aria-label="Test pages">
+      <button id="prev">Previous</button>
+      <span id="page"></span>
+      <button id="next">Next</button>
+    </nav>
+  </section>
+  <noscript>Enable JavaScript to search the individual results.</noscript>
+</main>
+<script id="data" type="application/json"><!-- DATA --></script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const data = JSON.parse(byId("data").textContent);
+const {tests, labels} = data;
+const add = (parent, tag, text, css) => {
+  const el = document.createElement(tag);
+  if (css) el.className = css;
+  if (text != null) el.textContent = text;
+  parent.append(el);
+  return el;
+};
+const total = obj => Object.values(obj).reduce((a,b) => a+b, 0);
+const distribution = obj => Object.keys(labels).filter(s => obj[s])
+  .map(s => obj[s].toLocaleString() + " " + labels[s].toLowerCase()).join(" · ");
+function breakdown(byRun) {
+  const groups = new Map();
+  for (const [i, counts] of Object.entries(byRun)) {
+    const run = data.runs[i];
+    const label = run.flags.join(" ") + (run.selection === "all" ? " (full suite)" : " (focused)");
+    if (!groups.has(label)) groups.set(label, {});
+    const totals = groups.get(label);
+    for (const [status,n] of Object.entries(counts)) totals[status] = (totals[status] || 0) + n;
+  }
+  return [...groups].map(([label,counts]) => label + " · " + distribution(counts));
+}
+const all = tests.length, passed = data.counts.pass || 0;
+const active = all - (data.counts.skip || 0);
+byId("headline").textContent = active ?
+  passed + " of " + active + " active tests passed (" + (100*passed/active).toFixed(2) + "%). " +
+  (all-active) + " skipped out of " + all + " total." : "All " + all + " tests skipped.";
+byId("meta").textContent = data.compiler.split(" (")[0] + " · " + data.server +
+  " · " + data.runs[0].started.slice(0,10) + " UTC" + (data.stress ? " · stress tests enabled" : "");
+byId("children").textContent = total(data.nested) ? total(data.nested).toLocaleString() +
+  " named subtests · " + distribution(data.nested) : "";
+for (const [index,c] of data.controls.entries()) {
+  add(byId("go"), "span", "Go run " + (index+1) + " · " + c.go + " with server " + c.server + " · " + distribution(c.counts));
+  add(byId("go"), "br");
+}
+for (const r of data.runs) {
+  const scope = Array.isArray(r.selection) ? r.selection.join(", ") : r.selection;
+  add(byId("builds"), "li", r.started + " · " + r.flags.join(" ") + " · " + r.repetitions +
+      " runs · " + r.jobs + " workers · " + scope);
+}
+for (const c of data.focused) {
+  const size = Object.keys(c.tests).length;
+  const rows = Object.values(c.tests).flat().length;
+  const scope = size+" function"+(size===1 ? "" : "s")+(rows ? " with "+rows+" named subtests" : "");
+  const failures = Object.values(c.failed || {}).reduce((sum,r) => sum + r.counts.fail,0);
+  add(byId("builds"), "li", "Go control · " + c.focus + " · " + scope + " · " +
+      c.repetitions + " repetitions on server " + c.server + " · " +
+      (failures ? failures+" failed function runs" : "all passed"));
+}
+for (const [field,label] of [["client_sha256","Client"],["ports_sha256","Ports"],["inventory_sha256","Go inventory"]]) {
+  add(byId("hashes"),"div",label + " SHA-256 · " + data[field], "hint");
+}
+const badge = (parent,status) => {
+  const el = add(parent,"span",labels[status],"status");
+  el.style.setProperty("--state", "var(--"+status+")");
+};
+const link = (parent, text, href) => {
+  const a = add(parent, "a", text);
+  a.href = href;
+  a.rel = "noreferrer";
+  a.target = "_blank";
+};
+function expand(parent, t) {
+  const section = add(parent,"div",null,"body");
+  const links = add(section,"div",null,"links");
+  link(links,"Original Go test",t.source);
+  if (t.port) link(links,t.port.file + ":" + t.port.line,t.local);
+  link(links,"Permalink","#" + encodeURIComponent(t.key));
+  let info = [];
+  if (t.counts) info.push("Blood · "+distribution(t.counts));
+  if (t.go) t.go.forEach((s,i) => info.push("Go run " + (i+1) + " · " + labels[s]));
+  if (info.length) add(section,"p",info.join("   /   "));
+  if (t.prior) {
+    add(section,"p","Baseline · "+labels[t.prior.status]+" → "+labels[t.status]+
+        (t.prior.regression ? " · Regression detected" : ""),"hint");
+    if (t.prior.detail && t.prior.detail !== t.detail && t.prior.detail !== t.port?.partial)
+      add(section,"p",t.prior.detail,"diagnostic");
+  }
+  if (t.by_run) for (const text of breakdown(t.by_run)) add(section,"div",text,"hint");
+  for (const [index,c] of data.controls.entries()) {
+    const failure = c.failed?.[t.key];
+    if (failure) add(section,"p","Go run "+(index+1)+" · "+failure.subtests.concat(failure.detail).join(" · "),"diagnostic");
+  }
+  for (const c of data.focused) {
+    const names = c.tests[t.key];
+    if (!names) continue;
+    const detail = names.length ? " · "+names.join(", ") : "";
+    const failure = c.failed?.[t.key];
+    const amounts = failure ? distribution(failure.counts) : c.repetitions+" passed";
+    add(section,"p","Go control · "+amounts+" on "+c.server+detail,"hint");
+    if (failure) {
+      for (const [name,counts] of Object.entries(failure.subtests)) {
+        if (counts.fail) add(section,"p","Go control · "+name+" · "+distribution(counts),"diagnostic");
+      }
+    }
+  }
+  if (t.detail && t.detail !== t.port?.partial)
+    add(section,"p",t.detail, t.status === "skip" ? "hint" : "diagnostic");
+  if (t.port?.partial) add(section,"p",t.port.partial);
+  if (t.port) add(section,"div",t.port.function + "() · fixture " + t.port.fixture,"hint");
+  const cmd = add(section,"input",null,"cmd");
+  cmd.readOnly = true;
+  cmd.setAttribute("aria-label","Run this test from the repository root");
+  cmd.value = "python3 conformance/run.py " + (data.stress ? "--stress " : "") + "--exact " + t.key;
+  cmd.onfocus = cmd.onclick = () => cmd.select();
+  if (!t.subtests.length) return;
+  const list = add(section,"ul");
+  for (const [name,status,why,counts,byRun] of t.subtests) {
+    const line = add(list,"li");
+    badge(line,status);
+    const row = add(line,"span");
+    add(row,"code",name);
+    const old = t.prior?.changed?.[name];
+    if (old) {
+      add(row,"small"," · Previously "+labels[old[0]].toLowerCase());
+      if (old[1] && old[1] !== why) add(row,"div",old[1],"diagnostic");
+    }
+    if (counts && Object.keys(counts).length>1) add(row,"small"," · "+distribution(counts));
+    if (byRun) for (const text of breakdown(byRun)) add(row,"div",text,"hint");
+    if (why) add(line,"p",why);
+  }
+}
+
+const area = byId("area"), statusFilter = byId("status"), query = byId("query");
+for (const areaName of [...new Set(tests.map(t => t.group))].sort()) {
+  area.add(new Option(areaName,areaName));
+}
+for (const state of Object.keys(labels)) {
+  if (data.counts[state]) statusFilter.add(new Option(labels[state],state));
+}
+const priorFilter = byId("previous");
+function showGroup(status, prior) {
+  area.value = query.value = "";
+  statusFilter.value = status;
+  priorFilter.value = prior;
+  page = 0;
+  render();
+  byId("filter").scrollIntoView();
+  (prior ? priorFilter : statusFilter).focus();
+}
+function comparison(t, value) {
+  const p = t.prior;
+  if (!p || !value) return true;
+  if (value === "gained") return p.status !== "pass" && t.status === "pass";
+  if (value === "regressed") return p.regression;
+  if (value === "changed") return p.status !== t.status || Object.keys(p.changed).length > 0;
+  return value === p.status;
+}
+if (tests[0]?.prior) {
+  priorFilter.hidden = false;
+  byId("filter").classList.add("comparing");
+  const changes = byId("changes");
+  const initial = tests.filter(t => t.prior.status === "pass").length;
+  add(changes,"strong","Passed · "+initial+" → "+passed);
+  for (const [value,label] of [["gained","New passes"],["regressed","Regressions"],["changed","Any change"]]) {
+    const n = tests.filter(t => comparison(t,value)).length;
+    priorFilter.add(new Option(label+" ("+n+")",value));
+    if (value === "changed" || (value === "regressed" && !n)) continue;
+    const button = add(changes,"button",label+" · "+n,value === "gained" ? "gain" : "");
+    button.onclick = () => showGroup("",value);
+  }
+  for (const state of ["fail","unstable","partial"]) {
+    if (!data.counts[state]) continue;
+    const button = add(changes,"button",labels[state]+" · "+data.counts[state]);
+    button.onclick = () => showGroup(state,"");
+  }
+  if (!tests.some(t => t.prior.regression)) add(changes,"span","No regressions","hint");
+  if (byId("areaChange")) {
+    const toggle = add(changes,"button","Show all outcomes","switch");
+    toggle.setAttribute("aria-controls","areaChange areaStatus");
+    toggle.onclick = () => {
+      const displayStatus = byId("areaStatus").hidden;
+      byId("areaStatus").hidden = !displayStatus;
+      byId("areaChange").hidden = displayStatus;
+      toggle.textContent = displayStatus ? "Compare passes" : "Show all outcomes";
+    };
+  }
+  for (const s of Object.keys(labels)) {
+    if (tests.some(t => t.prior.status===s)) priorFilter.add(new Option("Was "+labels[s].toLowerCase(),s));
+  }
+}
+for (const t of tests) {
+  t.search = [t.key,t.group,t.detail,t.port?.file,t.port?.partial,t.port?.function,t.port?.fixture,
+    ...data.controls.map(c => c.failed?.[t.key]?.detail),t.prior?.detail,
+    ...Object.values(t.prior?.changed || {}).map(change => change[1]),
+    ...t.subtests.flatMap(s => [s[0],s[2]])].join(" ").toLowerCase();
+}
+const pageSize = 30;
+let page = 0;
+function render() {
+  const words = query.value.trim().toLowerCase().split(/\s+/);
+  const selected = tests.filter(t => (!area.value || area.value === t.group) &&
+    (!statusFilter.value || statusFilter.value === t.status) && comparison(t,priorFilter.value) && words.every(w => t.search.includes(w)));
+  const pages = Math.max(1,Math.ceil(selected.length/pageSize));
+  page = Math.min(Math.max(page,0),pages-1);
+  const tally = {};
+  for (const t of selected) tally[t.status] = (tally[t.status] || 0) + 1;
+  byId("totals").textContent = distribution(tally);
+  byId("matches").textContent = selected.length + (selected.length === 1 ? " test" : " tests");
+  byId("page").textContent = (page+1)+" of "+pages;
+  byId("prev").disabled = !page;
+  byId("next").disabled = page === pages-1;
+  const list = byId("cases");
+  list.replaceChildren();
+  if (!selected.length) add(list,"p","No matches. Try a different search or reset the filters.","hint").id = "empty";
+  for (const t of selected.slice(page*pageSize,(page+1)*pageSize)) {
+    const details = add(list,"details");
+    const summary = add(details,"summary");
+    badge(summary,t.status);
+    add(summary,"code",t.key);
+    add(summary,"small",t.group);
+    details.ontoggle = () => {
+      if (details.open && details.children.length === 1) expand(details,t);
+    };
+    if (selected.length === 1) details.open = true;
+  }
+}
+byId("filter").oninput = () => { page = 0; render(); };
+byId("filter").onsubmit = e => { e.preventDefault(); page = 0; render(); };
+byId("filter").onreset = () => { page = 0; queueMicrotask(render); };
+for (const [id,offset] of [["prev",-1],["next",1]]) {
+  byId(id).onclick = () => {
+    page += offset; render();
+    byId("filter").scrollIntoView({block:"start"});
+    byId("cases").querySelector("summary")?.focus({preventScroll:true});
+  };
+}
+function initial() {
+  const target = tests.find(t => encodeURIComponent(t.key) === location.hash.slice(1));
+  if (target) { area.value=""; statusFilter.value=""; priorFilter.value=""; query.value = target.key; page = 0; }
+  render();
+  if (target) {
+    for (const entry of byId("cases").children) {
+      if (entry.querySelector("code")?.textContent === target.key) entry.open = true;
+    }
+    byId("filter").scrollIntoView();
+  }
+}
+window.addEventListener("hashchange",initial);
+initial();
+</script>
+</body>
+</html>

@@ -1,0 +1,176 @@
+namespace nats
+
+test "fragmented message with reply and embedded CRLF followed by a ping" {
+    let raw: [u8] = "MSG foo 12 inbox 4\r\na\r\nb\r\nPING\r\n"
+    let message = Message.empty()
+    let pos: u64 = 0
+    for i in 0..raw.len() - 6 {
+        assert decode(raw[0..i], mut pos, mut message)?.is_none()
+        assert pos == 0
+    }
+    let .Some(.Delivery) = decode(raw, mut pos, mut message)? else { fail Error { reason: "missing message" } }
+    assert message.sid == 12
+    assert message.subject == "foo"
+    assert message.reply == "inbox"
+    assert message.data.to_str()? == "a\r\nb"
+    assert decode(raw, mut pos, mut message)? is .Some(.Ping)
+    assert pos == raw.len()
+}
+
+test "empty and binary messages can share a read" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("MSG a 1 0\r\n\r\nMSG b 2 2\r\n")
+    buf.push_byte(0)
+    buf.push_byte(255)
+    buf.push_str("\r\n")
+    let message = Message.empty()
+    let pos: u64 = 0
+    let a = Message.empty()
+    let .Some(.Delivery) = decode(buf.view_of(), mut pos, mut a)? else { fail Error { reason: "missing a" } }
+    let .Some(.Delivery) = decode(buf.view_of(), mut pos, mut message)? else { fail Error { reason: "missing b" } }
+    assert a.data.len() == 0
+    assert message.data.view_of()[0] == 0
+    assert message.data.view_of()[1] == 255
+    assert pos == buf.len()
+}
+
+test "reject malformed and oversized frames and surface server errors" {
+    for raw in ["PING\n", "MSG a 1 -1\r\n", "MSG a 1 67108865\r\n", "MSG a 1 18446744073709551616\r\n", "MSG a 1 1\r\nx!!", "-ERR 'Unknown'\r\n"] {
+        let message = Message.empty()
+        let pos: u64 = 0
+        let result = try decode(raw, mut pos, mut message)
+        assert result.is_err()
+    }
+}
+
+test "subject wildcards only occupy full tokens in subscriptions" {
+    validate_subject("work.*.done", true)?
+    validate_subject("work.>", true)?
+    for s in ["", ".a", "a..b", "a.", "a.>.b", "a*","a b", "a\r\nPING"] {
+        let result = try validate_subject(s, true)
+        assert result.is_err()
+    }
+    let pub_result = try validate_subject("work.*", false)
+    assert pub_result.is_err()
+}
+
+test "reusable message forgets ack state, reply, headers and old payload" {
+    let m = Message.empty()
+    let pos: u64 = 0
+    let pair = "HMSG foo 2 rep 12 16\r\nNATS/1.0\r\n\r\nabcd\r\nMSG foo 1 0\r\n\r\n"
+    assert decode(pair, mut pos, mut m)? is .Some(.Delivery)
+    assert m.header_bytes == 12 && m.reply == "rep" && m.sid == 2
+    assert m.text()? == "abcd"
+    m.acked = true
+    m.headers.add("Carried", "no")?
+    let cap = m.data.cap()
+    assert decode(pair, mut pos, mut m)? is .Some(.Delivery)
+    assert !m.acked && m.headers.is_empty() && m.header_bytes == 0
+    assert m.sid == 1 && m.subject == "foo" && m.reply == ""
+    assert m.data.len() == 0 && m.data.cap() == cap
+}
+
+test "cached PUB validates every subject change and updates payload size" {
+    let h = PublishHeader {}
+    assert (try prepare_pub(mut h, "", 0)).is_err()
+    prepare_pub(mut h, "one", 10001)?
+    assert h.line.to_str()? == "PUB one 10001\r\n"
+    prepare_pub(mut h, "one", 0)?
+    assert h.line.to_str()? == "PUB one 0\r\n"
+    assert (try prepare_pub(mut h, "o e", 0)).is_err()
+    assert h.line.to_str()? == "PUB one 0\r\n"
+    prepare_pub(mut h, "two", 0)?
+    assert h.line.to_str()? == "PUB two 0\r\n"
+}
+
+test "request subject cache remembers only validated literals" {
+    let h = PublishHeader {}
+    assert (try check_publish_subject(mut h, "")).is_err()
+    check_publish_subject(mut h, "jobs.a")?
+    for _ in 0..2 {
+        assert (try check_publish_subject(mut h, "jobs.*")).is_err()
+        assert h.validated == "jobs.a"
+    }
+    check_publish_subject(mut h, "jobs.b")?
+    assert h.validated == "jobs.b"
+}
+
+test "literal subject scan checks every byte value across vector boundaries" {
+    let buf = std.bytes.Bytes.new()
+    for length in [15u64, 16, 17, 31, 32, 33, 63, 64, 65, 129] {
+        buf.resize(length, 'x')
+        for pos in 0..length {
+            for value in 0..256 {
+                let b = value.to_u8()
+                buf.set(pos, b)
+                let legal = b > 32 && b != 127 && b != '*' && b != '>' &&
+                    (b != '.' || (pos != 0 && pos + 1 < length))
+                assert literal_tokens(buf.view_of()) == legal
+            }
+            if pos + 1 < length {
+                buf.set(pos, '.')
+                buf.set(pos + 1, '.')
+                assert !literal_tokens(buf.view_of())
+                buf.set(pos + 1, 'x')
+            }
+            buf.set(pos, 'x')
+        }
+    }
+    assert valid_subject("münchen.办公室.Δ.order.12345", false)
+    assert !valid_subject("münchen.办公室.Δ.order.*", false)
+    assert valid_subject("münchen.办公室.Δ.order.*", true)
+}
+
+test "request token keeps its full SID and a distinct wildcard branch" {
+    for n in [0u64, 1, 99999999, 100000000, 281474976710655, 281474976710656, std.u64.MAX] {
+        let name = mux_subject("_INBOX.unique", n)
+        assert name.starts_with("_INBOX.uniquer.")
+        if n < 281474976710656 { assert name.len() == "_INBOX.uniquer.".len() + 8 }
+        assert mux_token(name) == .Some(n)
+    }
+    assert mux_subject("_INBOX.unique", 1) == "_INBOX.uniquer.AAAAAAAB"
+    assert mux_subject("_INBOX.unique", std.u64.MAX) == "_INBOX.uniquer.__________8"
+    assert mux_token("_INBOX.x.y").is_none()
+    assert mux_token("_INBOX.x.!!!bad!!").is_none()
+}
+
+test "even relaxed publication validation keeps control framing intact" {
+    validate_publication("a b", true)?
+    for bad in ["", "a\n", "a\r\nb", "a\tb"] {
+        assert (try validate_publication(bad, true)).is_err()
+    }
+}
+
+test "delivery fields accept full-width IDs and reject overflow with leading zeroes" {
+    let m = Message.empty()
+    let pos = 0u64
+    let packet = "mSg\ts\t00018446744073709551615  00001\r\nx\r\n"
+    assert decode(packet, mut pos, mut m)? is .Some(.Delivery)
+    assert m.sid == std.u64.MAX && m.text()? == "x"
+    for bad in ["18446744073709551616", "00018446744073709551616", "1234567890123456789x", "12a"] {
+        for wire in ["MSG s $bad 1\r\nx\r\n", "MSG s 1 $bad\r\nx\r\n"] {
+            pos = 0
+            assert (try decode(wire, mut pos, mut m)).is_err()
+            assert pos == 0
+        }
+    }
+}
+
+test "reusing delivery subjects validates UTF-8 across inline chunk boundaries" {
+    let pos = 0u64
+    let m = Message.empty()
+    let data = "MSG subject.with.enough.bytes.to.reuse 1 0\r\n\r\n"
+    assert decode(data, mut pos, mut m)? is .Some(.Delivery)
+    let subject = "0123456789012345678901Δ.abc"
+    let wire = "MSG $subject 2 0\r\n\r\n"
+    pos = 0
+    assert decode(wire, mut pos, mut m)? is .Some(.Delivery)
+    assert m.subject == subject && m.sid == 2
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("MSG 0123456789012345678901")
+    bad.push_byte(206)
+    bad.push_str(".abc 3 0\r\n\r\n")
+    pos = 0
+    assert (try decode(bad.view_of(), mut pos, mut m)).is_err()
+    assert pos == 0
+}

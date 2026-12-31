@@ -1,0 +1,16 @@
+namespace nats
+
+pub fn ObjectStoreStatus.config(status: ObjectStoreStatus) -> ObjectStoreConfig {
+    let cfg = status.info.config
+    ObjectStoreConfig {
+        bucket: status.bucket.clone(), description: cfg.description.clone(),
+        max_age: cfg.max_age, max_bytes: cfg.max_bytes,
+        storage: cfg.storage, num_replicas: cfg.num_replicas, placement: cfg.placement.clone(),
+        compression: cfg.compression == .S2, metadata: cfg.metadata.clone(),
+    }
+}
+
+pub fn ObjectStoreStatus.is_compressed(status: ObjectStoreStatus) -> bool {
+    status.info.config.compression == .S2
+}
+

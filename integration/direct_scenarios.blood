@@ -1,0 +1,92 @@
+namespace verify
+
+priv fn direct_failures(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let opts = nats.DirectOptions { batch: 3 }
+    let expected: Vec<nats.ErrorKind> = [.Unsupported, .SequenceMismatch, .SequenceMismatch, .Protocol, .Timeout]
+    for kind in expected {
+        let js = nats.JetStream { timeout_ms: if kind == .Timeout { 60 } else { 1500 } }
+        let result = try js.direct_batch(mut c, "DIRECT", opts)
+        let .Err(e) = result else { fail invalid("accepted a broken or incomplete batch") }
+        expect(e.kind == kind, "expected $kind, got ${e.kind} instead")?
+        expect(nats.num_subscriptions(c) == 0, "failed direct request still active")?
+    }
+    nats.flush(mut c)?
+}
+
+priv fn direct_config() -> nats.StreamConfig {
+    nats.StreamConfig { name: "DIRECT", subjects: ["item.*"], storage: .Memory, allow_direct: true }
+}
+
+priv fn page_two(batch: nats.DirectBatch) -> nats.DirectOptions fails { nats.Error } {
+    let .Some(next) = batch.page.next else { fail invalid("no direct continuation") }
+    expect(batch.page.last_seq == batch.messages[batch.messages.len() - 1].seq, "direct last sequence")?
+    expect(next.seq == batch.page.last_seq + 1, "direct resume position")?
+    next.clone()
+}
+
+priv fn scenario_direct(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let stream = js.bind_stream(js.create_stream(mut c, direct_config())?)?
+    let msg = nats.Message.new("item.a", "old")
+    msg.headers.add("Nats-Sequence", "999")?
+    msg.headers.add("Nats-Subject", "unrelated")?
+    let _ = js.publish_msg(mut c, msg)?
+    let _ = js.publish(mut c, "item.b", "second")?
+    let _ = js.publish(mut c, "item.a", "")?
+    let _ = js.publish(mut c, "item.c", "third")?
+    let _ = js.publish(mut c, "item.d", "fourth")?
+    let one = js.direct_get(mut c, "DIRECT", 1)?
+    expect(one.seq == 1 && one.subject == "item.a" && one.headers.last("Nats-Sequence") == "1", "wrong metadata")?
+    let opts = nats.DirectOptions { next_by_subj: "item.a", batch: 1 }
+    let a = stream.direct_batch(mut c, opts)?
+    expect(a.page.pending == 1 && a.messages.len() == 1 && a.messages[0].seq == 1, "filtered page one")?
+    let b = stream.direct_batch(mut c, page_two(a)?)?
+    expect(b.page.pending == 0 && b.messages[0].seq == 3 && b.messages[0].data.len() == 0, "empty direct payload")?
+    let multi = nats.DirectOptions { multi_last: ["item.*"], batch: 2 }
+    let first = js.direct_batch(mut c, "DIRECT", multi)?
+    expect(first.page.up_to_seq == 5 && first.page.pending == 2 && first.messages[0].seq == 2, "multi first")?
+    let next = page_two(first)?
+    let _ = js.publish(mut c, "item.d", "new version")?
+    let _ = js.publish(mut c, "item.e", "new key")?
+    let last = js.direct_batch(mut c, "DIRECT", next)?
+    expect(last.page.next.is_none() && last.messages.len() == 2 && last.messages[1].text()? == "fourth", "unstable snapshot")?
+    let cap = js.direct_batch(mut c, "DIRECT", nats.DirectOptions { max_bytes: 1 })?
+    expect(cap.messages.len() == 1 && cap.page.pending == 6, "byte-limited page")?
+    let tiny = nats.JetStream { max_direct_bytes: 1 }
+    let limited = try tiny.direct_batch(mut c, "DIRECT", opts)
+    expect(limited is .Err(nats.Error { kind: .MaxPayload, .. }), "hard byte limit")?
+    let missing = try stream.direct_batch(mut c, nats.DirectOptions { next_by_subj: "item.none" })
+    expect(missing is .Err(nats.Error { kind: .NotFound, .. }), "missing direct selector")?
+    stream.delete_msg(mut c, 2)?
+    let page = js.direct_batch(mut c, "DIRECT", nats.DirectOptions { seq: 2, batch: 2 })?
+    expect(page.messages[0].seq == 3 && page.messages[1].seq == 4, "deleted sequence")?
+    let count: u64 = 0
+    let stopped = try js.scan_direct(mut c, "DIRECT", nats.DirectOptions {}) { move entry =>
+        count += 1
+        if entry.seq == 3 { fail invalid("callback stopped") }
+    }
+    expect(stopped is .Err(nats.Error { kind: .Invalid, .. }) && count == 2, "scan cancellation")?
+    nats.flush(mut c)?
+    expect(nats.num_subscriptions(c) == 0, "direct subscriptions leaked")?
+}
+
+priv fn shared_direct(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let _ = js.create_stream(direct_config())?
+        let stream = js.stream("DIRECT")?
+        for i in 1..=99 { let _ = js.publish("item.${i % 5}", "value-$i")? }
+        let page = stream.direct_batch_shared(nats.DirectOptions { batch: 65 })?
+        expect(page.messages.len() == 65 && page.page.pending == 34, "large shared direct batch")?
+        let rest = js.direct_batch("DIRECT", page_two(page)?)?
+        expect(rest.messages.len() == 34 && rest.messages[33].seq == 99, "shared continuation")?
+        let opts = nats.DirectOptions { multi_last: ["item.1", "item.3"], up_to_seq: 23 }
+        let found = js.direct_batch("DIRECT", opts)?
+        expect(found.messages.len() == 2 && found.messages[0].seq == 21 && found.messages[1].seq == 23, "historic lookup")?
+        let missing = try js.direct_batch("DIRECT", nats.DirectOptions { seq: 500 })
+        expect(missing is .Err(nats.Error { kind: .NotFound, .. }), "shared direct missing")?
+        let stopped = try js.scan_direct("DIRECT", opts) { move entry => fail invalid(entry.subject) }
+        expect(stopped.is_err(), "handler error swallowed")?
+    }
+    bus.flush()?
+    expect(bus.snapshot()?.subscriptions == 0 && bus.stats()?.pending_msgs == 0, "shared direct leak")?
+}

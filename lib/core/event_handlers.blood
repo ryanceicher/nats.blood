@@ -1,0 +1,59 @@
+namespace nats
+
+@derive(Copy)
+priv struct EventHandler<State> {
+    kind: EventKind,
+    run: fn(State, Event) -> Flow,
+}
+
+/// A listener task owns its callback registrations. The caller supplies
+/// application state at dispatch time. A plain EventListener.listen closure
+/// can handle events directly when it needs effects or captures.
+pub struct EventHandlers<State> {
+    priv entries: Vec<EventHandler<State>> = [],
+}
+
+pub fn EventHandlers.new<State: ?Discard>() -> EventHandlers<State> { EventHandlers {} }
+
+/// Set one callback, or pass None to remove it. Returns whether this
+/// event kind was already registered. Other listeners are unaffected.
+pub fn EventHandlers.set<State: ?Discard>(mut handlers: EventHandlers<State>, kind: EventKind,
+        next: Option<fn(State, Event) -> Flow>) -> bool {
+    for i in 0..handlers.entries.len() {
+        if handlers.entries[i].kind != kind { continue }
+        if next is .Some(run) { handlers.entries[i].run = run }
+        else { return handlers.entries.try_remove(i).is_some() }
+        return true
+    }
+    if next is .Some(run) { handlers.entries.push(EventHandler { kind, run }) }
+    false
+}
+
+/// Inspect the selected handler. The function borrows the table for the
+/// duration of use. Keep the original registration to restore it later.
+pub fn EventHandlers.get<State: ?Discard>(handlers: EventHandlers<State>, kind: EventKind)
+    -> Option<fn(State, Event) -> Flow> from { handlers } {
+    for entry in handlers.entries {
+        if entry.kind == kind { return .Some(entry.run) }
+    }
+    .None
+}
+
+/// For a loop that reconfigures callbacks between individual events.
+pub fn EventHandlers.dispatch<State: ?Discard>(handlers: EventHandlers<State>, state: State, event: Event) -> Flow {
+    let .Some(run) = handlers.get(event.kind) else { return .Continue }
+    run(state, event)
+}
+
+/// Consume this listener until idle timeout, closure or a stop request.
+/// The count excludes events for which no function was registered.
+pub fn EventHandlers.listen<State: ?Discard>(handlers: EventHandlers<State>, listener: EventListener, state: State, idle_ms: u64)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    let handled = 0u64
+    let _ = listener.listen(idle_ms) { e =>
+        let .Some(run) = handlers.get(e.kind) else { return Flow.Continue }
+        handled += 1
+        run(state, e)
+    }?
+    handled
+}

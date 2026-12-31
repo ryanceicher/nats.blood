@@ -1,0 +1,82 @@
+namespace verify
+
+priv fn pressure_delivery(bus: nats.SharedClient, sid: u64, mode: str) needs { std.sys.Clock } fails { nats.Error } {
+    if mode.ends_with("-batch") {
+        let items = bus.next_batch(sid, 8, 1000)?
+        expect(items.len() == 1 && items[0].text()? == "first", "missing pressured batch")?
+    } else {
+        let m = if mode.ends_with("-global") { bus.next_timeout(1000)? } else { bus.next_for(sid, 1000)? }
+        expect(m.sid == sid && m.text()? == "first", "wrong live delivery")?
+    }
+}
+
+priv fn shared_pressure(bus: nats.SharedClient, mode: str)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    if mode.ends_with("-legacy") {
+        let result = try bus.request("absent", "data", 1000)
+        expect(result is .Err(nats.Error { kind: .NoResponders, .. }), "lost status of waiting request")?
+    } else {
+        let sid = bus.subscribe("pressure")?
+        if mode.ends_with("-retained") {
+            bus.set_pending_limits(sid, nats.PendingLimits { messages: 1 })?
+            bus.publish("pressure", "first")?
+            bus.publish("pressure", "second")?
+            bus.flush()?
+            let result = try bus.next_batch(sid, 8, 1000)
+            let .Err(e) = result else { fail invalid("batch read hid dropped message") }
+            expect(e.kind == .SlowConsumer && e.sid == sid, "incorrect batch loss notification")?
+            pressure_delivery(bus, sid, "shared-pressure-batch")?
+            bus.unsubscribe(sid)?
+            return
+        }
+        if mode.ends_with("-bytes") { bus.set_pending_limits(sid, nats.PendingLimits { bytes: 1 })? }
+        bus.auto_unsubscribe(sid, 1)?
+        scope {
+            let reader = fork { pressure_delivery(bus, sid, mode)? }
+            let setup = try {
+                await_active(bus, 1, 0)?
+                bus.publish("pressure", "first")?
+            }
+            let done = std.tasks.Task.join(move reader)
+            result_ok(setup)?
+            result_ok(done)?
+        }
+    }
+    let stats = bus.stats()?
+    expect(stats.dropped == 0 && stats.pending_msgs == 0 && stats.peak_pending_memory == 0, "charged an active delivery")?
+    expect(bus.snapshot()?.subscriptions == 0, "active delivery did not retire subscription")?
+}
+
+priv fn pressure_burst(bus: nats.SharedClient, headers: bool)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("burst")?
+    let overflow = false
+    scope {
+        let reader = fork { bus.next_batch(sid, 8, 1500)? }
+        let setup = try {
+            await_active(bus, 1, 0)?
+            // The scripted peer puts both frames in one socket write.
+            let _ = bus.subscribe("ready")?
+        }
+        let first = std.tasks.Task.join(move reader)
+        result_ok(setup)?
+        // A packet split may let the first call complete before the
+        // second frame arrives. If the second is dropped, report it
+        // without consuming the first.
+        if first is .Err(e) {
+            if !headers || e.kind != .SlowConsumer || e.sid != sid { fail e.clone() }
+            overflow = true
+            first = .Ok(bus.next_batch(sid, 8, 1000)?)
+        }
+        let .Ok(items) = first else { fail invalid("missing retained batch") }
+        expect(items.len() == 1 && items[0].data.view_of()[0] == 'a', "bad batch prefix")?
+    }
+    if overflow {
+        let stats = bus.stats()?
+        expect(stats.dropped == 1 && stats.memory_drops == 1 && stats.pending_memory == 0, "wrong overflow counters")?
+        return
+    }
+    expect(bus.stats()?.dropped == 0, "batch read past available pending memory")?
+    let tail = bus.next_for(sid, 1000)?
+    expect(tail.data.view_of()[0] == 'b' && bus.stats()?.pending_memory == 0, "bad batch suffix")?
+}

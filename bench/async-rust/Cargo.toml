@@ -1,0 +1,30 @@
+[package]
+name = "async-nats-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints.rust]
+warnings = "deny"
+
+[dependencies]
+async-nats = "=0.53.0"
+bytes = "=1.12.2"
+futures-util = "=0.3.34"
+tokio = { version = "=1.55.0", features = ["rt", "rt-multi-thread", "time", "net", "sync", "io-util"] }
+
+[profile.release]
+overflow-checks = true
+
+# Match Cargo's default release settings for the two-client comparison.
+[profile.stock]
+inherits = "release"
+overflow-checks = false
+
+# An independent control for optimized Rust deployments. Keep the checked
+# release profile used by the archived four-client suite unchanged.
+[profile.full-lto]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+overflow-checks = false

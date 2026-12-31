@@ -1,0 +1,116 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/test/object.TestObjectStoreGetObjectContextTimeout js
+// @go test/object.TestObjectStoreGetObjectContextTimeout js
+priv fn object_deadline() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "OBJS")?
+    let data = random_blob(1024)?
+    let _ = store.put_bytes(mut c, "blob", data.view_of())?
+    store.js.timeout_ms = 10
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    scope {
+        let token = std.tasks.scope_token()
+        let expire = fork { let _ = token.wait_timeout(10000000); token.cancel() }
+        let read = try {
+            let reader = store.open_reader(mut c, "blob")?
+            defer release_reader(mut c, move reader)
+            let _ = pause.wait_timeout(15000000)
+            let buf = [0u8; 1]
+            let result = try reader.read(mut c, mut buf[0..0])
+            check(result is .Err(Error { kind: .Timeout, .. }) || result is .Err(Error { kind: .Cancelled, .. }),
+                  "zero-length read ignored expired 10ms deadline")?
+        }
+        std.tasks.Task.join_ok(move expire)
+        joined(move read)?
+    }
+}
+
+// @go jetstream/test/object.TestObjectPutPermissionViolation object-denied
+priv fn object_permission_violation() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 200 }
+    let store = js.create_object_store(mut c, ObjectStoreConfig { bucket: "TEST" })?
+    let failures = ""
+    for timeout in [200u64, 100] {
+        store.js.timeout_ms = timeout
+        let start = std.sys.Clock.now()
+        let result = try store.put_bytes(mut c, "test-object", "test data")
+        let elapsed = (std.sys.Clock.now() - start) / 1000000
+        let denied = false
+        while next_event(mut c) is .Some(event) {
+            if event.kind == .ServerError && event.cause == .Some(.Permission) &&
+               event.detail.contains(r"$O.TEST.C.") { denied = true }
+        }
+        check(denied, "missing chunk publish permission event")?
+        if !(result is .Err(Error { kind: .Timeout, .. })) || elapsed < timeout || (timeout == 100 && elapsed > 200) {
+            let why = if result is .Err(e) { "${e.kind} - ${e.reason}" } else { "success" }
+            failures.push("expected ${timeout}ms timeout, got $why at ${elapsed}ms ")
+        }
+    }
+    check(failures.is_empty(), failures)?
+}
+
+// @go test/norace.TestNoRaceObjectDoublePut js
+priv fn object_big_overwrite() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "OBJS")?
+    let _ = store.put_bytes(mut c, "A", repeated("A", 1000000))?
+    let data = repeated("a", 20000000)
+    let _ = store.put_bytes(mut c, "A", data)?
+    let got = store.get_bytes(mut c, "A")?
+    check(std.bytes.eq(got.view_of(), data), "overwritten object")?
+}
+
+priv fn object_slow_source(mut c: Client, store: ObjectStore) needs { TestHost } fails { Error } {
+    let delay = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move delay)
+    let reads: u64 = 0
+    let result = try store.put_from(mut c, ObjectMeta { name: "TEST" }) { buf, _limit =>
+        if reads == 1000 { 0u64 }
+        else {
+            reads += 1
+            // Go's source sleeps independently of the operation's context.
+            // Avoid crediting the client for cancellation inside the source.
+            let _ = delay.wait_timeout(10000000)
+            buf.push_byte('A')
+            1u64
+        }
+    }
+    check(result.is_err(), "slow put ignored cancellation")?
+}
+
+// @go test/norace.TestNoRaceObjectContextOpt js
+priv fn object_cancel_transfer() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let store = test_store(mut c, "OBJS")?
+    store.js.timeout_ms = 2000
+    let start = std.sys.Clock.now()
+    let put_ok = scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork { let _ = token.wait_timeout(100000000); token.cancel() }
+        let result = try object_slow_source(mut c, store)
+        let duration = std.sys.Clock.now() - start
+        std.tasks.Task.join_ok(move cancel)
+        result.is_ok() && duration <= 1000000000
+    }
+    let empty = store.status(mut c)?.info.state.messages == 0
+    let blob = random_blob(16 * 1024 * 1024)?
+    let _ = store.put_bytes(mut c, "BLOB", blob.view_of())?
+    let begin = std.sys.Clock.now()
+    let get_ok = scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork { let _ = token.wait_timeout(10000000); token.cancel() }
+        let result = try store.get_bytes(mut c, "BLOB")
+        let duration = std.sys.Clock.now() - begin
+        std.tasks.Task.join_ok(move cancel)
+        result.is_err() && duration <= 2500000000
+    }
+    check(put_ok && empty && get_ok, "cancelled put within 1s=$put_ok, cleaned up=$empty, cancelled get within 2.5s=$get_ok")?
+}

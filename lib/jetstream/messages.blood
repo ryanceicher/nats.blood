@@ -1,0 +1,273 @@
+namespace nats
+
+/// Batch reserves a second batch at the threshold. Window refills only
+/// the used part of the original allowance once below the threshold.
+@derive(Copy, Eq)
+pub enum PrefetchMode { Batch, Window }
+
+pub struct ConsumeOptions {
+    fetch: FetchOptions = FetchOptions { batch: 128, wait_ms: 30000 },
+    /// Start a second pull as the remaining count reaches the threshold.
+    /// Zero keeps one outstanding pull unless prefetch_bytes is set.
+    prefetch: u64 = 0,
+    /// Also prefetch when at most this many bytes remain in a byte-limited pull.
+    prefetch_bytes: u64 = 0,
+    prefetch_mode: PrefetchMode = .Batch,
+    stop_after: u64 = 0,
+    /// Maximum consecutive recoveries per Next, also bounded by its
+    /// deadline. Zero disables automatic recovery.
+    max_recoveries: u64 = 16,
+    error_on_missing_heartbeat: bool = false,
+    /// Return the server shutdown advisory before awaiting recovery.
+    /// A subsequent next or consume resumes the same iterator.
+    report_disconnects: bool = false,
+}
+
+/// Continuous consumption with at most two in-flight pull requests. Ownership
+/// of each returned message passes to the caller. Deadlines are per next call.
+pub linear struct Messages {
+    initial_pending: u64 = 0,
+    consumer: Consumer,
+    delivered: u64 = 0,
+    recoveries: u64 = 0,
+    priv js: JetStream,
+    priv opts: ConsumeOptions,
+    priv active: Fetch,
+    priv ahead: Option<Fetch>,
+    priv ordered: Option<OrderedState> = .None,
+    priv stopped: bool = false,
+    priv draining: bool = false,
+    priv drain_target: u64 = 0,
+    priv retry_at: u64 = 0,
+}
+
+pub fn Messages.outstanding_pulls(s: Messages) -> u64 {
+    if s.stopped { return 0 }
+    let n = if s.active.progress.done { 0u64 } else { 1u64 }
+    if s.ahead.is_some() { n + 1 } else { n }
+}
+
+priv fn bounded_fetch(opts: ConsumeOptions, delivered: u64) -> FetchOptions {
+    let fetch = opts.fetch.clone()
+    if opts.stop_after != 0 {
+        fetch.batch = std.num.min(fetch.batch, opts.stop_after - std.num.min(opts.stop_after, delivered))
+    }
+    if fetch.heartbeat_ms.is_none() && !fetch.no_wait && fetch.wait_ms >= 200 {
+        fetch.heartbeat_ms = .Some(std.num.min(5000u64, fetch.wait_ms / 2))
+    }
+    fetch
+}
+
+priv fn validate_consume(opts: ConsumeOptions) fails { Error } {
+    if opts.prefetch >= opts.fetch.batch { fail invalid("prefetch must be smaller than batch") }
+    if opts.prefetch_bytes != 0 && opts.prefetch_bytes >= opts.fetch.max_bytes {
+        fail invalid("prefetch_bytes must be smaller than max_bytes")
+    }
+    if uses_prefetch(opts) && opts.fetch.no_wait {
+        fail invalid("prefetch requires a waiting fetch")
+    }
+}
+
+priv fn uses_prefetch(opts: ConsumeOptions) -> bool { opts.prefetch != 0 || opts.prefetch_bytes != 0 }
+
+priv fn next_prefetch(opts: ConsumeOptions, progress: FetchProgress, delivered: u64) -> Option<FetchOptions> {
+    if !uses_prefetch(opts) || progress.done { return .None }
+    let left = progress.batch - progress.received
+    // A subject plus the shortest possible ACK reply cannot fit in
+    // these last bytes. Queue the next request now. Leave the old inbox
+    // open for the server's end-of-batch frame to preserve pull order.
+    let too_small = progress.received != 0 && progress.max_bytes > progress.bytes &&
+                    progress.max_bytes - progress.bytes < 1 + r"$JS.ACK.S.C.1.1.1.1.0".len()
+    let by_count = opts.prefetch != 0 && (left < opts.prefetch || too_small ||
+                   (opts.prefetch_mode == .Batch && left == opts.prefetch))
+    let by_size = opts.prefetch_bytes > 0 && progress.max_bytes - progress.bytes <= opts.prefetch_bytes
+    if !by_count && !by_size { return .None }
+    let expected = delivered + left
+    if opts.stop_after > 0 && expected >= opts.stop_after { return .None }
+    let fetch = bounded_fetch(opts, expected)
+    if by_size && opts.prefetch_mode == .Window {
+        // Byte windows replenish only the amount already consumed.
+        // With a count threshold, max_bytes is a per-request ceiling.
+        fetch.max_bytes = opts.fetch.max_bytes - (progress.max_bytes - progress.bytes)
+    } else if opts.prefetch_mode == .Window {
+        fetch.batch = std.num.min(fetch.batch, opts.fetch.batch - left)
+    }
+    if !progress.pin_id.is_empty() { fetch.pin_id = progress.pin_id.clone() }
+    .Some(fetch)
+}
+
+pub fn JetStream.messages(js: JetStream, mut c: Client, key: Consumer, opts: ConsumeOptions)
+    -> Messages needs { Network } fails { Error } {
+    validate_consume(opts)?
+    let first = js.start_fetch(mut c, key, bounded_fetch(opts, 0))?
+    Messages {
+        consumer: key.clone(), js: js.clone(), opts: opts.clone(), active: first, ahead: .None,
+    }
+}
+
+priv fn drop_ahead(mut s: Messages, mut c: Client) {
+    let ahead = s.ahead.take()
+    match move ahead {
+        .Some(f) => release_fetch(mut c, move f),
+        .None => {},
+    }
+}
+
+priv fn maybe_prefetch(mut s: Messages, mut c: Client) needs { Network } fails { Error } {
+    if s.stopped || s.draining || s.ahead.is_some() { return }
+    let .Some(opts) = next_prefetch(s.opts, s.active.progress, s.delivered) else { return }
+    let ahead = s.js.start_fetch(mut c, s.consumer, opts)?
+    let old = std.mem.replace(mut s.ahead, .Some(ahead))
+    match move old {
+        .Some(f) => release_fetch(mut c, move f),
+        .None => {},
+    }
+}
+
+priv fn replace_pull(mut s: Messages, mut c: Client, move f: Fetch) {
+    let previous = std.mem.replace(mut s.active, move f)
+    release_fetch(mut c, move previous)
+}
+
+priv fn refill(mut s: Messages, mut c: Client) needs { Network } fails { Error } {
+    let ahead = s.ahead.take()
+    match move ahead {
+        .Some(f) => replace_pull(mut s, mut c, move f),
+        .None => {
+            let opts = bounded_fetch(s.opts, s.delivered)
+            opts.pin_id = s.active.progress.pin_id.clone()
+            let fresh = s.js.start_fetch(mut c, s.consumer, opts)?
+            replace_pull(mut s, mut c, move fresh)
+        },
+    }
+}
+
+priv fn recover_feed(mut s: Messages, mut c: Client, deadline: u64) needs { Network } fails { Error } {
+    drop_ahead(mut s, mut c)
+    if c.status == .Disconnected {
+        if c.options.max_reconnect == 0 { fail Error { kind: .Disconnected, reason: "cannot resume pull" } }
+        reconnect_before(mut c, deadline)?
+    }
+    if s.ordered.is_some() { reset_ordered(mut s, mut c)? }
+    s.active.progress.pin_id = ""
+    refill(mut s, mut c)?
+    s.recoveries += 1
+}
+
+/// None means stop_after was reached, a no-wait fetch was exhausted or the
+/// subscription was stopped. A caller timeout leaves the active pull intact.
+pub fn Messages.next(mut s: Messages, mut c: Client, timeout_ms: u64)
+    -> Option<Message> needs { Network } fails { Error } {
+    let msg = Message.empty()
+    if !s.next_into(mut c, mut msg, timeout_ms)? { return .None }
+    .Some(msg)
+}
+
+/// Reuse a message across pulls and reconnects. As with Fetch.next_into,
+/// the destination is empty after a false result or error.
+pub fn Messages.next_into(mut s: Messages, mut c: Client, mut msg: Message, timeout_ms: u64)
+    -> bool needs { Network } fails { Error } {
+    next_continuous(mut s, mut c, mut msg, timeout_ms, false)?
+}
+
+priv fn next_continuous(mut s: Messages, mut c: Client, mut msg: Message, timeout_ms: u64, callback: bool)
+    -> bool needs { Network } fails { Error } {
+    next_until(mut s, mut c, mut msg, deadline_ms(timeout_ms), callback)?
+}
+
+priv fn next_until(mut s: Messages, mut c: Client, mut msg: Message, deadline: u64, callback: bool)
+    -> bool needs { Network } fails { Error } {
+    errdefer { msg = Message.empty() }
+    check_fetch_owner(s.active, c)?
+    if s.stopped { msg = Message.empty(); return false }
+    if s.draining {
+        let .Some(queued) = drained_message(mut s, mut c)? else { msg = Message.empty(); return false }
+        msg = queued
+        return true
+    }
+    let failures: u64 = 0
+    loop {
+        if end_reached(s) { s.stop(mut c); msg = Message.empty(); return false }
+        let _ = remaining(deadline)?
+        if s.active.progress.done {
+            await_pull_retry(mut s.retry_at, deadline)?
+            refill(mut s, mut c)?
+        }
+        maybe_prefetch(mut s, mut c)?
+        let outcome = try read_feed(mut s, mut c, mut msg, deadline)
+        match move outcome {
+            .Ok(true) => {
+                if advance_cursor(mut s, msg)? {
+                    s.delivered += 1
+                    return true
+                }
+                if failures >= s.opts.max_recoveries {
+                    fail Error { kind: .SequenceMismatch, reason: "ordered consumer sequence mismatch" }
+                }
+            },
+            .Ok(false) => continue,
+            .Err(e) => {
+                if e.kind == .Closed || (e.kind == .Deleted && s.ordered.is_none()) {
+                    s.stop(mut c)
+                    fail e.clone()
+                }
+                if e.kind == .NoResponders {
+                    event(mut c, error_event(.ServerError, e))
+                    // Callbacks see the advisory immediately. A synchronous
+                    // iterator with heartbeat monitoring waits for its timer.
+                    if s.ordered.is_none() && !callback && s.opts.error_on_missing_heartbeat &&
+                       s.active.progress.heartbeat_ms > 0 { continue }
+                    if s.ordered.is_none() && !s.opts.fetch.no_wait && !s.opts.error_on_missing_heartbeat &&
+                       failures < s.opts.max_recoveries {
+                        failures += 1
+                        s.recoveries += 1
+                        end_fetch(mut s.active)
+                        if s.ahead.is_none() { s.retry_at = next_pull_retry(failures) }
+                        continue
+                    }
+                }
+                if e.kind == .Disconnected && s.opts.report_disconnects && e.code == 409 {
+                    s.active.progress.done = true
+                    fail e.clone()
+                }
+                if failures < s.opts.max_recoveries && !s.opts.fetch.group.is_empty() &&
+                   s.ahead is .Some(other) &&
+                   lost_priority_pull(s.active.progress, other.progress, e, deadline,
+                                      s.opts.error_on_missing_heartbeat) is .Some(index) {
+                    if index == 0 { end_fetch(mut s.active) } else { drop_ahead(mut s, mut c) }
+                    s.recoveries += 1
+                    failures += 1
+                    continue
+                }
+                let can_reset = e.kind == .Disconnected || (e.kind == .MissedHeartbeat && !s.opts.error_on_missing_heartbeat) || e.code == 423 ||
+                                (e.kind == .Timeout && deadline > s.active.progress.deadline) ||
+                                (s.ordered.is_some() && (e.kind == .Deleted || e.kind == .NoResponders))
+                if !can_reset || failures >= s.opts.max_recoveries { fail e.clone() }
+            },
+        }
+        failures += 1
+        recover_feed(mut s, mut c, deadline)?
+    }
+}
+
+pub fn Messages.stop(mut s: Messages, mut c: Client) {
+    if s.stopped || s.active.owner != c.inbox_id { return }
+    s.stopped = true
+    end_fetch(mut s.active)
+    drop_ahead(mut s, mut c)
+    if c.subs.get_view(s.active.sid) is .Some(sub) && sub.subject == s.active.reply {
+        retire(mut c, s.active.sid)
+    }
+}
+
+pub fn release_messages(mut c: Client, move s: Messages) needs { Network } {
+    let Messages { active, ahead, consumer, ordered, js, .. } = s
+    let owned = active.owner == c.inbox_id
+    release_fetch(mut c, move active)
+    match move ahead {
+        .Some(f) => release_fetch(mut c, move f),
+        .None => {},
+    }
+    if owned && ordered.is_some() { retire_ordered(js, mut c, consumer) }
+}
+

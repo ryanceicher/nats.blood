@@ -1,0 +1,7 @@
+target-version = "py311"
+line-length = 120
+src = [".", "bench", "tests", "tools", "conformance"]
+extend-exclude = ["bench/bin", "bench/async-rust/target", "dist"]
+
+[lint]
+select = ["B", "E4", "E7", "E9", "F", "I", "PGH003", "PGH004", "PLE", "RUF100", "RUF102", "UP017", "UP022", "UP035", "W291", "W292", "W293"]

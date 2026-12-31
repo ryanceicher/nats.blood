@@ -1,0 +1,43 @@
+namespace verify
+
+priv fn shared_atomic_checks(s: nats.SharedJetStream, bus: nats.SharedClient)
+    needs { nats.Messaging, nats.Inboxes, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let _ = s.create_stream(nats.StreamConfig {
+        name: "ATOMIC", storage: .Memory, subjects: ["txn.*"], allow_atomic: true,
+    })?
+    let b = s.begin_atomic("ATOMIC")?
+    defer nats.release_shared_atomic(move b)
+    b.append("txn.1", "first", nats.PublishOptions {})?
+    b.append("txn.2", "second", nats.PublishOptions {})?
+    expect(b.count() == 2 && !b.closed() && s.stream_info("ATOMIC")?.state.messages == 0, "early commit")?
+    let commit = b.commit()?
+    expect(commit.batch == b.id() && commit.seq == 2 && commit.count == 2, "shared atomic commit")?
+    expect((try b.commit()) is .Err(nats.Error { kind: .Closed, .. }), "shared double commit")?
+    let conflict = s.begin_atomic("ATOMIC")?
+    defer nats.release_shared_atomic(move conflict)
+    conflict.append("txn.3", "stale", nats.PublishOptions {})?
+    let opts = nats.PublishOptions { expected_last_seq: .Some(0) }
+    expect((try conflict.commit_with("txn.4", "bad", opts)).is_err() && conflict.closed(), "stale commit")?
+    let msg: Vec<nats.Message> = []
+    for i in 0..100 { msg.push(nats.Message.new("txn.$i", "$i")) }
+    let ack = s.publish_atomic("ATOMIC", msg)?
+    expect(ack.count == 100 && ack.seq == 102 && s.get_msg("ATOMIC", 102)?.text()? == "99", "shared pipeline")?
+    let incomplete = s.begin_atomic("ATOMIC")?
+    defer nats.release_shared_atomic(move incomplete)
+    incomplete.append("txn.x", "lost", nats.PublishOptions {})?
+    bus.force_reconnect(1000)?
+    expect((try incomplete.commit()) is .Err(nats.Error { kind: .Disconnected, .. }), "replayed after reconnect")?
+    expect(s.stream_info("ATOMIC")?.state.messages == 102, "partial atomic publication")?
+    let _ = s.create_stream(nats.StreamConfig {
+        name: "TOTAL", storage: .Memory, subjects: ["count.*"], allow_msg_counter: true,
+    })?
+    expect(s.increment("count.jobs", 3)?.value == "3", "shared increment")?
+    let _ = s.increment("count.jobs", -1)?
+    expect(s.counter_value("TOTAL", "count.jobs")? == "2", "shared counter")?
+}
+
+priv fn shared_atomic(bus: nats.SharedClient)
+    needs { std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } { shared_atomic_checks(nats.SharedJetStream {}, bus)? }
+    expect(bus.snapshot()?.subscriptions == 0, "shared batch inbox leak")?
+}

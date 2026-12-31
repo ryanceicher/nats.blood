@@ -1,0 +1,189 @@
+namespace nats
+
+@derive(Copy, Eq, Show)
+pub enum KeyValueOp { Put, Delete, Purge }
+
+pub struct KeyValueEntry {
+    bucket: str,
+    key: str,
+    value: std.bytes.Bytes,
+    revision: u64,
+    created: std.time.Timestamp,
+    delta: u64 = 0,
+    operation: KeyValueOp,
+}
+
+pub fn KeyValueEntry.text(entry: KeyValueEntry) -> str fails { Error } {
+    entry.value.to_str() catch { _ => fail invalid("value is not UTF-8") }
+}
+
+pub fn valid_key(key: str, wildcard: bool) -> bool {
+    if !valid_subject(key, wildcard) { return false }
+    let key_bytes: [u8] = key
+    for b in key_bytes {
+        if name_char(b) || b == '/' || b == '=' || b == '.' { continue }
+        if wildcard && (b == '*' || b == '>') { continue }
+        return false
+    }
+    true
+}
+
+priv fn check_key(key: str) fails { Error } {
+    if !valid_key(key, false) { fail invalid("invalid key") }
+}
+
+priv fn kv_operation(headers: Headers) -> KeyValueOp {
+    let op = headers.get("KV-Operation")
+    if op == "DEL" { return .Delete }
+    if op == "PURGE" { return .Purge }
+    let marker = headers.get("Nats-Marker-Reason")
+    if marker == "Remove" { return .Delete }
+    if marker == "MaxAge" || marker == "Purge" { return .Purge }
+    .Put
+}
+
+priv fn missing_key() -> Error {
+    Error { kind: .NotFound, code: 404, reason: "key not found" }
+}
+
+priv fn parse_time(raw: str) -> std.time.Timestamp fails { Error } {
+    std.time.parse_rfc3339(raw) catch { _ => fail Error { reason: "invalid JetStream timestamp" } }
+}
+
+/// Read a revision including delete or purge markers. Revision zero means
+/// the newest entry. A revision belonging to a different key is never returned.
+pub fn KeyValue.entry(kv: KeyValue, mut c: Client, key: str, revision: u64) -> KeyValueEntry
+    needs { Network } fails { Error } {
+    read_entry(kv, key, revision) { opts => kv.js.get_message(mut c, kv.stream, opts, kv.direct)? }?
+}
+
+priv fn read_entry(kv: KeyValue, key: str, revision: u64, get: GetOptions -> StoredMessage fails E)
+    -> KeyValueEntry fails { Error, E } {
+    check_key(key)?
+    let subject = "${kv.read_prefix}$key"
+    let opts = GetOptions { seq: revision }
+    if revision == 0 { opts.last_by_subj = subject.clone() }
+    let msg = get(opts)?
+    if msg.subject != subject { fail missing_key() }
+    KeyValueEntry {
+        bucket: kv.bucket.clone(), key: key.clone(), value: msg.data,
+        revision: msg.seq, operation: kv_operation(msg.headers), created: parse_time(msg.time)?,
+    }
+}
+
+pub fn KeyValue.get_revision(kv: KeyValue, mut c: Client, key: str, revision: u64)
+    -> KeyValueEntry needs { Network } fails { Error } {
+    require_value(kv.entry(mut c, key, revision)?)?
+}
+
+priv fn require_value(move e: KeyValueEntry) -> KeyValueEntry fails { Error } {
+    if e.operation != .Put { fail Error { kind: .Deleted, code: 404, reason: "key deleted" } }
+    e
+}
+
+pub fn KeyValue.get(kv: KeyValue, mut c: Client, key: str) -> KeyValueEntry
+    needs { Network } fails { Error } {
+    kv.get_revision(mut c, key, 0)?
+}
+
+priv fn write_entry(kv: KeyValue, mut c: Client, key: str, data: [u8], opts: PublishOptions)
+    -> u64 needs { Network } fails { Error } {
+    check_key(key)?
+    check_key_ttl(kv, opts)?
+    let subject = "${kv.write_prefix}$key"
+    kv.js.publish_with(mut c, subject, data, opts)?.seq
+}
+
+priv fn check_key_ttl(kv: KeyValue, opts: PublishOptions) fails { Error } {
+    if !opts.ttl.is_empty() && !kv.allow_ttl {
+        fail Error { kind: .Unsupported, reason: "bucket does not enable per-key TTL" }
+    }
+}
+
+pub fn KeyValue.put(kv: KeyValue, mut c: Client, key: str, value: [u8]) -> u64
+    needs { Network } fails { Error } {
+    write_entry(kv, mut c, key, value, PublishOptions {})?
+}
+
+pub fn KeyValue.put_with_ttl(kv: KeyValue, mut c: Client, key: str, value: [u8], ttl: str)
+    -> u64 needs { Network } fails { Error } {
+    write_entry(kv, mut c, key, value, PublishOptions { ttl: ttl.clone() })?
+}
+
+pub fn KeyValue.update(kv: KeyValue, mut c: Client, key: str, value: [u8], revision: u64)
+    -> u64 needs { Network } fails { Error } {
+    write_entry(kv, mut c, key, value, PublishOptions { expected_last_subject_seq: .Some(revision) })?
+}
+
+priv fn create_options(ttl: str) -> PublishOptions {
+    PublishOptions { expected_last_subject_seq: .Some(0), ttl: ttl.clone() }
+}
+
+priv fn can_recreate(e: Error) -> bool { e.err_code == 10071 || e.err_code == 10164 }
+
+pub fn KeyValue.create_with_ttl(kv: KeyValue, mut c: Client, key: str, value: [u8], ttl: str)
+    -> u64 needs { Network } fails { Error } {
+    let opts = create_options(ttl)
+    let first = try write_entry(kv, mut c, key, value, opts)
+    match first {
+        .Ok(revision) => return revision,
+        .Err(e) => {
+            if !can_recreate(e) { fail e }
+            // Recreate a deleted key only if its tombstone is still current.
+            let prior = kv.entry(mut c, key, 0)?
+            if prior.operation == .Put { e.reason.push(": key exists"); fail e }
+            opts.expected_last_subject_seq = .Some(prior.revision)
+            return write_entry(kv, mut c, key, value, opts)?
+        },
+    }
+}
+
+pub fn KeyValue.create(kv: KeyValue, mut c: Client, key: str, value: [u8]) -> u64
+    needs { Network } fails { Error } {
+    kv.create_with_ttl(mut c, key, value, "")?
+}
+
+pub struct DeleteOptions {
+    revision: Option<u64> = .None,
+    purge: bool = false,
+    ttl: str = "",
+}
+
+pub fn KeyValue.delete_with(kv: KeyValue, mut c: Client, key: str, opts: DeleteOptions) -> u64
+    needs { Network } fails { Error } {
+    write_entry(kv, mut c, key, "", delete_options(opts)?)?
+}
+
+priv fn delete_options(opts: DeleteOptions) -> PublishOptions fails { Error } {
+    let pub_opts = PublishOptions { expected_last_subject_seq: opts.revision }
+    if opts.purge {
+        pub_opts.headers.set("KV-Operation", "PURGE")?
+        pub_opts.rollup = "sub"
+        pub_opts.ttl = opts.ttl.clone()
+    } else {
+        if !opts.ttl.is_empty() { fail invalid("delete TTL requires purge") }
+        pub_opts.headers.set("KV-Operation", "DEL")?
+    }
+    pub_opts
+}
+
+pub fn KeyValue.delete(kv: KeyValue, mut c: Client, key: str) -> u64 needs { Network } fails { Error } {
+    kv.delete_with(mut c, key, DeleteOptions {})?
+}
+
+pub fn KeyValue.purge(kv: KeyValue, mut c: Client, key: str) -> u64 needs { Network } fails { Error } {
+    kv.delete_with(mut c, key, DeleteOptions { purge: true })?
+}
+
+test "KV key and bucket grammar" {
+    assert valid_key("team.eu/a=3-x", false)
+    assert valid_bucket("deploy_1")
+    for bad in [".", "bad key", "x.", ".x", "x..y", "x.>", "*", "x+", "x:y"] {
+        assert !valid_key(bad, false)
+        assert !valid_bucket(bad)
+    }
+    assert valid_key("a.*.>", true) && !valid_key("a.>.b", true)
+    let bad = try kv_config(KeyValueConfig { bucket: "a", history: 65 })
+    assert bad.is_err()
+}
+

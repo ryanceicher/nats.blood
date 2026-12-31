@@ -1,0 +1,56 @@
+namespace verify
+
+priv fn gather_with_limit(bus: nats.SharedClient, count: u64, bytes: u64, stop: bool)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let opts = nats.ReplyOptions { limit: count, max_bytes: bytes, stop_on_empty: stop, idle_ms: 40 }
+    let headers = nats.Headers {}
+    headers.set("Format", "stream")?
+    let replies = bus.request_replies("many", headers, "send", opts)?
+    defer nats.release_shared_replies(bus, move replies)
+    let request = bus.next_timeout(1000)?
+    expect(request.subject == "many" && request.headers.get("Format") == "stream", "multiple request headers")?
+    for value in ["one", "two", "", "later"] { bus.respond(request, value)? }
+    bus.flush()?
+    expect((try bus.next_timeout(5)) is .Err(nats.Error { kind: .Timeout, .. }), "public reader took a reply")?
+    let .Some(first) = replies.next(bus)? else { fail invalid("missing first reply") }
+    expect(first.text()? == "one", "wrong first reply")?
+    if bytes < 6 {
+        expect((try replies.next(bus)) is .Err(nats.Error { kind: .MaxPayload, .. }), "ignored reply byte limit")?
+    } else {
+        let .Some(second) = replies.next(bus)? else { fail invalid("missing second reply") }
+        expect(second.text()? == "two", "wrong second reply")?
+    }
+    expect(replies.next(bus)?.is_none() && replies.next(bus)?.is_none(), "reply stream not finished")?
+}
+
+priv fn shared_gather(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("many")?
+    gather_with_limit(bus, 2, 50, false)?
+    gather_with_limit(bus, 8, 5, false)?
+    gather_with_limit(bus, 8, 50, true)?
+    let other = bus.subscribe("many")?
+    scope {
+        let a = fork { respond_loop(bus, sid, 1)? }
+        let b = fork { respond_loop(bus, other, 1)? }
+        let response = try bus.request_many("many", "hello", nats.ReplyOptions { idle_ms: 75 })
+        let first = std.tasks.Task.join(move a)
+        let second = std.tasks.Task.join(move b)
+        result_ok(first)?
+        result_ok(second)?
+        let .Ok(all) = response else { fail invalid("scatter/gather failed") }
+        expect(all.len() == 2 && all[0].text()? == "hello" && all[1].text()? == "hello", "idle reply count")?
+    }
+    bus.unsubscribe(other)?
+    scope {
+        let task = fork { bus.request_many("many", "", nats.ReplyOptions { timeout_ms: 30000 })? }
+        let request = try bus.next_for(sid, 500)
+        std.tasks.Task.cancel(move task)
+        if request is .Err(e) { fail e }
+    }
+    bus.unsubscribe(sid)?
+    let missing = try bus.request_many("many", "", nats.ReplyOptions {})
+    expect(missing is .Err(nats.Error { kind: .NoResponders, .. }), "gather 503")?
+    let invalid_options = try bus.request_many("many", "", nats.ReplyOptions { limit: 0 })
+    expect(invalid_options is .Err(nats.Error { kind: .Invalid, .. }), "empty reply limit")?
+    expect(bus.snapshot()?.subscriptions == 0, "gather leaked an inbox")?
+}

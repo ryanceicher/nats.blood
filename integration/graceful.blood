@@ -1,0 +1,92 @@
+namespace verify
+
+priv fn graceful_direct() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let opts = nats.Options { servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL] }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let client = nats.connect_with(opts)?
+    defer nats.close(move client)
+    let inbox = nats.subscribe(mut client, "done")?
+    let a = nats.subscribe(mut c, "a")?
+    let b = nats.subscribe(mut c, "b")?
+    nats.flush(mut c)?
+    nats.publish_request(mut client, "b", "done", "one")?
+    nats.publish_request(mut client, "a", "done", "two")?
+    nats.publish_request(mut client, "b", "done", "three")?
+    nats.flush(mut client)?
+    expect((try nats.drain(mut c, 0)) is .Err(nats.Error { kind: .Timeout, .. }), "zero timeout drain")?
+    expect(nats.status(c) == .Connected && (try nats.drain(mut c, 1000)).is_err(), "drain discarded a delivery")?
+    expect(nats.status(c) == .Draining, "missing draining status")?
+    let aborted = try nats.drain_with(mut c, 1000) { _, m =>
+        expect(m.sid == b && m.text()? == "one", "drain order")?
+        fail invalid("deliberate handler failure")
+    }
+    expect(aborted is .Err(nats.Error { reason: "deliberate handler failure", .. }), "drain swallowed error")?
+    let n = nats.drain_with(mut c, 1000) { socket, m =>
+        expect(m.sid == a || m.sid == b, "wrong drain subscription")?
+        nats.respond(mut socket, m, m.data.view_of())?
+    }?
+    expect(n == 2 && nats.status(c) == .Closed, "direct drain unfinished")?
+    for text in ["two", "three"] {
+        expect(nats.next_for(mut client, inbox, 1000)?.text()? == text, "drained response lost")?
+    }
+    nats.drain(mut client, 1000)?
+}
+
+priv fn drain_active(bus: nats.SharedClient, last: Gate, mut peer: nats.Client)
+    needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    await_active(bus, 1, 0)?
+    bus.flush()?
+    let sid = nats.subscribe(mut peer, "done")?
+    nats.publish_request(mut peer, "work", "done", "reply")?
+    nats.flush(mut peer)?
+    expect(last.here.wait_timeout(1000000000), "missing final callback")?
+    expect(bus.snapshot()?.subscriptions == 0, "auto-unsubscribe test setup")?
+    let early = try bus.drain(25)
+    expect(early is .Err(nats.Error { kind: .Timeout, .. }), "drain missed in-progress handler")?
+    expect((try bus.finish_drain()) is .Err(nats.Error { kind: .Busy, .. }), "premature final PING")?
+    await_active(bus, 0, 0)?
+    scope {
+        let drain = fork { bus.drain(1500)? }
+        let state = try await_active(bus, 1, 0)
+        last.proceed.notify_all()
+        let done = std.tasks.Task.join(move drain)
+        result_ok(state)?
+        result_ok(done)?
+    }
+    expect(nats.next_for(mut peer, sid, 1000)?.text()? == "reply", "callback response lost during shutdown")?
+}
+
+priv fn graceful_shared(bus: nats.SharedClient, opts: nats.Options)
+    needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    let peer = nats.connect_with(opts)?
+    defer nats.close(move peer)
+    let sid = bus.subscribe("work")?
+    bus.auto_unsubscribe(sid, 1)?
+    let last = new_gate()
+    defer close_gate(move last)
+    let feed = bus.watch_events(nats.EventFilter { kinds: [.Draining, .Drained, .Closed] })?
+    defer nats.release_listener(move feed)
+    scope {
+        let receiver = fork {
+            bus.listen(sid, 2000) { m =>
+                hold(last)?
+                bus.respond(m, m.data.view_of())?
+                nats.Flow.Continue
+            }?
+        }
+        let action = try drain_active(bus, last, mut peer)
+        last.proceed.notify_all()
+        let done = std.tasks.Task.join(move receiver)
+        result_ok(action)?
+        expect(done is .Ok(1), "listener failed while draining")?
+    }
+    let expected = [nats.EventKind.Draining, nats.EventKind.Drained, nats.EventKind.Closed]
+    let at: u64 = 0
+    let received = feed.listen(1000) { e =>
+        expect(at < expected.len() && e.kind == expected[at], "drain event order")?
+        at += 1
+        nats.Flow.Continue
+    }?
+    expect(received == 3 && feed.dropped() == 0, "missing lifecycle events")?
+}

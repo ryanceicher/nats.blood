@@ -1,0 +1,131 @@
+namespace nats
+
+/// A borrowed connection and an encoder selected at runtime. All I/O and
+/// lifecycle state belong to the same shared driver as the unencoded API.
+@derive(Copy)
+pub struct EncodedClient {
+    priv connection: view SharedClient,
+    priv codec: Encoder,
+}
+
+priv fn encoder_connection(bus: Option<view SharedClient>) -> view SharedClient from { bus } fails { Error } {
+    let .Some(connection) = bus else { fail invalid("invalid connection") }
+    if connection.is_closed() { fail driver_closed() }
+    connection
+}
+
+pub fn EncodedClient.new(bus: Option<view SharedClient>, name: str)
+    -> EncodedClient from { bus } fails { Error } {
+    let connection = encoder_connection(bus)?
+    EncodedClient { connection, codec: Encoder { format: Encoding.named(name)? } }
+}
+
+pub fn EncodedClient.encoding(client: EncodedClient) -> Encoding { client.codec.format }
+
+pub fn EncodedClient.publish<T: WireValue + std.Portable>(client: EncodedClient, subject: str, source: Binding<T>)
+    needs { std.sys.Clock } fails { Error } {
+    client.publish_request(subject, "", source)?
+}
+
+pub fn EncodedClient.publish_request<T: WireValue + std.Portable>(client: EncodedClient, subject: str,
+        reply: str, source: Binding<T>) needs { std.sys.Clock } fails { Error } {
+    let data = client.codec.encode(subject, source)?
+    client.connection.publish_msg(Message { subject: subject.clone(), reply: reply.clone(), data })?
+}
+
+pub fn EncodedClient.request<T: WireValue + std.Portable, R: WireValue>(client: EncodedClient, subject: str,
+        source: Binding<T>, timeout_ms: u64) -> R needs { std.sys.Clock } fails { Error } {
+    let m = client.request_raw(subject, source, timeout_ms)?
+    client.codec.decode<R>(m.subject, m.data.view_of())?
+}
+
+/// Encode the request and preserve the reply, including its headers.
+pub fn EncodedClient.request_raw<T: WireValue + std.Portable>(client: EncodedClient, subject: str,
+        source: Binding<T>, timeout_ms: u64) -> Message needs { std.sys.Clock } fails { Error } {
+    let data = client.codec.encode(subject, source)?
+    client.connection.request_msg(Message { subject: subject.clone(), data }, timeout_ms)?
+}
+
+pub fn EncodedClient.request_with_context<T: WireValue + std.Portable, R: WireValue>(client: EncodedClient,
+        ctx: Option<RequestContext>, subject: str, source: Binding<T>) -> R needs { std.sys.Clock } fails { Error } {
+    let m = client.request_raw_with_context(ctx, subject, source)?
+    client.codec.decode<R>(m.subject, m.data.view_of())?
+}
+
+pub fn EncodedClient.request_raw_with_context<T: WireValue + std.Portable>(client: EncodedClient,
+        ctx: Option<RequestContext>, subject: str, source: Binding<T>) -> Message needs { std.sys.Clock } fails { Error } {
+    // A missing context must not invoke an application-supplied encoder.
+    if ctx.is_none() { fail invalid("invalid context") }
+    let data = client.codec.encode(subject, source)?
+    let job = Job.Request(Message { subject: subject.clone(), data })
+    let .Message(m) = call_with_context(client.connection, ctx, move job, false)? else { fail driver_closed() }
+    m
+}
+
+/// Install a typed decoder in the current task. Use fork for asynchronous
+/// delivery. Bad payloads report one error on the SID and skip the callback.
+pub fn EncodedClient.listen<T: WireValue + std.Storable>(client: EncodedClient, sid: u64, idle_ms: u64,
+        handle: (Message, move T) -> Flow fails E) -> u64 needs { std.sys.Clock } fails { Error, E } {
+    let delivered = 0u64
+    let _ = client.connection.listen(sid, idle_ms) { mut m =>
+        let value = try client.codec.decode<T>(m.subject, m.data.view_of())
+        match move value {
+            .Err(e) => {
+                let _ = call_driver(client.connection, .ReportError(decode_error(sid, move e)), client.connection.timeout_ms)?
+                Flow.Continue
+            },
+            .Ok(v) => {
+                delivered += 1
+                handle(m, move v)?
+            },
+        }
+    }?
+    delivered
+}
+
+/// Raw messages preserve headers and bypass encoding in both directions.
+pub fn EncodedClient.request_msg(client: EncodedClient, subject: str, move request: Message, timeout_ms: u64)
+    -> Message needs { std.sys.Clock } fails { Error } {
+    request.subject = subject.clone()
+    client.connection.request_msg(move request, timeout_ms)?
+}
+
+pub fn EncodedClient.subscribe(client: EncodedClient, subject: str) -> u64 needs { std.sys.Clock } fails { Error } {
+    client.connection.subscribe(subject)?
+}
+
+pub fn EncodedClient.queue_subscribe(client: EncodedClient, subject: str, queue: str)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    client.connection.queue_subscribe(subject, queue)?
+}
+
+pub fn EncodedClient.listen_raw(client: EncodedClient, sid: u64, idle_ms: u64,
+        handle: (mut Message) -> Flow fails E) -> u64 needs { std.sys.Clock } fails { Error, E } {
+    client.connection.listen(sid, idle_ms) { mut message => handle(mut message)? }?
+}
+
+pub fn EncodedClient.flush(client: EncodedClient) needs { std.sys.Clock } fails { Error } {
+    client.connection.flush()?
+}
+
+pub fn EncodedClient.flush_timeout(client: EncodedClient, timeout_ms: u64) needs { std.sys.Clock } fails { Error } {
+    client.connection.flush_timeout(timeout_ms)?
+}
+
+/// This stops the shared connection, including all other users of the same driver.
+pub fn EncodedClient.close(client: EncodedClient) { client.connection.stop() }
+
+/// Drain the underlying connection with a single budget for all callbacks.
+pub fn EncodedClient.drain(client: EncodedClient, timeout_ms: u64) needs { std.sys.Clock } fails { Error } {
+    client.connection.drain_and_close(timeout_ms)?
+}
+
+/// Inspect the live connection's most recent error or the terminal driver failure.
+pub fn EncodedClient.last_error(client: EncodedClient) -> Option<Error> needs { std.sys.Clock } fails { Error } {
+    if client.connection.is_closed() { return client.connection.failure() }
+    let state = client.connection.snapshot() catch {
+        Error { kind: .Closed, .. } => return client.connection.failure(),
+        e => fail e,
+    }
+    state.last_error
+}

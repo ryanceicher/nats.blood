@@ -1,0 +1,120 @@
+namespace verify
+
+priv layer ConcurrentHandler(entered: std.sync.WaitFlag, proceed: std.sync.WaitFlag): nats.EndpointHandler
+    needs { nats.Messaging } {
+    fn handle(req: nats.ServiceRequest) -> nats.ServiceReply fails { nats.Error } {
+        if req.endpoint == "held" {
+            entered.notify_all()
+            if !proceed.wait_cancel(.Some(3000000000)) { fail invalid("blocked worker timed out") }
+        }
+        if req.endpoint == "forward" {
+            let m = nats.Messaging.request("pool.echo", nats.Headers {}, req.message.data.view_of(), 1200)?
+            return nats.ServiceReply.new(m.data.view_of())
+        }
+        if req.endpoint == "broken" { fail invalid("deliberate handler failure") }
+        if req.endpoint == "reject" { return nats.ServiceReply.error("422", "bad input", "invalid")? }
+        nats.ServiceReply.new(req.message.data.view_of())
+    }
+}
+
+priv fn pool_worker(pool: nats.ServicePool, bus: nats.SharedClient, entered: std.sync.WaitFlag, proceed: std.sync.WaitFlag)
+    -> u64 needs { std.sys.Clock, nats.ServiceHooks } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus), ConcurrentHandler(entered, proceed) } { pool.serve(bus)? }
+}
+
+priv fn make_pool(bus: nats.SharedClient) -> nats.ServicePool
+    needs { std.sys.Clock, std.sys.Random, nats.ServiceHooks } fails { nats.Error } {
+    let registered = {
+        let srv = bus.add_service(nats.ServiceConfig { name: "Parallel", version: "1.0.2" })?
+        errdefer nats.release_shared_service(bus, move srv)
+        for name in ["held", "echo", "reject", "forward", "broken"] {
+            let _ = srv.add_endpoint_shared(bus, nats.EndpointConfig { name: name.clone(), subject: "pool.$name" })?
+        }
+        move srv
+    }
+    registered.into_pool()
+}
+
+priv fn pool_inputs(pool: nats.ServicePool, bus: nats.SharedClient, entered: std.sync.WaitFlag)
+    needs { std.sys.Clock, nats.ServiceHooks } fails { nats.Error } {
+    let nested = bus.request("pool.forward", "nested", 2000)?
+    expect(nested.text()? == "nested", "nested request blocked another endpoint")?
+    bus.publish_request("pool.held", "results", "held")?
+    expect(entered.wait_timeout(1500000000) && pool.workers() == 2, "parallel workers missing")?
+    let identity = bus.service_ping("Parallel", "", 1000)?.identity
+    expect(identity.id == pool.info().identity.id, "discovery blocked by a handler")?
+    let rejected = bus.request("pool.reject", "bad", 1500)?
+    expect(rejected.service_error() is .Some(nats.ServiceError { code: "422", .. }), "lost error response")?
+    let live = bus.service_stats("Parallel", identity.id, 1000)?
+    expect(live.endpoints[0].num_requests == 0 && live.endpoints[2].num_errors == 1, "concurrent stats")?
+    for i in 0..128 { bus.publish_request("pool.echo", "results", "request-$i")? }
+    pool.start_drain(bus)?
+    expect(pool.is_draining() && (try pool.finish_drain(bus)) is .Err(nats.Error { kind: .Busy, .. }),
+           "drain missed an active worker")?
+}
+
+priv fn concurrent_drain(pool: nats.ServicePool, bus: nats.SharedClient,
+                         entered: std.sync.WaitFlag, proceed: std.sync.WaitFlag)
+    needs { std.sys.Clock, nats.ServiceHooks, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("results")?
+    scope {
+        let one = fork { pool_worker(pool, bus, entered, proceed)? }
+        let two = fork { pool_worker(pool, bus, entered, proceed)? }
+        let result = try pool_inputs(pool, bus, entered)
+        proceed.notify_all()
+        let stop = try { if result.is_err() { pool.stop(bus)? } }
+        let l = std.tasks.Task.join(move one)
+        let r = std.tasks.Task.join(move two)
+        result_ok(stop)?
+        result_ok(result)?
+        let a = match l { .Ok(n) => n, .Err(e) => fail e }
+        let b = match r { .Ok(n) => n, .Err(e) => fail e }
+        expect(a + b == 132 && a != 0 && b != 0, "incorrect parallel worker counts")?
+    }
+    pool.finish_drain(bus)?
+    expect(pool.failure().is_none() && pool.workers() == 0, "premature service termination")?
+    let stats = pool.stats()
+    expect(stats.endpoints[0].num_requests == 1 && stats.endpoints[1].num_requests == 129 &&
+           stats.endpoints[2].last_error == "422:bad input" && stats.endpoints[3].num_requests == 1, "final service stats")?
+    let seen: Map<str, bool> = Map.new()
+    for _ in 0..129 {
+        let m = bus.next_for(sid, 1000)?
+        seen.insert(m.text()?, true)
+    }
+    expect(seen.len() == 129 && seen.contains("held"), "missing drained responses")?
+    bus.unsubscribe(sid)?
+}
+
+priv fn concurrent_failure(pool: nats.ServicePool, bus: nats.SharedClient,
+                           entered: std.sync.WaitFlag, proceed: std.sync.WaitFlag)
+    needs { std.sys.Clock, nats.ServiceHooks, std.tasks.Tasks } fails { nats.Error } {
+    scope {
+        let one = fork { pool_worker(pool, bus, entered, proceed)? }
+        let two = fork { pool_worker(pool, bus, entered, proceed)? }
+        let sent = try bus.publish("pool.broken", "fail")
+        let stop = try { if sent.is_err() { pool.stop(bus)? } }
+        let l = std.tasks.Task.join(move one)
+        let r = std.tasks.Task.join(move two)
+        result_ok(stop)?
+        result_ok(sent)?
+        expect(l.is_err() != r.is_err(), "expected one failed handler")?
+    }
+    expect(pool.failure() is .Some(nats.Error { kind: .Invalid, .. }), "lost handler failure")?
+    expect(pool.stats().endpoints[4].num_errors == 1, "missing failure stats")?
+}
+
+priv fn service_pool(bus: nats.SharedClient)
+    needs { std.sys.Clock, nats.ServiceHooks, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    let entered = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move entered)
+    let proceed = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move proceed)
+    let pool = make_pool(bus)?
+    defer nats.release_service_pool(bus, move pool)
+    concurrent_drain(pool, bus, entered, proceed)?
+    let broken = make_pool(bus)?
+    defer nats.release_service_pool(bus, move broken)
+    concurrent_failure(broken, bus, entered, proceed)?
+    bus.flush()?
+    expect(bus.snapshot()?.subscriptions == 0, "worker pool leaked a route")?
+}

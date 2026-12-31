@@ -1,0 +1,86 @@
+namespace nats
+
+/// Supplying either a context or a wait requests server confirmation.
+/// Use confirmed to wait with the default timeout. Progress can be sent
+/// repeatedly. The other actions are final once they succeed.
+@derive(Copy)
+pub struct AckParameters {
+    context: Option<RequestContext> = .None,
+    wait_ns: Option<i64> = .None,
+    confirmed: bool = false,
+}
+
+pub enum AckAction { Ack, Nak, NakAfterNs(u64), Term, TermWithReason(str), Progress }
+
+priv fn validate_ack_wait(context: Option<RequestContext>, wait: Option<i64>) fails { Error } {
+    if wait is .Some(ns) {
+        if context.is_some() { fail invalid("context and timeout can not both be set") }
+        if ns <= 0 { fail invalid("acknowledgment wait must be positive") }
+    }
+}
+
+priv fn ack_deadline(context: Option<RequestContext>, wait: Option<i64>, default_ms: u64)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    if context.is_some() { return resolve_deadline(context, false)? }
+    if wait is .Some(ns) {
+        let now = std.sys.Clock.now()
+        return now + std.num.min(ns.to_u64(), std.u64.MAX - now)
+    }
+    deadline_ms(default_ms)
+}
+
+priv fn ack_command(action: AckAction) -> str fails { Error } {
+    match action {
+        .Ack => "+ACK",
+        .Nak => "-NAK",
+        .NakAfterNs(delay) => nak_command(delay)?,
+        .Term => "+TERM",
+        .TermWithReason(text) => if text.is_empty() { "+TERM" } else { "+TERM $text" },
+        .Progress => "+WPI",
+    }
+}
+
+priv fn confirm_ack(mut m: Message, response: Message, final_ack: bool) fails { Error } {
+    if response.headers.status >= 300 { fail failure_status(response.headers) }
+    if final_ack { m.acked = true }
+}
+
+priv fn needs_confirmation(opts: AckParameters) -> bool {
+    opts.confirmed || opts.context.is_some() || opts.wait_ns.is_some()
+}
+
+pub fn Message.ack_with(mut m: Message, mut c: Client, action: AckAction, opts: AckParameters)
+    needs { Network } fails { Error } {
+    check_ack(m)?
+    validate_ack_wait(opts.context, opts.wait_ns)?
+    let command = ack_command(action)?
+    let final_ack = !(action is .Progress)
+    if !needs_confirmation(opts) { return ack_reply(mut m, mut c, command, final_ack, true)? }
+    let end = ack_deadline(opts.context, opts.wait_ns, c.options.timeout_ms)?
+    let _ = remaining(end)?
+    let reply = control_request(mut c, m.reply, command, end) catch {
+        e => {
+            if opts.context.is_some() { fail context_error(move e, end) }
+            fail e
+        },
+    }
+    confirm_ack(mut m, reply, final_ack)?
+}
+
+pub fn Message.ack_shared_with(mut m: Message, action: AckAction, opts: AckParameters)
+    needs { Messaging, std.sys.Clock } fails { Error } {
+    check_ack(m)?
+    validate_ack_wait(opts.context, opts.wait_ns)?
+    let command = ack_command(action)?
+    let final_ack = !(action is .Progress)
+    if !needs_confirmation(opts) { return shared_ack_command(mut m, command, final_ack)? }
+    let end = ack_deadline(opts.context, opts.wait_ns, 5000)?
+    let ms = remaining_ms(end)?
+    let reply = Messaging.request_until(m.reply, Headers {}, command, end, ms) catch {
+        e => {
+            if opts.context.is_some() { fail context_error(move e, end) }
+            fail e
+        },
+    }
+    confirm_ack(mut m, reply, final_ack)?
+}

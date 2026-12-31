@@ -1,0 +1,37 @@
+namespace nats
+
+/// Decode a value while retaining its key, revision and watch metadata.
+pub fn KeyValueEntry.decode_json<T: std.Json>(e: KeyValueEntry) -> T fails { Error } {
+    if e.operation != .Put { fail Error { kind: .Deleted, reason: "key has been deleted" } }
+    nats.decode_json<T>(e.value.view_of())?
+}
+
+pub fn KeyValue.put_json<T: std.Json>(kv: KeyValue, mut c: Client, key: str, value: T)
+    -> u64 needs { Network } fails { Error } {
+    kv.put(mut c, key, json_bytes(value).view_of())?
+}
+
+pub fn KeyValue.create_json<T: std.Json>(kv: KeyValue, mut c: Client, key: str, value: T)
+    -> u64 needs { Network } fails { Error } {
+    kv.create(mut c, key, json_bytes(value).view_of())?
+}
+
+pub fn KeyValue.update_json<T: std.Json>(kv: KeyValue, mut c: Client, key: str, value: T, revision: u64)
+    -> u64 needs { Network } fails { Error } {
+    kv.update(mut c, key, json_bytes(value).view_of(), revision)?
+}
+
+pub fn SharedKeyValue.put_json<T: std.Json>(kv: SharedKeyValue, key: str, value: T)
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    kv.put(key, json_bytes(value).view_of())?
+}
+
+pub fn SharedKeyValue.create_json<T: std.Json>(kv: SharedKeyValue, key: str, value: T)
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    kv.create(key, json_bytes(value).view_of())?
+}
+
+pub fn SharedKeyValue.update_json<T: std.Json>(kv: SharedKeyValue, key: str, value: T, revision: u64)
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    kv.update(key, json_bytes(value).view_of(), revision)?
+}

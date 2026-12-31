@@ -1,0 +1,160 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/test/kv.TestKeyValueRePublish js
+// @go test/kv.TestKeyValueRePublish js
+priv fn kv_republish() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = test_bucket(mut c, "TEST_UPDATE", 1)?
+    let cfg = KeyValueConfig {
+        bucket: "TEST_UPDATE", republish: .Some(RePublish { src: ">", dest: "bar.>" }),
+    }
+    check((try js.create_key_value(mut c, cfg)).is_err(), "changed republish through create")?
+    cfg.bucket = "TEST"
+    let kv = js.create_key_value(mut c, cfg)?
+    check(js.stream_info(mut c, "KV_TEST")?.config.republish.is_some(), "republish missing")?
+    let sid = subscribe(mut c, "bar.>")?
+    let _ = kv.put(mut c, "foo", "value")?
+    let msg = next_for(mut c, sid, 1000)?
+    check(msg.text()? == "value" && msg.headers.get("Nats-Subject") == r"$KV.TEST.foo", "republished data")?
+}
+
+// @go jetstream/test/kv.TestKeyValueMirrorDirectGet js
+// @go test/kv.TestKeyValueMirrorDirectGet js
+priv fn kv_mirror_direct_reads() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let kv = test_bucket(mut c, "TEST", 1)?
+    let _ = js.create_stream(mut c, StreamConfig {
+        name: "MIRROR", mirror: .Some(StreamSource { name: "KV_TEST" }), mirror_direct: true,
+    })?
+    for i in 0..100 { let _ = kv.put(mut c, "KEY.$i", "42")? }
+    for _ in 0..100 { check(kv.get(mut c, "KEY.22")?.text()? == "42", "mirror read")? }
+}
+
+// @go test/kv.TestKeyValueNonDirectGet js
+priv fn kv_leader_reads() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = test_bucket(mut c, "TEST", 1)?
+    let cfg = js.stream_info(mut c, "KV_TEST")?.config
+    check(cfg.allow_direct, "direct disabled by default")?
+    cfg.allow_direct = false
+    let _ = js.update_stream(mut c, cfg)?
+    let kv = js.key_value(mut c, "TEST")?
+    let _ = kv.put(mut c, "key1", "val1")?
+    let _ = kv.put(mut c, "key2", "val2")?
+    check(kv.get(mut c, "key2")?.text()? == "val2", "latest by subject")?
+    check(kv.get_revision(mut c, "key1", 1)?.text()? == "val1", "specific revision")?
+    expect_missing(try kv.get_revision(mut c, "key1", 2))?
+}
+
+// @go jetstream/test/kv.TestKeyValueCreateRepairOldKV js
+priv fn kv_recreate_settings() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = test_bucket(mut c, "A", 1)?
+    // Upstream changes a local copy, with no UpdateStream call. Keep the
+    // same precondition. This does not prove repair of a persisted old KV.
+    let _local = js.stream_info(mut c, "KV_A")?.config
+    _local.discard = .Old
+    _local.allow_direct = false
+    let _ = test_bucket(mut c, "A", 1)?
+    let stored = js.stream_info(mut c, "KV_A")?.config
+    check(stored.discard == .New && stored.allow_direct, "existing bucket configuration")?
+    api_failure(try js.create_key_value(mut c, KeyValueConfig { bucket: "A", description: "New KV" }),
+                .Conflict, 10058)?
+}
+
+priv fn kv_wait_value(mut c: Client, kv: KeyValue, key: str, expected: str, ms: u64)
+    needs { Network } fails { Error } {
+    let end = deadline_ms(ms)
+    loop {
+        let result = try kv.get(mut c, key)
+        if result is .Ok(e) && e.text()? == expected { return }
+        if std.sys.Clock.now() >= end {
+            if result is .Err(err) { fail err }
+            fail invalid("unexpected value for $key in ${kv.bucket}")
+        }
+        wait_ms(15)?
+    }
+}
+
+// @go jetstream/test/kv.TestKeyValueReusesSourceConfig js
+priv fn kv_reuse_source_config() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let origin = test_bucket(mut c, "SOURCE", 1)?
+    let cfg = KeyValueConfig { bucket: "DEST1", sources: [StreamSource { name: "SOURCE" }] }
+    let first = js.create_key_value(mut c, cfg)?
+    cfg.bucket = "DEST2"
+    let second = js.create_key_value(mut c, cfg)?
+    let _ = origin.put(mut c, "key", "value")?
+    kv_wait_value(mut c, first, "key", "value", 5000)?
+    kv_wait_value(mut c, second, "key", "value", 5000)?
+    check(cfg.sources[0].name == "SOURCE" && cfg.sources[0].subject_transforms.is_empty(), "source mutated")?
+}
+
+// @go jetstream/test/kv.TestKeyValueWithSources js
+priv fn kv_sources() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let first = test_bucket(mut c, "SOURCE1", 5)?
+    let second = test_bucket(mut c, "SOURCE2", 5)?
+    let dest = js.create_key_value(mut c, KeyValueConfig {
+        bucket: "SOURCED", history: 5,
+        sources: [StreamSource { name: "SOURCE1" }, StreamSource { name: "KV_SOURCE2" }],
+    })?
+    let _ = first.put(mut c, "key1", "value1")?
+    let _ = second.put(mut c, "key2", "value2")?
+    kv_wait_value(mut c, dest, "key1", "value1", 5000)?
+    kv_wait_value(mut c, dest, "key2", "value2", 5000)?
+    let cfg = js.stream_info(mut c, "KV_SOURCED")?.config
+    check(cfg.sources.len() == 2, "number of sources")?
+    for src in cfg.sources { check(src.subject_transforms.len() == 1, "source transform")? }
+    row_ok(0)
+    js.delete_key_value(mut c, "SOURCED")?
+    let raw = KeyValueConfig { bucket: "SOURCED", history: 5 }
+    for i in 1..3 {
+        let _ = js.create_stream(mut c, StreamConfig { name: "SOURCE$i", subjects: ["S$i.>"] })?
+        raw.sources.push(StreamSource {
+            name: "SOURCE$i",
+            subject_transforms: [SubjectTransform { src: "S$i.>", dest: r"$KV.SOURCED.>" }],
+        })
+    }
+    let converted = js.create_key_value(mut c, raw)?
+    let _ = js.publish(mut c, "S1.key1", "value1")?
+    let _ = js.publish(mut c, "S2.key2", "value2")?
+    kv_wait_value(mut c, converted, "key1", "value1", 2000)?
+    kv_wait_value(mut c, converted, "key2", "value2", 2000)?
+    row_ok(1)
+}
+
+// @go test/kv.TestKeyValueSourcing js
+priv fn kv_existing_sources() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let a = test_bucket(mut c, "A", 1)?
+    let _ = a.create(mut c, "keyA", "1")?
+    let _ = a.get(mut c, "keyA")?
+    let b = test_bucket(mut c, "B", 1)?
+    let _ = b.create(mut c, "keyB", "1")?
+    let dest = js.create_key_value(mut c, KeyValueConfig {
+        bucket: "C", sources: [StreamSource { name: "A" }, StreamSource { name: "B" }],
+    })?
+    for _ in 0..10 {
+        if dest.status(mut c)?.values == 2 { break }
+        wait_ms(100)?
+    }
+    check(dest.status(mut c)?.values == 2, "existing values not sourced")?
+    let _ = dest.get(mut c, "keyA")?
+    let _ = dest.get(mut c, "keyB")?
+}

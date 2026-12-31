@@ -1,0 +1,88 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn expect_object_update(mut c: Client, mut w: ObjectWatcher, name: str, deleted: bool) needs { Network } fails { Error } {
+    let .Entry(info) = w.next(mut c, 1000)? else { fail invalid("missing update for $name") }
+    check(info.meta.name == name && info.deleted == deleted, "unexpected update for ${info.meta.name}")?
+}
+
+priv fn watch_object_updates(mut c: Client, store: ObjectStore, latest: bool) needs { Network } fails { Error } {
+    if latest {
+        let _ = store.put_bytes(mut c, "A", "AAA")?
+        let _ = store.put_bytes(mut c, "B", "BBB")?
+    }
+    let w = store.watch(mut c, WatchOptions { updates_only: latest })?
+    defer release_object_watcher(mut c, move w)
+    if !latest {
+        check(w.next(mut c, 1000)? is .Ready, "missing empty store marker")?
+        let _ = store.put_bytes(mut c, "A", "AAA")?
+        let _ = store.put_bytes(mut c, "B", "BBB")?
+        expect_object_update(mut c, mut w, "A", false)?
+        expect_object_update(mut c, mut w, "B", false)?
+    }
+    want_error(try w.next(mut c, 100), .Timeout)?
+    store.delete(mut c, "A")?
+    expect_object_update(mut c, mut w, "A", true)?
+    want_error(try w.next(mut c, 100), .Timeout)?
+    let _ = store.put_bytes(mut c, "C", "CCC")?
+    if latest { expect_object_update(mut c, mut w, "C", false)? }
+    else {
+        let a = store.info_including_deleted(mut c, "A")?
+        check(a.deleted, "missing delete marker")?
+        a.meta.description = "Making a change."
+        want_error(try store.update_meta(mut c, "A", a.meta), .Deleted)?
+    }
+}
+
+// @go jetstream/test/object.TestObjectWatch js
+// @go test/object.TestObjectWatch js
+priv fn object_watch_cases() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    watch_object_updates(mut c, test_store(mut c, "WATCH-TEST")?, false)?
+    row_ok(0)
+    watch_object_updates(mut c, test_store(mut c, "WATCH-UPDATES")?, true)?
+    row_ok(1)
+    let empty = test_store(mut c, "WATCH-STOP")?
+    let w = empty.watch(mut c, WatchOptions {})?
+    defer release_object_watcher(mut c, move w)
+    check(w.next(mut c, 1000)? is .Ready, "initial state")?
+    let end = deadline_ms(100)
+    w.stop(mut c)
+    want_error(try w.next(mut c, remaining_ms(end)?), .Closed)?
+    row_ok(2)
+}
+
+priv fn object_names_list(mut c: Client, store: ObjectStore, deleted: bool)
+    -> Vec<str> needs { Network } fails { Error } {
+    let names: Vec<str> = []
+    for info in store.list(mut c, deleted)? { names.push(info.meta.name.clone()) }
+    names
+}
+
+// @go jetstream/test/object.TestObjectList js
+// @go test/object.TestObjectList js
+priv fn object_list_cases() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let root = test_store(mut c, "ROOT")?
+    let empty = try root.list(mut c, false)
+    let _ = root.put_bytes(mut c, "A", "AAA")?
+    let _ = root.put_bytes(mut c, "B", "BBB")?
+    let _ = root.put_bytes(mut c, "C", "CCC")?
+    let _ = root.put_bytes(mut c, "B", "bbb")?
+    let info = root.info(mut c, "B")?
+    let _ = root.add_link(mut c, "b", info)?
+    let _ = root.put_bytes(mut c, "D", "DDD")?
+    root.delete(mut c, "D")?
+    exact_members(object_names_list(mut c, root, false)?, ["A", "B", "C", "b"])?
+    row_ok(0)
+    let all = object_names_list(mut c, root, true)?
+    let expected = ["A", "C", "B", "b", "D"]
+    check(all.len() == expected.len(), "listing including tombstones")?
+    for i in 0..all.len() { check(all[i] == expected[i], "unexpected list order at $i")? }
+    row_ok(1)
+    scope { exact_members(object_names_list(mut c, root, false)?, ["A", "B", "C", "b"])? }
+    row_ok(2)
+    check(empty is .Err(Error { kind: .NotFound, .. }), "empty List should signal no objects found")?
+}

@@ -1,0 +1,65 @@
+namespace verify
+
+// A marker and the restoring PONG arrive together. Let the subscription
+// barrier complete, then run out of time before writing the offline PUB.
+priv layer ExpireRestore: nats.MessageFilter needs { std.sys.Clock.TestControl } {
+    fn accept(_message: nats.Message) -> bool {
+        std.sys.Clock.Test.set_step(std.time.millis(600))
+        false
+    }
+}
+
+priv fn delay_restore(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    provide { std.sys.Clock.Test } {
+        provide { nats.Dialer.Tcp, ExpireRestore } {
+            let result = try nats.reconnect(mut c, 1000)
+            expect(result is .Err(nats.Error { kind: .Timeout, .. }), "expected restoration timeout")?
+        }
+    }
+}
+
+priv fn offline_restore(mode: str) needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let c = nats.connect_with(nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        randomize: false, max_reconnect: 1, filter_subject: "events.marker",
+    })?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "events.*")?
+    let lost = try nats.flush(mut c)
+    expect(lost.is_err() && nats.status(c) == .Disconnected, "first peer should have closed")?
+    if mode == "offline-headers" {
+        let headers = nats.Headers {}
+        headers.set("X-Record", "123")?
+        nats.publish_headers(mut c, "events.order", "", headers, "offline")?
+    } else if mode == "offline-partial" {
+        let payload = std.bytes.Bytes.new()
+        payload.resize(6291456, 113)
+        nats.publish(mut c, "events.order", payload.view_of())?
+    } else { nats.publish(mut c, "events.order", "offline")? }
+    let size = nats.buffered(c)
+    expect(size > 0, "no offline publication")?
+    nats.set_server_pool(mut c, [std.sys.Env.var("NATS_RETRY") ?? ""])?
+    if mode == "offline-deadline" {
+        delay_restore(mut c)?
+        expect(nats.stats(c).in_msgs == 1, "did not process restoration marker")?
+    } else if mode == "offline-partial" {
+        let result = try nats.reconnect(mut c, 2000)
+        expect(result.is_err() && nats.status(c) == .Disconnected, "missed interrupted offline write")?
+        expect(nats.buffered(c) == 0, "retained a partially written publication")?
+        // Send an unrelated message after the loss. Only it should arrive.
+        nats.publish(mut c, "events.order", "offline")?
+    } else {
+        let result = try nats.reconnect(mut c, 1000)
+        expect(result is .Err(nats.Error { kind: .Unsupported, .. }), "missed updated server limits")?
+    }
+    if mode != "offline-partial" {
+        expect(nats.status(c) == .Disconnected && nats.buffered(c) == size, "lost offline publication")?
+    }
+    nats.set_server_pool(mut c, [std.sys.Env.var("NATS_NEXT") ?? ""])?
+    nats.reconnect(mut c, 1000)?
+    nats.flush(mut c)?
+    let msg = nats.next_for(mut c, sid, 1000)?
+    expect(msg.text()? == "offline", "offline frame not recovered")?
+    if mode == "offline-headers" { expect(msg.headers.get("X-Record") == "123", "lost offline headers")? }
+    expect(nats.buffered(c) == 0 && nats.stats(c).pending_msgs == 0, "duplicate offline frame")?
+}

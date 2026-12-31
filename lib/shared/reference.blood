@@ -1,0 +1,146 @@
+namespace nats
+
+/// A borrowed connection slot for optional services. Missing connections,
+/// missing messages and stopped drivers have distinct errors. Sending an
+/// absent message takes precedence over checking the connection.
+@derive(Copy)
+pub struct ConnectionRef {
+    client: Option<view SharedClient> = .None,
+}
+
+pub fn SharedClient.as_ref(bus: SharedClient) -> ConnectionRef from { bus } {
+    ConnectionRef { client: .Some(bus) }
+}
+
+pub fn ConnectionRef.require(c: ConnectionRef) -> view SharedClient from { c } fails { Error } {
+    let .Some(bus) = c.client else { fail invalid("invalid connection") }
+    bus
+}
+
+pub fn ConnectionRef.connected_addr(c: ConnectionRef) -> str needs { std.sys.Clock } {
+    if c.client is .Some(bus) && (try bus.snapshot()) is .Ok(state) { return state.address }
+    ""
+}
+
+pub fn ConnectionRef.local_addr(c: ConnectionRef) -> str needs { std.sys.Clock } {
+    if c.client is .Some(bus) && (try bus.snapshot()) is .Ok(state) { return state.local_address }
+    ""
+}
+
+pub fn ConnectionRef.publish(c: ConnectionRef, subject: str, data: [u8], reply: str = "")
+    needs { std.sys.Clock } fails { Error } {
+    c.require()?.publish_request(subject, reply, data)?
+}
+
+priv fn require_message(move m: Option<Message>) -> Message fails { Error } {
+    let .Some(msg) = move m else { fail invalid("invalid message") }
+    msg
+}
+
+pub fn ConnectionRef.publish_msg(c: ConnectionRef, move m: Option<Message>) needs { std.sys.Clock } fails { Error } {
+    let msg = require_message(move m)?
+    c.require()?.publish_msg(move msg)?
+}
+
+pub fn ConnectionRef.request_msg(c: ConnectionRef, move m: Option<Message>, timeout_ms: u64)
+    -> Message needs { std.sys.Clock } fails { Error } {
+    let msg = require_message(move m)?
+    c.require()?.request_msg(move msg, timeout_ms)?
+}
+
+pub fn ConnectionRef.request_msg_with_context(c: ConnectionRef, ctx: Option<RequestContext>, move m: Option<Message>)
+    -> Message needs { std.sys.Clock } fails { Error } {
+    let msg = require_message(move m)?
+    let .Message(reply) = call_with_context(c.require()?, ctx, .Request(msg), false)? else { fail driver_closed() }
+    reply
+}
+
+pub fn ConnectionRef.flush(c: ConnectionRef, timeout_ms: Option<u64> = .None)
+    needs { std.sys.Clock } fails { Error } {
+    let bus = c.require()?
+    if timeout_ms is .Some(ms) { bus.flush_timeout(ms)? }
+    else { bus.flush()? }
+}
+
+pub fn ConnectionRef.subscribe(c: ConnectionRef, subject: str, queue: str = "")
+    -> SubscriptionRef from { c } needs { std.sys.Clock } fails { Error } {
+    let sid = c.require()?.queue_subscribe(subject, queue)?
+    SubscriptionRef { connection: c, sid }
+}
+
+pub fn ConnectionRef.channel_subscribe(c: ConnectionRef, subject: str, output: Option<view std.sync.Channel<Message>>,
+        queue: str = "") -> SubscriptionRef from { c } needs { std.sys.Clock } fails { Error } {
+    let bus = c.require()?
+    let .Some(ch) = output else { fail invalid("channel argument required") }
+    let sid = bus.channel_queue_subscribe(subject, queue, ch)?
+    SubscriptionRef { connection: c, sid }
+}
+
+/// Run a callback subscription in this task. The handler layer can be
+/// absent during startup. Reject it before sending a SUB to the server.
+pub fn ConnectionRef.serve(c: ConnectionRef, subject: str, idle_ms: u64, queue: str = "")
+    -> u64 needs { std.sys.Clock, PushHandler } fails { Error } {
+    let bus = c.require()?
+    if !PushHandler.installed() { fail handler_required() }
+    serve_callback(bus, subject, queue, idle_ms)?
+}
+
+priv fn serve_callback(bus: SharedClient, subject: str, queue: str, idle_ms: u64)
+    -> u64 needs { std.sys.Clock, PushHandler } fails { Error } {
+    let sid = bus.queue_subscribe(subject, queue)?
+    defer retire_scoped(bus, sid)
+    bus.listen(sid, idle_ms) { mut m => PushHandler.handle(mut m)? }?
+}
+
+/// Subscription IDs are scoped to the shared driver that issued them.
+@derive(Copy)
+pub struct SubscriptionRef {
+    priv connection: ConnectionRef = ConnectionRef {},
+    sid: u64 = 0,
+}
+
+priv fn subscription_client(sub: SubscriptionRef) -> view SharedClient from { sub } fails { Error } {
+    let .Some(bus) = sub.connection.client else { fail no_subscription() }
+    if sub.sid == 0 { fail no_subscription() }
+    bus
+}
+
+pub fn SubscriptionRef.kind(sub: SubscriptionRef) -> Option<SubscriptionType> needs { std.sys.Clock } {
+    if (try subscription_client(sub)) is .Ok(bus) && (try bus.subscription_info(sub.sid)) is .Ok(info) {
+        return .Some(info.kind)
+    }
+    .None
+}
+
+pub fn SubscriptionRef.is_valid(sub: SubscriptionRef) -> bool needs { std.sys.Clock } { sub.kind().is_some() }
+
+pub fn SubscriptionRef.unsubscribe(sub: SubscriptionRef) needs { std.sys.Clock } fails { Error } {
+    subscription_client(sub)?.unsubscribe(sub.sid)?
+}
+
+pub fn SubscriptionRef.auto_unsubscribe(sub: SubscriptionRef, limit: u64) needs { std.sys.Clock } fails { Error } {
+    subscription_client(sub)?.auto_unsubscribe(sub.sid, limit)?
+}
+
+pub fn SubscriptionRef.next(sub: SubscriptionRef, timeout_ms: u64) -> Message needs { std.sys.Clock } fails { Error } {
+    subscription_client(sub)?.next_for(sub.sid, timeout_ms)?
+}
+
+/// Delivered and dropped counts remain available for channel subscriptions.
+pub fn SubscriptionRef.stats(sub: SubscriptionRef) -> SubscriptionStats needs { std.sys.Clock } fails { Error } {
+    subscription_client(sub)?.subscription_stats(sub.sid)?
+}
+
+/// A single snapshot covers current and maximum pending counts and limits.
+pub fn SubscriptionRef.pending(sub: SubscriptionRef) -> SubscriptionStats needs { std.sys.Clock } fails { Error } {
+    subscription_client(sub)?.pending_stats(sub.sid)?
+}
+
+pub fn SubscriptionRef.clear_max_pending(sub: SubscriptionRef) needs { std.sys.Clock } fails { Error } {
+    subscription_client(sub)?.clear_max_pending(sub.sid)?
+}
+
+pub fn SubscriptionRef.set_pending_limits(sub: SubscriptionRef, limits: PendingLimits)
+    needs { std.sys.Clock } fails { Error } {
+    subscription_client(sub)?.set_pending_limits(sub.sid, limits)?
+}

@@ -1,0 +1,60 @@
+namespace nats
+
+/// The CONNECT proof contains a public NKey or a JWT and a signature over
+/// the broker's nonce. No private key material is sent over the wire.
+pub struct UserProof {
+    public_key: str = "",
+    jwt: str = "",
+    signature: str,
+}
+
+priv fn auth_error(reason: str) -> Error {
+    Error { kind: .Authentication, reason: reason.clone() }
+}
+
+// NKeys use a little-endian XMODEM CRC to detect text transcription errors.
+priv fn nkey_crc(data: [u8]) -> u64 {
+    let crc: u64 = 0
+    for byte in data {
+        crc ^= byte.to_u64() << 8
+        for _ in 0..8 {
+            let poly: u64 = if crc & 32768 != 0 { 4129 } else { 0 }
+            crc = ((crc << 1) ^ poly) & 65535
+        }
+    }
+    crc
+}
+
+/// Sign with a standard Ed25519 user seed. Applications supplying an
+/// in-memory seed own and wipe the encoded input after the call.
+pub fn sign_user_seed(seed: [u8], nonce: str) -> UserProof needs { Native } fails { Error } {
+    if nonce.is_empty() || nonce.len() > 1024 { fail auth_error("invalid server nonce") }
+    if seed.len() != 58 { fail auth_error("expected a NATS user seed") }
+    let raw = [0u8; 36]
+    defer std.mem.volatile_zero(mut raw)
+    let n = std.enc.base32_decode_into(seed, .StandardNoPad, mut raw) ?? 0
+    // Two prefix bytes encode the seed role (18) and user role (20).
+    if n != 36 || raw[0] != 149 || raw[1] != 0 ||
+        nkey_crc(raw[0..34]) != raw[34].to_u64() + raw[35].to_u64() * 256 {
+        fail auth_error("invalid NATS user seed")
+    }
+    let key = [0u8; 35]
+    key[0] = 160
+    let sig = [0u8; 64]
+    if Native.sign_user(raw[2..34], nonce, mut key[1..33], mut sig) != 1 {
+        fail auth_error("failed to sign server nonce")
+    }
+    let crc = nkey_crc(key[0..33])
+    key[33] = (crc & 255).to_u8()
+    key[34] = (crc >> 8).to_u8()
+    UserProof {
+        public_key: std.enc.base32_str(key, .StandardNoPad),
+        signature: std.enc.base64_str(sig, .UrlNoPad),
+    }
+}
+
+test "NKey envelope uses the XMODEM checksum" {
+    assert nkey_crc("123456789") == 12739
+    assert nkey_crc("") == 0
+}
+

@@ -1,0 +1,162 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/test/jetstream.TestNewWithAPIPrefix js-prefix
+priv fn js_custom_prefix() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.user = "main"
+    o.password = "foo"
+    let owner = connect_with(o)?
+    defer close(move owner)
+    let _ = test_stream(mut owner, "TEST", "foo")?
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream.with_prefix("main")?
+    let view = js.options()
+    check(js.prefix == "main" && view.api_prefix == "main" && view.domain.is_empty(), "API prefix")?
+    check(js.publish(mut c, "foo", "msg")?.stream == "TEST", "publish into imported subject")?
+    row_ok(0)
+    let .Err(e) = try JetStream.with_prefix("") else { fail invalid("accepted empty API prefix") }
+    for bad in [JetStream {}, js.clone(), JetStream.domain("main")?] {
+        let copy = bad.clone()
+        copy.max_pending = 0
+        want_error(try JetStream.with_options(copy.options()), .Invalid)?
+        let result = try copy.publisher(mut c)
+        match move result {
+            .Ok(p) => { release_publisher(mut c, move p); fail invalid("accepted max pending zero") },
+            .Err(err) => check(err.kind == .Invalid, "max pending error")?,
+        }
+    }
+    row_ok(2)
+    let diagnostic = try check(e.reason == "API prefix cannot be empty", "empty prefix diagnostic - ${e.reason}")
+    row_outcome(1, diagnostic, false)
+    joined(move diagnostic)?
+}
+
+// @go jetstream/test/jetstream.TestNewWithDomain domain
+priv fn js_new_domain() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream.domain("ABC")?
+    let view = js.options()
+    check(view.api_prefix.is_empty() && view.domain == "ABC", "configured domain")?
+    check(js.account_info(mut c)?.domain == "ABC" && js.prefix == r"$JS.ABC.API", "domain options")?
+    let _ = js.create_stream(mut c, stream_spec("TEST", "foo"))?
+    let _ = js.publish(mut c, "foo", "msg")?
+    check(js.stream_info(mut c, "TEST")?.domain == "ABC", "stream domain")?
+    row_ok(0)
+    let .Err(e) = try JetStream.domain("") else { fail invalid("accepted empty domain") }
+    let diagnostic = try check(e.reason == "domain cannot be empty", "empty domain diagnostic - ${e.reason}")
+    row_outcome(1, diagnostic, false)
+    joined(move diagnostic)?
+}
+
+// @go jetstream/test/jetstream.TestJetStreamConn js
+priv fn js_connection_identity() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    let id = server_info(c).client_id
+    let owner = c.inbox_id
+    let before = stats(c)
+    let bound = JetStream {}.attach(move c)
+    defer close(bound.into_client())
+    check(bound.connection().inbox_id == owner && server_info(bound.connection()).client_id == id && id != 0,
+          "bound context returned a different connection")?
+    bound.run { js, mut conn => let _ = js.account_info(mut conn)? }?
+    check(stats(bound.connection()).out_msgs == before.out_msgs + 1 && stats(bound.connection()).in_msgs == before.in_msgs + 1,
+          "request used a different connection")?
+}
+
+// @go jetstream/test/jetstream.TestAccountInfo js-availability
+priv fn js_account_info_cases() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 20000 }
+    let limits = js.account_info(mut c)?.usage.limits
+    check(limits.max_memory == -1 && limits.max_storage == -1 && limits.max_streams == -1 &&
+          limits.max_consumers == -1 && limits.max_ack_pending == -1 &&
+          limits.memory_max_stream_bytes == -1 && limits.storage_max_stream_bytes == -1 &&
+          !limits.max_bytes_required, "unexpected account limits - ${std.json.encode(limits)}")?
+    row_ok(1)
+    let _ = js.create_stream(mut c, stream_spec("foo", "FOO.123"))?
+    check(js.account_info(mut c)?.usage.streams == 1, "account stream count")?
+    row_ok(0)
+    let core = connect_with(Options { servers: [setting("PORT_CORE")?] })?
+    defer close(move core)
+    want_error(try js.account_info(mut core), .Unsupported)?
+    row_ok(2)
+    let disabled = connect_with(Options { servers: [setting("PORT_DISABLED")?] })?
+    defer close(move disabled)
+    api_failure(try js.account_info(mut disabled), .Unsupported, 10039)?
+    row_ok(3)
+}
+
+priv struct ApiTraceRecord {
+    calls: u64 = 0,
+    sent: str = "",
+    received: str = "",
+    failed: bool = false,
+}
+
+priv layer PortTrace(log: std.sync.Mutex<ApiTraceRecord>): ClientTrace {
+    fn request_sent(subject: str, _data: [u8]) {
+        log.with { mut record => record.sent = subject.clone(); record.calls += 1 }
+    }
+    fn response_received(subject: str, _data: [u8], _headers: Headers) {
+        log.with { mut record => record.received = subject.clone(); record.calls += 1 }
+    }
+    fn request_failed(_subject: str, _error: Error) {
+        log.with { mut record => record.failed = true }
+    }
+}
+
+priv fn js_trace_ops(original: std.sync.Mutex<ApiTraceRecord>, copy: std.sync.Mutex<ApiTraceRecord>, options: bool)
+    needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    provide { PortTrace(original) } {
+        if options {
+            let snapshot = js.options()
+            snapshot.api_prefix = "foo"
+            snapshot.domain = "bar"
+            snapshot.timeout_ms = 1000
+            snapshot.trace.request_sent = false
+            let original_options = js.options()
+            check(original_options.api_prefix.is_empty() && original_options.domain.is_empty() &&
+                  original_options.timeout_ms != snapshot.timeout_ms && original_options.trace.request_sent, "options alias")?
+            want_error(try JetStream.with_options(snapshot), .Invalid)?
+            snapshot.domain = ""
+            let context = JetStream.with_options(snapshot)?
+            check(js.prefix == r"$JS.API" && js.timeout_ms != context.timeout_ms, "options copy")?
+            provide { PortTrace(copy) } {
+                // Overriding the trace on a copy must not affect the original.
+                want_error(try context.account_info(mut c), .Unsupported)?
+                check(copy.with { mut record => record.sent.is_empty() }, "disabled trace fired")?
+                context.trace.request_sent = true
+                want_error(try context.account_info(mut c), .Unsupported)?
+            }
+            let _ = js.create_stream(mut c, stream_spec("test", "test.*"))?
+        } else if legacy_test() {
+            let _ = js.create_stream(mut c, StreamConfig { name: "X" })?
+        } else {
+            let _ = js.create_stream(mut c, stream_spec("foo", "FOO.123"))?
+        }
+    }
+}
+
+// @go test/js.TestJetStreamTracing js
+// @go jetstream/test/jetstream.TestWithClientTrace js
+// @go jetstream/test/jetstream.TestJetStreamOptionsReadOnly js
+priv fn js_traces() needs { TestHost } fails { Error } {
+    let options = port_id().contains("OptionsReadOnly")
+    let original = std.sync.Mutex.new(ApiTraceRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move original) }
+    let copy = std.sync.Mutex.new(ApiTraceRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move copy) }
+    js_trace_ops(original, copy, options)?
+    let expected = if options { r"$JS.API.STREAM.CREATE.test" }
+                   else if legacy_test() { r"$JS.API.STREAM.CREATE.X" } else { r"$JS.API.STREAM.CREATE.foo" }
+    let matches = original.with { mut record => record.calls == 2 && record.sent == expected && record.received == expected && !record.failed }
+    check(matches, "request and response subjects")?
+    if options { check(copy.with { mut record => record.sent == "foo.INFO" }, "trace override leaked")? }
+}

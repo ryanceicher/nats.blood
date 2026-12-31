@@ -1,0 +1,74 @@
+namespace nats
+
+/// Reusable metadata handle, distinct from the local delivery subscription.
+pub struct PushConsumer {
+    key: Consumer,
+    priv js: JetStream,
+    priv cache: ConsumerInfo,
+}
+
+pub fn JetStream.bind_push_info(js: JetStream, move info: ConsumerInfo) -> PushConsumer fails { Error } {
+    if info.config.deliver_subject.is_empty() { fail invalid("expected a push consumer") }
+    let key = info.consumer()
+    validate_consumer(key)?
+    PushConsumer { key, js: js.clone(), cache: info }
+}
+
+pub fn JetStream.push_consumer(js: JetStream, mut c: Client, key: Consumer)
+    -> PushConsumer needs { Network } fails { Error } {
+    let info = js.consumer_info(mut c, key)?
+    js.bind_push_info(move info)?
+}
+
+pub fn PushConsumer.cached_info(p: PushConsumer) -> view ConsumerInfo from { p } { p.cache }
+
+pub fn PushConsumer.refresh(mut p: PushConsumer, mut c: Client) needs { Network } fails { Error } {
+    let info = p.js.consumer_info(mut c, p.key)?
+    refresh_push(mut p, move info)?
+}
+
+priv fn refresh_push(mut p: PushConsumer, move info: ConsumerInfo) fails { Error } {
+    if info.config.deliver_subject.is_empty() { fail invalid("consumer was replaced by a pull consumer") }
+    p.cache = info
+}
+
+/// Check live binding state to avoid starting a second non-queue subscriber.
+pub fn PushConsumer.subscribe(mut p: PushConsumer, mut c: Client) -> PushSubscription needs { Network } fails { Error } {
+    p.refresh(mut c)?
+    subscribe_existing(p.js, mut c, p.cache)?
+}
+
+pub fn PushConsumer.consume(mut p: PushConsumer, mut c: Client, idle_ms: u64,
+                            handle: (mut Client, mut Message) -> Flow fails E)
+    -> u64 needs { Network } fails { Error, E } {
+    let sub = p.subscribe(mut c)?
+    defer release_push(mut c, move sub)
+    sub.consume(mut c, idle_ms, handle)?
+}
+
+priv fn require_delivery_subject(cfg: ConsumerConfig) fails { Error } {
+    if cfg.deliver_subject.is_empty() {
+        fail invalid("a push consumer requires a delivery subject, or use subscribe_push for an automatic inbox")
+    }
+}
+
+pub fn JetStream.create_push_consumer(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig)
+    -> PushConsumer needs { Network } fails { Error } {
+    require_delivery_subject(cfg)?
+    let info = js.create_consumer(mut c, stream, cfg)?
+    js.bind_push_info(move info)?
+}
+
+pub fn JetStream.update_push_consumer(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig)
+    -> PushConsumer needs { Network } fails { Error } {
+    require_delivery_subject(cfg)?
+    let info = js.update_consumer(mut c, stream, cfg)?
+    js.bind_push_info(move info)?
+}
+
+pub fn JetStream.create_or_update_push_consumer(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig)
+    -> PushConsumer needs { Network } fails { Error } {
+    require_delivery_subject(cfg)?
+    let info = js.create_or_update_consumer(mut c, stream, cfg)?
+    js.bind_push_info(move info)?
+}

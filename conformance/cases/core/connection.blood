@@ -1,0 +1,225 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/conn.TestDefaultConnection core
+priv fn default_connect() needs { TestHost } fails { Error } {
+    close(open_test()?)
+}
+
+// @go test/conn.TestConnectVerbose core
+priv fn verbose_connect() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.verbose = true
+    connect_ok(o)?
+}
+
+// @go test/conn.TestUseDefaultTimeout core
+priv fn connect_default_timeout() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    check(c.options.connect_timeout_ms == 2000, "expected two-second dial timeout")?
+}
+
+// @go test/conn.TestWriteBufferSizeOption core
+priv fn connect_write_size() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.write_buffer = 64 * 1024
+    let c = connect_with(o)?
+    defer close(move c)
+    check(c.options.write_buffer == 65536, "64 KiB write buffer")?
+    let sid = subscribe(mut c, "foo")?
+    publish(mut c, "foo", "hello")?
+    check(next_for(mut c, sid, 2000)?.text()? == "hello", "buffered publication")?
+}
+
+// @go test/conn.TestNilOpts core
+priv fn omitted_options() needs { TestHost } fails { Error } {
+    let first = opts()?
+    first.apply([.None])?
+    connect_ok(first)?
+    let o = Options { primary: setting("NATS_ADDR")? }
+    o.apply([.None, .Some(.ReconnectBuffer(2222)), .None])?
+    let c = connect_with(o)?
+    defer close(move c)
+    check(c.options.reconnect_buffer == 2222, "lost explicit option among defaults")?
+}
+
+// @go test/conn.TestErrOnMaxPayloadLimit wire.max-payload
+priv fn max_payload_bound() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    check(max_payload(c) == 10, "server payload limit ignored")?
+    want_error(try publish(mut c, "hello", "hello world"), .MaxPayload)?
+    publish(mut c, "hello", "a")?
+    flush(mut c)?
+}
+
+priv fn stop_observed(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    let events = bus.watch_events(EventFilter { kinds: [.Closed] })?
+    defer release_listener(move events)
+    bus.stop()
+    single_event(events, .Closed, 0)?
+}
+
+// @go test/conn.TestConnectionStatus core
+priv fn initial_and_final_status() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus =>
+        let before = bus.status()
+        check(before == .Connected && !bus.is_closed() && "$before".ends_with("Connected"), "initial connection state")?
+        stop_observed(bus)?
+        let after = bus.status()
+        check(after == .Closed && bus.is_closed() && "$after".ends_with("Closed"), "closed connection state")?
+    }?
+}
+
+// @go test/conn.TestConnClosedCB core
+priv fn closed_event() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus => stop_observed(bus)? }?
+}
+
+// @go test/conn.TestCloseDisconnectedErrCB core
+priv fn manual_close_disconnect() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.max_reconnect = 0
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter { kinds: [.Disconnected] })?
+        defer release_listener(move events)
+        bus.stop()
+        single_event(events, .Disconnected, 0)?
+    }?
+}
+
+// @go test/conn.TestServerStopDisconnectedErrCB restart
+// @go test/reconnect.TestReconnectDisallowedFlags restart
+priv fn server_down_no_reconnect() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.max_reconnect = 0
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter { kinds: [.Disconnected, .Reconnecting, .Closed] })?
+        defer release_listener(move events)
+        control("stop 0")?
+        single_event(events, .Disconnected, 0)?
+        single_event(events, .Closed, 0)?
+    }?
+}
+
+// @go test/conn.TestClosedConnections core
+priv fn operations_after_close() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus =>
+        let sid = bus.subscribe("foo")?
+        stop_observed(bus)?
+        want_error(try bus.publish("foo", ""), .Closed)?
+        want_error(try bus.publish_msg(Message.new("foo", "")), .Closed)?
+        want_error(try bus.flush(), .Closed)?
+        want_error(try bus.subscribe("foo"), .Closed)?
+        want_error(try bus.queue_subscribe("foo", "bar"), .Closed)?
+        want_error(try bus.request("foo", "help", 10), .Closed)?
+        want_error(try bus.next_for(sid, 10), .Closed)?
+        want_error(try bus.unsubscribe(sid), .Closed)?
+    }?
+}
+
+// @go test/conn.TestLastErrorNoRace restart
+priv fn last_error_race() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = std.u64.MAX
+    o.reconnect_wait_ms = 5
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        for _ in 0..10 {
+            control("stop 0")?
+            let _ = await_kind(events, .Disconnected, 2000)?
+            let _ = bus.snapshot()?.last_error
+            wait_ms(10)?
+            control("start 0")?
+            let _ = await_kind(events, .Reconnected, 2000)?
+        }
+        bus.stop()
+        control("stop 0")?
+        let _ = await_kind(events, .Closed, 5000)?
+        let _ = bus.failure()
+    }?
+}
+
+// @go test/conn.TestConnStatusChangedEvents restart
+priv fn connection_status_notifications() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    with_test_driver(o) { bus =>
+        let all = bus.watch_events(EventFilter {})?
+        defer release_listener(move all)
+        let only = bus.watch_events(EventFilter { kinds: [.Closed] })?
+        defer release_listener(move only)
+        let unused = bus.watch_events(EventFilter { capacity: 1 })?
+        defer release_listener(move unused)
+        control("stop 0")?
+        let _ = await_kind(all, .Reconnecting, 2000)?
+        control("start 0")?
+        let _ = await_kind(all, .Reconnected, 2000)?
+        bus.publish("foo", "msg")?
+        bus.stop()
+        let _ = await_kind(all, .Closed, 2000)?
+        check(all.pending() == 0, "unexpected status after close")?
+        row_ok(0)
+        single_event(only, .Closed, 0)?
+        check(only.pending() == 0, "unexpected filtered status after close")?
+        row_ok(1)
+        check(unused.dropped() > 0, "unused event listener never saturated")?
+        row_ok(2)
+    }?
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter { kinds: [.Reconnecting, .Reconnected] })?
+        defer release_listener(move events)
+        for _ in 0..2 {
+            bus.force_reconnect(2000)?
+            single_event(events, .Reconnecting, 0)?
+            single_event(events, .Reconnected, 0)?
+        }
+        row_ok(3)
+        events.stop()
+        bus.force_reconnect(2000)?
+        bus.publish("foo", "msg")?
+        bus.flush()?
+        check(events.is_closed() && events.pending() == 0, "notification to caller-closed channel")?
+        row_ok(4)
+    }?
+}
+
+priv fn stop_waiting_listener(events: EventListener, twice: bool) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    scope {
+        let reader = fork { events.next(1000)? }
+        let pause = try wait_ms(10)
+        events.stop()
+        if twice { events.stop() }
+        check(joined(std.tasks.Task.join(move reader))?.is_none(), "listener did not close")?
+        joined(move pause)?
+    }
+}
+
+// @go test/conn.TestRemoveStatusListener core
+priv fn remove_status_listener() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus =>
+        for twice in [false, true] {
+            let events = bus.watch_events(EventFilter {})?
+            defer release_listener(move events)
+            stop_waiting_listener(events, twice)?
+            row_ok(if twice { 1 } else { 0 })
+        }
+        let unread = bus.watch_events(EventFilter { kinds: [.Reconnecting] })?
+        defer release_listener(move unread)
+        bus.force_reconnect(2000)?
+        unread.stop()
+        single_event(unread, .Reconnecting, 0)?
+        check(unread.next(1000)?.is_none(), "closed stream still active")?
+        row_ok(2)
+        let first = bus.watch_events(EventFilter { kinds: [.Closed] })?
+        defer release_listener(move first)
+        let second = bus.watch_events(EventFilter { kinds: [.Closed] })?
+        defer release_listener(move second)
+        first.stop()
+        check(first.is_closed() && first.pending() == 0, "first listener remained open")?
+        bus.stop()
+        single_event(second, .Closed, 0)?
+        row_ok(3)
+    }?
+}

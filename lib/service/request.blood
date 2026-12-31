@@ -1,0 +1,183 @@
+namespace nats
+
+pub struct ServiceError {
+    code: str,
+    description: str,
+}
+
+/// Preserve non-numeric microservice error codes and the response body.
+pub fn Message.service_error(m: Message) -> Option<ServiceError> {
+    let description = m.headers.get("Nats-Service-Error")
+    if description.is_empty() { return .None }
+    .Some(ServiceError { code: m.headers.get("Nats-Service-Error-Code"), description })
+}
+
+pub linear struct ServiceRequest {
+    endpoint: str,
+    message: Message,
+    priv service_id: str,
+    priv index: u64,
+    priv started: u64,
+}
+
+pub struct ServiceReply {
+    headers: Headers = Headers {},
+    data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    silent: bool = false,
+}
+
+pub fn ServiceReply.new(data: [u8]) -> ServiceReply {
+    let reply = ServiceReply {}
+    reply.data.push_bytes(data)
+    reply
+}
+
+pub fn ServiceReply.json<T: std.Json>(value: T) -> ServiceReply {
+    ServiceReply { data: json_bytes(value) }
+}
+
+pub fn ServiceReply.error(code: str, description: str, data: [u8]) -> ServiceReply fails { Error } {
+    if code.is_empty() || description.is_empty() { fail invalid("service error requires code and description") }
+    let result = ServiceReply.new(data)
+    result.headers.set("Nats-Service-Error", description)?
+    result.headers.set("Nats-Service-Error-Code", code)?
+    result
+}
+
+/// Supply a layer at the service boundary. A handler can use its own
+/// declared dependencies without giving business logic access to the socket.
+pub service EndpointHandler {
+    fn handle(req: ServiceRequest) -> ServiceReply fails { Error };
+}
+
+priv fn find_route(s: MicroService, sid: u64) -> u64 fails { Error } {
+    for i in 0..s.routes.len() {
+        if s.routes[i].sid == sid { return i }
+    }
+    fail no_subscription()
+}
+
+priv fn control_response(s: MicroService, verb: ServiceVerb) -> str needs { ServiceHooks } {
+    match verb {
+        .Ping => std.json.encode(ServicePing { identity: s.identity() }),
+        .Info => std.json.encode(s.info()),
+        .Stats => std.json.encode(s.live_stats()),
+    }
+}
+
+priv fn service_request(s: MicroService, index: u64, move message: Message) -> ServiceRequest needs { std.sys.Clock } {
+    ServiceRequest {
+        endpoint: s.endpoints[index].name.clone(), message,
+        service_id: s.id.clone(), index, started: std.sys.Clock.now(),
+    }
+}
+
+/// Process discovery messages while waiting for one application request.
+/// Messages on unrelated subscriptions stay in their original queues.
+pub fn MicroService.next(mut s: MicroService, mut c: Client, timeout_ms: u64)
+    -> ServiceRequest needs { Network } fails { Error } {
+    service_next(s, mut c, timeout_ms) catch {
+        e => { service_delivery_error(mut s, e); fail e },
+    }
+}
+
+priv fn service_next(s: MicroService, mut c: Client, timeout_ms: u64)
+    -> ServiceRequest needs { Network } fails { Error } {
+    check_service(s, c)?
+    let deadline = deadline_ms(timeout_ms)
+    let group = service_anchor(s)?
+    if c.tx.len() != 0 && std.sys.Clock.now() < deadline { send_pending_before(mut c, deadline)? }
+    loop {
+        if group_delivery(mut c, group)? is .Some(i) {
+            let .Some(message) = take_queued_at(mut c, i) else { fail no_subscription() }
+            let route = find_route(s, message.sid)?
+            if s.routes[route].control is .Some(verb) {
+                let data = control_response(s, verb)
+                if message.reply.is_empty() { ServiceHooks.failed(s, message.subject, missing_service_reply()) }
+                else { respond(mut c, message, data)? }
+                let _ = remaining(deadline)?
+                continue
+            }
+            return service_request(s, s.routes[route].index, move message)
+        }
+        if c.status == .Disconnected {
+            recover_read(mut c, 0, Error { kind: .Disconnected, reason: "service disconnected" }, deadline)?
+            continue
+        }
+        check_open(c)?
+        let result = try pump(mut c, deadline)
+        if result is .Err(e) { recover_read(mut c, 0, e, deadline)? }
+    }
+}
+
+priv fn count_service(mut s: MicroService, index: u64, started: u64, error: str) needs { std.sys.Clock } {
+    count_endpoint(mut s.counters[index], std.sys.Clock.now() - started, error)
+}
+
+priv fn count_endpoint(mut stats: EndpointStats, elapsed: u64, error: str) {
+    stats.num_requests += 1
+    stats.processing_time += elapsed
+    stats.average_processing_time = stats.processing_time / stats.num_requests
+    if !error.is_empty() {
+        stats.num_errors += 1
+        stats.last_error = error.clone()
+    }
+}
+
+pub fn MicroService.respond(mut s: MicroService, mut c: Client, move req: ServiceRequest, reply: ServiceReply)
+    needs { Network } fails { Error } {
+    let owner = c.inbox_id
+    respond_service(mut s, owner, move req, reply) { subject, headers, data =>
+        publish_headers(mut c, subject, "", headers, data)?
+        send_pending(mut c)?
+    }?
+}
+
+priv fn respond_service(mut s: MicroService, owner: u64, move req: ServiceRequest, reply: ServiceReply,
+                        send: (str, Headers, [u8]) -> () fails E)
+    needs { std.sys.Clock } fails { Error, E } {
+    let ServiceRequest { service_id, index, started, message, .. } = req
+    if owner != s.owner { fail invalid("service belongs to another connection") }
+    if s.stopped { fail Error { kind: .Closed, reason: "service stopped" } }
+    if s.id != service_id || index >= s.endpoints.len() { fail invalid("request belongs to another service") }
+    if !reply.silent {
+        if message.reply.is_empty() {
+            let e = missing_service_reply()
+            count_service(mut s, index, started, e.reason)
+            fail e
+        }
+        errdefer count_service(mut s, index, started, "response failed")
+        send(message.reply, reply.headers, reply.data.view_of())?
+    }
+    count_service(mut s, index, started, service_detail(reply))
+}
+
+priv fn missing_service_reply() -> Error {
+    invalid("NATS error when sending response: message has no reply subject")
+}
+
+priv fn service_detail(reply: ServiceReply) -> str {
+    let detail = reply.headers.get("Nats-Service-Error")
+    if detail.is_empty() { return "" }
+    "${reply.headers.get("Nats-Service-Error-Code")}:$detail"
+}
+
+pub fn MicroService.serve_one(mut s: MicroService, mut c: Client, timeout_ms: u64)
+    needs { Network, EndpointHandler } fails { Error } {
+    let req = s.next(mut c, timeout_ms)?
+    serve_request(mut s, mut c, move req)?
+}
+
+priv fn serve_request(mut s: MicroService, mut c: Client, move req: ServiceRequest)
+    needs { Network, EndpointHandler } fails { Error } {
+    let result = try handle_request(mut s, req)
+    match result {
+        .Ok(.None) => { let ServiceRequest { .. } = req },
+        .Ok(.Some(reply)) => s.respond(mut c, move req, reply)?,
+        .Err(e) => {
+            let ServiceRequest { .. } = req
+            fail e
+        },
+    }
+}
+

@@ -1,0 +1,245 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/basic.TestRequestTimeout core
+priv fn request_timeout() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let _ = subscribe(mut c, "foo")?
+    want_error(try request(mut c, "foo", "help", 10), .Timeout)?
+}
+
+// @go test/basic.TestBasicNoRespondersSupport core
+priv fn basic_no_responders() needs { TestHost } fails { Error } {
+    for legacy in [false, true] {
+        let o = opts()?
+        o.legacy_requests = legacy
+        let c = connect_with(o)?
+        defer close(move c)
+        want_error(try request(mut c, "foo", "", 1000), .NoResponders)?
+        scope {
+            let end = deadline_ms(1000)
+            want_error(try request(mut c, "foo", "", remaining_ms(end)?), .NoResponders)?
+        }
+        if legacy {
+            let address = inbox(mut c)
+            let sid = subscribe(mut c, address)?
+            publish_request(mut c, "foo", address, "")?
+            let next = try next_for(mut c, sid, 2000)
+            if next is .Ok(m) { fail invalid("NextMsg returned a message with status ${m.headers.status} instead of NoResponders") }
+            want_error(next, .NoResponders)?
+        }
+    }
+}
+
+priv fn exchange_help(bus: SharedClient, payload: str) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    scope {
+        let responder = fork {
+            bus.listen(sid, 1000) { mut m =>
+                check(m.text()? == payload, "request body")?
+                bus.respond(m, "I will help you")?
+                .Stop
+            }?
+        }
+        let response = try bus.request("foo", payload, 500)
+        let calls = std.tasks.Task.join(move responder)
+        check(joined(move calls)? == 1, "one response")?
+        check(joined(move response)?.text()? == "I will help you", "response body")?
+    }
+}
+
+priv fn close_pending_request(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("checkClose")?
+    let start = std.sys.Clock.now()
+    scope {
+        let requester = fork { bus.request("checkClose", "should be kicked out on close", 1000)? }
+        let received = try bus.next_for(sid, 500)
+        bus.stop()
+        let res = std.tasks.Task.join(move requester)
+        let _ = joined(move received)?
+        want_error(res, .Closed)?
+    }
+    check(std.sys.Clock.now() - start < 1000000000, "request waited for timeout after close")?
+}
+
+// @go test/basic.TestOldRequest core
+priv fn old_request() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.legacy_requests = true
+    with_shared(o, SharedOptions {}) { bus =>
+        exchange_help(bus, "help")?
+        close_pending_request(bus)?
+    }?
+}
+
+// @go test/basic.TestRequest core
+priv fn help_request() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => exchange_help(bus, "help")? }?
+}
+
+// @go test/basic.TestRequestNoBody core
+priv fn request_no_body() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => exchange_help(bus, "")? }?
+}
+
+priv fn help_worker(bus: SharedClient, sid: u64, count: u64) needs { std.sys.Clock } fails { Error } {
+    for _ in 0..count {
+        let m = bus.next_for(sid, 3000)?
+        bus.respond(m, "I will help you")?
+    }
+}
+
+priv fn many_requests(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    let requests = [0u64; 50]
+    scope {
+        let responder = fork { help_worker(bus, sid, 50)? }
+        let replies = std.tasks.par_map(requests) { _n => try bus.request("foo", "", 2000) }
+        joined(std.tasks.Task.join(move responder))?
+        for result in replies {
+            let .Ok(msg) = result else { fail invalid("concurrent request failed") }
+            check(msg.text()? == "I will help you", "concurrent reply")?
+        }
+    }
+}
+
+// @go test/basic.TestSimultaneousRequests core
+priv fn simultaneous_requests() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => many_requests(bus)? }?
+}
+
+// @go test/basic.TestRequestClose core
+priv fn request_close() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => close_pending_request(bus)? }?
+}
+
+priv fn responder_closes(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    scope {
+        let responder = fork {
+            let m = bus.next_for(sid, 1000)?
+            bus.post(m.reply, "I will help you")?
+            bus.stop()
+        }
+        let reply = try bus.request("foo", "", 1000)
+        joined(std.tasks.Task.join(move responder))?
+        check(reply.is_err(), "reply escaped the closing connection")?
+    }
+}
+
+// @go test/basic.TestRequestCloseTimeout core
+priv fn request_close_timeout() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => responder_closes(bus)? }?
+}
+
+// @go test/basic.TestOptions restart
+priv fn basic_options() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.name = "myName"
+    o.max_reconnect = 2
+    o.reconnect_wait_ms = 50
+    o.ping_interval_ms = 20
+    with_shared(o, SharedOptions {}) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("restart 0")?
+        let _ = await_kind(events, .Reconnected, 2000)?
+        bus.stop()
+        let _ = await_kind(events, .Closed, 1000)?
+    }?
+    o.max_reconnect = 0
+    let bus = SharedClient.new(16, 2000)?
+    defer release_shared(move bus)
+    let events = bus.watch_events(EventFilter {})?
+    defer release_listener(move events)
+    scope {
+        let worker = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move worker) }
+        bus.flush()?
+        control("stop 0")?
+        let end = deadline_ms(2000)
+        loop {
+            let .Some(e) = events.next(remaining_ms(end)?)? else { fail invalid("no close event") }
+            check(e.kind != .Reconnected, "reconnected despite max_reconnect=0")?
+            if e.kind == .Closed { break }
+        }
+    }
+}
+
+priv fn invalid_slot<T>(result: Result<T, Error>, detail: str) fails { Error } {
+    let .Err(e) = result else { fail invalid("operation on absent slot succeeded") }
+    check(e == invalid(detail), "expected $detail, got ${e.reason}")?
+}
+
+priv fn missing_connection() needs { std.sys.Clock } fails { Error } {
+    let c = ConnectionRef {}
+    invalid_slot(try c.publish("foo", "ok"), "invalid connection")?
+    invalid_slot(try c.publish_msg(.None), "invalid message")?
+    invalid_slot(try c.publish_msg(.Some(Message.empty())), "invalid connection")?
+    invalid_slot(try c.publish("foo", "ok", "reply"), "invalid connection")?
+    let ch = std.sync.Channel.new<Message>(1)
+    defer std.sync.Channel.release(move ch)
+    provide { PushHandler.Missing } {
+        for q in ["", "bar"] {
+            invalid_slot(try c.serve("foo", 100, q), "invalid connection")?
+            invalid_slot(try c.subscribe("foo", q), "invalid connection")?
+            invalid_slot(try c.channel_subscribe("foo", .Some(ch), q), "invalid connection")?
+        }
+    }
+    invalid_slot(try c.flush(), "invalid connection")?
+    invalid_slot(try c.flush(.Some(1)), "invalid connection")?
+    let sub = SubscriptionRef {}
+    check(sub.kind().is_none() && !sub.is_valid(), "absent subscription marked valid")?
+    want_error(try sub.unsubscribe(), .NoSubscription)?
+    want_error(try sub.auto_unsubscribe(1), .NoSubscription)?
+    want_error(try sub.next(1), .NoSubscription)?
+    want_error(try sub.pending(), .NoSubscription)?
+    want_error(try sub.clear_max_pending(), .NoSubscription)?
+    want_error(try sub.set_pending_limits(PendingLimits { messages: 1, bytes: 1 }), .NoSubscription)?
+    want_error(try sub.stats(), .NoSubscription)?
+}
+
+// @go test/basic.TestNilConnection core
+priv fn invalid_handles() needs { TestHost } fails { Error } {
+    missing_connection()?
+    with_shared(opts()?, SharedOptions {}) { live =>
+        let conn = live.as_ref()
+        let sub = conn.subscribe("optional", "queue")?
+        check(sub.kind() == .Some(.Sync) && sub.is_valid(), "connected slot lost its subscription")?
+        sub.set_pending_limits(PendingLimits { messages: 2, bytes: 3 })?
+        conn.publish("optional", "ok")?
+        conn.flush()?
+        check(sub.pending()?.queued == 1 && sub.pending()?.limits.messages == 2, "pending state")?
+        check(sub.next(1000)?.text()? == "ok" && sub.stats()?.delivered == 1, "reference delivery")?
+        sub.clear_max_pending()?
+        sub.unsubscribe()?
+        check(!sub.is_valid(), "reference survived subscription close")?
+    }?
+    let bus = SharedClient.new(16, 1000)?
+    defer release_shared(move bus)
+    bus.stop()
+    want_error(try bus.publish("foo", "data"), .Closed)?
+    want_error(try bus.publish_msg(Message.new("foo", "")), .Closed)?
+    want_error(try bus.request("foo", "", 100), .Closed)?
+    want_error(try bus.subscribe("foo"), .Closed)?
+    want_error(try bus.queue_subscribe("foo", "bar"), .Closed)?
+    let ch = std.sync.Channel.new<Message>(2)
+    defer std.sync.Channel.release(move ch)
+    want_error(try bus.channel_subscribe("foo", ch), .Closed)?
+    let queue = std.sync.Channel.new<Message>(2)
+    defer std.sync.Channel.release(move queue)
+    want_error(try bus.channel_queue_subscribe("foo", "bar", queue), .Closed)?
+    want_error(try bus.flush(), .Closed)?
+    want_error(try bus.flush_timeout(1), .Closed)?
+    let c = open_test()?
+    defer close(move c)
+    check(!is_subscribed(c, 0), "absent subscription")?
+    want_error(try subscription_info(c, 0), .NoSubscription)?
+    want_error(try unsubscribe(mut c, 0), .NoSubscription)?
+    want_error(try auto_unsubscribe(mut c, 0, 1), .NoSubscription)?
+    want_error(try next_for(mut c, 0, 10), .NoSubscription)?
+    want_error(try subscription_stats(c, 0), .NoSubscription)?
+    want_error(try clear_max_pending(mut c, 0), .NoSubscription)?
+    want_error(try set_pending_limits(mut c, 0, PendingLimits {}), .NoSubscription)?
+}

@@ -1,0 +1,37 @@
+namespace sample
+
+priv fn send_orders(js: nats.JetStream, mut c: nats.Client, subject: str)
+    -> u64 needs { nats.Network } fails { nats.Error } {
+    let window = js.publisher(mut c)?
+    defer nats.release_publisher(mut c, move window)
+    let confirmed: u64 = 0
+    for id in 1..=32 {
+        let options = nats.PublishOptions { msg_id: "order-$id" }
+        // Collect earlier receipts when a slot or the byte budget is full.
+        let _ = window.publish_wait(mut c, subject, "order $id", options, 2000) { move result =>
+            let _ = result.ack()?
+            confirmed += 1
+        }?
+    }
+    // Account for the final outstanding tickets before releasing the inbox.
+    window.complete_with(mut c) { move result =>
+        let _ = result.ack()?
+        confirmed += 1
+    }?
+    confirmed
+}
+
+priv fn publisher(opts: nats.Options) -> str needs { nats.Network } fails { nats.Error } {
+    nats.with_client(opts) { c =>
+        let js = nats.JetStream { max_pending: 4, max_retry_bytes: 16384 }
+        let name = unique_name()?
+        let subject = "orders.$name.placed"
+        let config = nats.StreamConfig { name: name.clone(), subjects: [subject.clone()], storage: .Memory }
+        let _ = js.create_stream(mut c, config)?
+        errdefer { let _ = try js.delete_stream(mut c, name) }
+        let confirmed = send_orders(js, mut c, subject)?
+        let stored = js.stream_info(mut c, name)?.state.messages
+        js.delete_stream(mut c, name)?
+        "$confirmed confirmations for $stored orders"
+    }?
+}

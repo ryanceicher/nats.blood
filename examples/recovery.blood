@@ -1,0 +1,32 @@
+namespace sample
+
+priv fn recovery(opts: nats.Options) -> str needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    nats.with_shared(opts, nats.SharedOptions {}) { bus =>
+        // Wait for a live session without triggering a reconnect.
+        bus.wait_connected(5000)?
+        let events = bus.watch_events(nats.EventFilter { kinds: [.Disconnected, .Reconnected] })?
+        defer nats.release_listener(move events)
+        let subject = bus.inbox()?
+        let sid = bus.subscribe(subject)?
+        bus.publish(subject, "before")?
+        let first = bus.next_for(sid, 1000)?.text()?
+
+        // Trigger a planned reconnect without stopping the development server.
+        // Applications normally let the driver handle unexpected disconnects.
+        bus.force_reconnect(5000)?
+        for kind in [nats.EventKind.Disconnected, nats.EventKind.Reconnected] {
+            if events.next(1000)? is .Some(event) && event.kind == kind { continue }
+            fail nats.Error { kind: .Invalid, reason: "missing connection event" }
+        }
+
+        // Reuse the original SID. Subscribing again would duplicate deliveries.
+        bus.publish(subject, "after")?
+        let second = bus.next_for(sid, 1000)?.text()?
+        let stats = bus.stats()?
+        if events.dropped() > 0 || stats.dropped > 0 {
+            fail nats.Error { kind: .SlowConsumer, reason: "lost an event or message" }
+        }
+        bus.drain_and_close(2000)?
+        "Received $first and $second on the same subscription"
+    }?
+}

@@ -1,0 +1,147 @@
+namespace nats
+
+priv struct ReceiverState {
+    consumer: Consumer,
+    sid: u64 = 0,
+    recoveries: u64 = 0,
+    failure: Option<Error> = .None,
+}
+
+/// A scoped ordered push reader. Its task services heartbeats while the
+/// caller is idle. Once the channel fills, the task pauses until the
+/// application consumes data or closes the reader.
+pub struct OrderedReceiver {
+    priv messages: std.sync.Channel<Message>,
+    priv ready: std.sync.WaitFlag,
+    priv state: std.sync.Mutex<ReceiverState>,
+}
+
+pub fn OrderedReceiver.key(r: OrderedReceiver) -> Consumer {
+    r.state.with { mut s => s.consumer.clone() }
+}
+
+pub fn OrderedReceiver.sid(r: OrderedReceiver) -> u64 { r.state.with { mut s => s.sid } }
+
+pub fn OrderedReceiver.recoveries(r: OrderedReceiver) -> u64 { r.state.with { mut s => s.recoveries } }
+
+pub fn OrderedReceiver.failure(r: OrderedReceiver) -> Option<Error> { r.state.with { mut s => s.failure.clone() } }
+
+pub fn OrderedReceiver.stop(r: OrderedReceiver) { r.messages.close() }
+
+pub fn OrderedReceiver.next(r: OrderedReceiver, timeout_ms: u64) -> Option<Message>
+    needs { std.sys.Clock } fails { Error } {
+    let until = deadline_ms(timeout_ms)
+    loop {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let message = r.messages.recv_timeout(std.num.min(remaining(until)?, 50000000u64))
+        if message is .Err(.Timeout) { continue }
+        if message is .Err(.Closed) {
+            if r.failure() is .Some(e) { fail e }
+            return .None
+        }
+        return message.ok()
+    }
+}
+
+priv fn publish_ordered_state(r: OrderedReceiver, p: SharedOrderedPush) {
+    r.state.with { mut state =>
+        state.consumer = p.key()
+        state.sid = p.sid()
+        state.recoveries = p.recoveries()
+    }
+    r.ready.notify_all()
+}
+
+/// Report failures from an independent subscription task to its driver.
+pub shareable service PushEvents {
+    fn report(sid: u64, error: Error);
+}
+
+priv fn serve_ordered(r: OrderedReceiver, js: JetStream, stream: str,
+                      cfg: OrderedConfig, opts: OrderedPushOptions)
+    needs { PushEvents, Messaging, Inboxes, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let p = js.shared().ordered_push(stream, cfg, opts)?
+    defer { let _ = release_shared_ordered_push(move p) }
+    publish_ordered_state(r, p)
+    let failures = 0u64
+    while !r.messages.is_closed() && !std.tasks.scope_cancelled() {
+        // Keep stop latency independent of the requested heartbeat.
+        let outcome = try {
+            let msg = shared_push_until(mut p.sub, deadline_ms(75), .Some(p.order.state.consumer_seq))?
+            accept_push(mut p.order, p.sub.consumer, msg)?
+            msg
+        }
+        if r.messages.is_closed() { return }
+        match move outcome {
+            .Ok(msg) => {
+                if r.messages.send(move msg).is_err() { return }
+                failures = 0
+            },
+            .Err(err) => {
+                if err.kind == .NoSubscription { return }
+                if err.kind == .Timeout && std.sys.Clock.now() < p.sub.heartbeat_deadline { continue }
+                let e = if err.kind == .Timeout { missed_heartbeat() } else { err }
+                push_failure(mut p.order, false, failures, e)?
+                let until = deadline_ms(js.timeout_ms)
+                Pulls.await_connection(until)?
+                if r.messages.is_closed() { return }
+                let old = p.sid()
+                resume_shared_push(mut p, until)?
+                publish_ordered_state(r, p)
+                if e.kind == .MissedHeartbeat || e.kind == .Disconnected {
+                    PushEvents.report(old, missed_heartbeat())
+                }
+                failures += 1
+            },
+        }
+    }
+}
+
+priv fn drive_ordered(r: OrderedReceiver, js: JetStream, stream: str,
+                      cfg: OrderedConfig, opts: OrderedPushOptions)
+    needs { PushEvents, Messaging, Inboxes, Pulls, std.sys.Clock, std.sys.Random } {
+    defer { r.ready.notify_all(); r.messages.close() }
+    if (try serve_ordered(r, js, stream, cfg, opts)) is .Err(e) && !r.messages.is_closed() {
+        r.state.with { mut s => s.failure = .Some(e.clone()) }
+        PushEvents.report(r.sid(), e)
+    }
+}
+
+priv fn release_receiver(move r: OrderedReceiver) {
+    let OrderedReceiver { messages, ready, state } = r
+    std.sync.Channel.release(move messages)
+    std.sync.WaitFlag.close(move ready)
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Monitor a push subscription for the lifetime of a callback. The driver
+/// receives recovery errors as events. Terminal errors are also available
+/// from failure() and next(). Closing the scope stops and joins the reader.
+@inline
+pub fn SharedJetStream.with_ordered_push<R>(s: SharedJetStream, stream: str, cfg: OrderedConfig,
+        opts: OrderedPushOptions, capacity: u64, body: OrderedReceiver -> R fails E)
+    -> R needs { PushEvents, Messaging, Inboxes, Pulls, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error, E } {
+    if capacity == 0 { fail invalid("ordered receiver capacity must be positive") }
+    let r = OrderedReceiver {
+        messages: std.sync.Channel.new<Message>(capacity),
+        ready: std.sync.WaitFlag.new(),
+        state: std.sync.Mutex.new(ReceiverState { consumer: Consumer { stream: stream.clone(), name: "" } }),
+    }
+    defer release_receiver(move r)
+    let context = s.context.clone()
+    let name = stream.clone()
+    let config = cfg.clone()
+    let options = opts
+    let result = scope {
+        let worker = fork { drive_ordered(r, context, name, config, options) }
+        defer {
+            r.stop()
+            let _ = std.tasks.Task.join(move worker)
+        }
+        if !r.ready.wait_cancel(.None) { fail caller_cancelled() }
+        if r.failure() is .Some(e) { fail e }
+        let value = body(r)?
+        value
+    }
+    result
+}

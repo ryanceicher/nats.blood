@@ -1,0 +1,106 @@
+namespace natscli
+
+priv enum StreamCommand {
+    List(str),
+    Backup { stream: str, path: str, no_consumers: bool },
+    Restore(str),
+    Create { name: str, subjects: Vec<str> },
+    Configure { create: bool, source: str },
+    Info(str),
+    Purge(str),
+    Delete(str),
+}
+
+priv fn parse_stream(args: Vec<str>) -> StreamCommand fails { nats.Error } {
+    let n = args.len()
+    if n < 3 { fail invalid(JS_HELP) }
+    let name = args.get(3) ?? ""
+    match args[2] {
+        "list" if n <= 4 => .List(name),
+        "backup" if n == 5 || (n == 6 && args[5] == "--no-consumers") => {
+            .Backup { stream: name, path: args[4].clone(), no_consumers: n == 6 }
+        },
+        "restore" if n == 4 => .Restore(name),
+        "create" if n >= 5 => {
+            let subjects: Vec<str> = []
+            for i in 4..n { subjects.push(args[i].clone()) }
+            .Create { name, subjects }
+        },
+        "config" if n == 5 && (name == "create" || name == "update") => {
+            .Configure { create: name == "create", source: args[4].clone() }
+        },
+        "info" if n == 4 => .Info(name),
+        "purge" if n == 4 => .Purge(name),
+        "delete" if n == 4 => .Delete(name),
+        _ => fail invalid(JS_HELP),
+    }
+}
+
+priv fn cli_stream(js: nats.JetStream, mut c: nats.Client, cmd: StreamCommand)
+    needs { nats.Network, std.sys.Stdio, std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    match cmd {
+        .List(filter) => output_line(std.json.encode(js.stream_names(mut c, filter)?))?,
+        .Backup { stream, path, no_consumers } => {
+            output_line(std.json.encode(backup_files(js, mut c, stream, path, no_consumers)?))?
+        },
+        .Restore(path) => output_line(std.json.encode(restore_files(js, mut c, path)?))?,
+        .Create { name, subjects } => {
+            let cfg = nats.StreamConfig { name: name.clone(), subjects: subjects.clone() }
+            output_line(std.json.encode(js.create_stream(mut c, cfg)?))?
+        },
+        .Configure { create, source } => {
+            let json = json_text(source)?
+            let cfg: nats.StreamConfig = std.json.decode(json) catch { _ => fail invalid("invalid stream config") }
+            let info = if create { js.create_stream(mut c, cfg)? } else { js.update_stream(mut c, cfg)? }
+            output_line(std.json.encode(info))?
+        },
+        .Info(name) => output_line(std.json.encode(js.stream_info(mut c, name)?))?,
+        .Purge(name) => output_line("${js.purge_stream(mut c, name, nats.PurgeOptions {})?}")?,
+        .Delete(name) => js.delete_stream(mut c, name)?,
+    }
+}
+
+priv enum ConsumerCommand {
+    List(str),
+    Create { key: nats.Consumer, filter: str },
+    Configure { create: bool, stream: str, source: str },
+    Info(nats.Consumer),
+    Delete(nats.Consumer),
+}
+
+priv fn parse_consumer(args: Vec<str>) -> ConsumerCommand fails { nats.Error } {
+    let n = args.len()
+    if n < 4 { fail invalid(JS_HELP) }
+    let stream = args[3].clone()
+    if args[2] == "list" && n == 4 { return .List(stream) }
+    if args[2] == "config" && n == 6 && (stream == "create" || stream == "update") {
+        return .Configure { create: stream == "create", stream: args[4].clone(), source: args[5].clone() }
+    }
+    if n < 5 { fail invalid(JS_HELP) }
+    let key = nats.Consumer { stream, name: args[4].clone() }
+    match args[2] {
+        "create" if n <= 6 => .Create { key, filter: args.get(5) ?? "" },
+        "info" if n == 5 => .Info(key),
+        "delete" if n == 5 => .Delete(key),
+        _ => fail invalid(JS_HELP),
+    }
+}
+
+priv fn cli_consumer(js: nats.JetStream, mut c: nats.Client, cmd: ConsumerCommand)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    match cmd {
+        .List(stream) => output_line(std.json.encode(js.consumer_names(mut c, stream)?))?,
+        .Create { key, filter } => {
+            let cfg = nats.ConsumerConfig { durable_name: key.name.clone(), filter_subject: filter.clone() }
+            output_line(std.json.encode(js.create_consumer(mut c, key.stream, cfg)?))?
+        },
+        .Configure { create, stream, source } => {
+            let raw = json_text(source)?
+            let cfg: nats.ConsumerConfig = std.json.decode(raw) catch { _ => fail invalid("invalid consumer config") }
+            let info = if create { js.create_consumer(mut c, stream, cfg)? } else { js.update_consumer(mut c, stream, cfg)? }
+            output_line(std.json.encode(info))?
+        },
+        .Info(key) => output_line(std.json.encode(js.consumer_info(mut c, key)?))?,
+        .Delete(key) => js.delete_consumer(mut c, key)?,
+    }
+}

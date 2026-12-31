@@ -1,0 +1,89 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_fetch_count(mut c: Client, mut p: PullConsumer, n: u64, timeout: u64, sync: bool)
+    needs { Network } fails { Error } {
+    let page = p.fetch(mut c, FetchOptions { batch: n, wait_ms: timeout })?
+    page.check()?
+    check(page.messages.len() == n, "got ${page.messages.len()} of $n")?
+    for m in mut page.messages { if sync { m.double_ack(mut c, 2000)? } else { m.ack(mut c)? } }
+}
+
+priv fn legacy_fetch_exceeded(mut c: Client, mut p: PullConsumer, cfg: FetchOptions, label: str)
+    needs { Network } fails { Error } {
+    let .Err(e) = try p.fetch(mut c, cfg) else { fail invalid("fetch succeeded despite $label") }
+    check(e.reason.contains(label), "wanted $label, got ${e.reason}")?
+}
+
+priv fn legacy_pull_option(mut c: Client, s: Stream, name: str) needs { Network } fails { Error } {
+    let cfg = ConsumerConfig { durable_name: name.clone(), filter_subject: "WQ" }
+    if name == "max-request-batch" { cfg.max_batch = 2 }
+    if name == "max-request-max-bytes" { cfg.max_bytes = 100 }
+    if name == "max-request-expires" { cfg.max_expires = 50000000 }
+    if name == "max-waiting" { cfg.max_waiting = 2 }
+    defer { let _ = try s.js.purge_stream(mut c, "WQ", PurgeOptions {}) }
+    if !name.starts_with("max-") { legacy_send(mut c, s.js, "WQ", 10)? }
+    let p = s.managed_pull(mut c, cfg)?
+    defer { let _ = try s.js.delete_consumer(mut c, p.key) }
+    let request = FetchOptions { batch: 10, wait_ms: 10000 }
+    if name == "max-request-batch" { legacy_fetch_exceeded(mut c, mut p, request, "MaxRequestBatch of 2")? }
+    else if name == "max-request-max-bytes" {
+        request.max_bytes = 200
+        legacy_fetch_exceeded(mut c, mut p, request, "MaxRequestMaxBytes of 100")?
+    } else if name == "max-request-expires" {
+        legacy_fetch_exceeded(mut c, mut p, request, "MaxRequestExpires of 50ms")?
+    } else if name == "batch-size" {
+        legacy_fetch_count(mut c, mut p, 10, 2000, true)?
+        let empty = try p.fetch(mut c, FetchOptions { wait_ms: 250 })
+        legacy_send(mut c, s.js, "WQ", 5)?
+        legacy_fetch_count(mut c, mut p, 5, 1000, false)?
+        want_error(empty, .Timeout)?
+    } else if name == "batch-ctx" {
+        let sub = p.subscribe(mut c)?
+        defer release_pull_subscription(mut c, move sub)
+        let page = sub.fetch(mut c, 10, FetchParameters { max_wait_ns: .Some(2000000000) })?
+        page.check()?
+        check(page.messages.len() == 10, "batch before drain")?
+        sub.drain(mut c)?
+        check(!is_subscribed(c, sub.sid()), "idle pull inbox remained after drain")?
+    } else if name == "fetch-unsub" {
+        let it = p.messages(mut c, ConsumeOptions {})?
+        defer release_messages(mut c, move it)
+        it.stop(mut c)
+        p.stop()
+        let r = try p.fetch(mut c, FetchOptions { wait_ms: 500 })
+        want_error(r, .NoSubscription)?
+    } else if name == "max-waiting" {
+        let cfg = FetchOptions { wait_ms: 1000 }
+        let a = s.js.start_fetch(mut c, p.key, cfg)?
+        defer release_fetch(mut c, move a)
+        let b = s.js.start_fetch(mut c, p.key, cfg)?
+        defer release_fetch(mut c, move b)
+        wait_for_pulls(mut c, p, 2, 2, 1000)?
+        let limited = try legacy_fetch_exceeded(mut c, mut p, cfg, "MaxWaiting")
+        check(a.next(mut c)?.is_none() && b.next(mut c)?.is_none(), "unexpected pending request data")?
+        joined(move limited)?
+    } else {
+        let until = deadline_ms(5000)
+        for _ in 0..10 { wait_ms(100)?; legacy_fetch_count(mut c, mut p, 1, 250, true)? }
+        let _ = remaining_ms(until)?
+        want_error(try p.fetch(mut c, FetchOptions { batch: 10, wait_ms: 2000 }), .Timeout)?
+    }
+}
+
+// @go test/js.TestJetStreamPullSubscribeOptions js-cluster
+priv fn legacy_pull_options() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    await_cluster_api(mut c)?
+    let js = JetStream { timeout_ms: 10000 }
+    let s = js.bind_stream(js.create_stream(mut c, StreamConfig { name: "WQ", num_replicas: 1 })?)?
+    let errors = ""
+    let rows = ["max-request-batch", "max-request-max-bytes", "max-request-expires", "batch-size",
+                "batch-ctx", "fetch-unsub", "max-waiting", "no-wait"]
+    for i in 0..rows.len() {
+        let result = try legacy_pull_option(mut c, s, rows[i])
+        go_row(mut errors, i, result)
+    }
+    check(errors.is_empty(), errors)?
+}

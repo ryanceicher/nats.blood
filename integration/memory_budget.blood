@@ -1,0 +1,138 @@
+namespace verify
+
+priv fn check_memory_limit(stats: nats.Stats, kept: nats.SubscriptionStats, dropped: nats.SubscriptionStats)
+    fails { nats.Error } {
+    expect(kept.queued == 1 && kept.bytes == 512 && kept.pending_memory > kept.bytes, "queued charge")?
+    expect(dropped.queued == 0 && dropped.pending_memory == 0 && dropped.dropped == 1, "dropped charge")?
+    expect(stats.pending_memory == kept.pending_memory && stats.peak_pending_memory == stats.pending_memory &&
+           stats.pending_memory <= 1024 && stats.pending_bytes == 512, "connection memory budget")?
+    expect(stats.memory_drops == 1 && stats.dropped == 1, "wrong drop accounting")?
+}
+
+priv fn check_memory_released(stats: nats.Stats) fails { nats.Error } {
+    expect(stats.pending_msgs == 0 && stats.pending_bytes == 0 && stats.pending_memory == 0, "charge not released")?
+    expect(stats.dropped == 1 && stats.memory_drops == 1 && stats.peak_pending_memory > 512, "lost memory telemetry")?
+}
+
+priv fn memory_budget() needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        pending_messages: 0, pending_bytes: 0, max_pending_memory: 1024,
+    }
+    let data = [42u8; 512]
+    nats.with_client(opts) { c =>
+        let a = nats.subscribe(mut c, "budget.a")?
+        let b = nats.subscribe(mut c, "budget.b")?
+        nats.publish(mut c, "budget.a", data)?
+        nats.publish(mut c, "budget.b", data)?
+        nats.flush(mut c)?
+        check_memory_limit(nats.stats(c), nats.subscription_stats(c, a)?, nats.subscription_stats(c, b)?)?
+        let .Err(e) = try nats.next_for(mut c, b, 1000) else { fail invalid("slow consumer hidden") }
+        expect(e.kind == .SlowConsumer && e.sid == b && e.reason.contains("memory"), "wrong drop reason")?
+        nats.unsubscribe(mut c, a)?
+        check_memory_released(nats.stats(c))?
+        nats.publish(mut c, "budget.b", data)?
+        nats.flush(mut c)?
+        expect(nats.next_for(mut c, b, 1000)?.data.len() == 512, "no capacity after unsubscribe")?
+        check_memory_released(nats.stats(c))?
+    }?
+    nats.with_shared(opts, nats.SharedOptions {}) { bus =>
+        let a = bus.subscribe("budget.a")?
+        let b = bus.subscribe("budget.b")?
+        bus.publish("budget.a", data)?
+        bus.publish("budget.b", data)?
+        bus.flush()?
+        check_memory_limit(bus.stats()?, bus.subscription_stats(a)?, bus.subscription_stats(b)?)?
+        let .Err(e) = try bus.next_for(b, 1000) else { fail invalid("shared drop hidden") }
+        expect(e.kind == .SlowConsumer && e.sid == b, "shared drop notification")?
+        expect(bus.next_for(a, 1000)?.data.len() == 512, "retained delivery unavailable")?
+        check_memory_released(bus.stats()?)?
+        bus.publish("budget.b", data)?
+        bus.flush()?
+        bus.unsubscribe(b)?
+        check_memory_released(bus.stats()?)?
+    }?
+}
+
+// Unlike large payloads, oversized headers pass through the write buffer.
+// Observe the high-water capacity on the live client after small work resumes.
+priv fn header_burst() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "burst.headers")?
+    nats.flush(mut c)?
+    let baseline = nats.buffer_capacity(c)
+    let value = std.bytes.Bytes.new()
+    value.resize(786432, 'v')
+    let headers = nats.Headers {}
+    headers.add("X-Burst", value.to_str() ?? "")?
+    for i in 0..3 {
+        nats.publish_headers(mut c, "burst.headers", "", headers, "data")?
+        let m = nats.next_for(mut c, sid, 2000)?
+        expect(m.headers == headers && m.text()? == "data", "large header did not round trip")?
+        nats.publish(mut c, "burst.headers", "normal")?
+        expect(nats.next_for(mut c, sid, 1000)?.text()? == "normal", "small followup publication")?
+        nats.flush(mut c)?
+        let capacity = nats.buffer_capacity(c)
+        expect(capacity < baseline + 262144, "header burst retained $capacity bytes (baseline $baseline)")?
+    }
+}
+
+// A caller waiting for a complete batch does not own any of the messages
+// until the driver replies. Keep them in the aggregate budget meanwhile.
+priv fn fetch_budget() needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let opts = nats.Options { servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL] }
+    let js = nats.JetStream {}
+    nats.with_client(opts) { c =>
+        let _ = js.create_stream(mut c, nats.StreamConfig { name: "COST", subjects: ["work"], storage: .Memory })?
+        for name in ["partial", "other", "clean"] {
+            let _ = js.create_consumer(mut c, "COST", nats.ConsumerConfig { durable_name: name.clone() })?
+        }
+        let _ = js.publish(mut c, "work", [1u8; 512])?
+        let _ = js.publish(mut c, "work", [2u8; 512])?
+        let last = nats.ConsumerConfig { durable_name: "waiting", deliver_policy: .Last }
+        let _ = js.create_consumer(mut c, "COST", last)?
+    }?
+    opts.max_pending_memory = 1024
+    opts.pending_bytes = 0
+    nats.with_shared(opts, nats.SharedOptions {}) { bus =>
+        let key = nats.Consumer { stream: "COST", name: "partial" }
+        let page = bus.fetch(js, key, nats.FetchOptions { batch: 2 })?
+        expect(page.messages.len() == 1 && page.messages[0].data.view_of()[0] == 1, "fetch ignored memory limit")?
+        expect((try page.check()) is .Err(nats.Error { kind: .SlowConsumer, .. }), "missing partial batch error")?
+        check_memory_released(bus.stats()?)?
+        check_held_fetch(bus, js)?
+        let clean = nats.Consumer { stream: "COST", name: "clean" }
+        for expected in [1u8, 2u8] {
+            let next = bus.fetch(js, clean, nats.FetchOptions {})?
+            next.check()?
+            expect(next.messages.len() == 1 && next.messages[0].data.view_of()[0] == expected, "unreleased batch budget")?
+        }
+        expect(bus.stats()?.pending_memory == 0, "successful batch leaked budget")?
+    }?
+}
+
+priv fn check_held_fetch(bus: nats.SharedClient, js: nats.JetStream)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let key = nats.Consumer { stream: "COST", name: "waiting" }
+    let before = bus.stats()?.in_msgs
+    scope {
+        let held = fork { bus.fetch(js, key, nats.FetchOptions { batch: 3, wait_ms: 30000 })? }
+        let outcome = try {
+            let end = std.sys.Clock.now() + 1500000000
+            while bus.stats()?.in_msgs == before && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+            let stats = bus.stats()?
+            expect(stats.pending_msgs == 0 && stats.pending_memory > 512 &&
+                   stats.fetch_memory == stats.pending_memory, "waiting batch lost its charge")?
+            let other = nats.Consumer { stream: "COST", name: "other" }
+            let result = try bus.fetch(js, other, nats.FetchOptions {})
+            expect(result is .Err(nats.Error { kind: .SlowConsumer, .. }), "concurrent fetch bypassed budget")?
+        }
+        std.tasks.Task.cancel(move held)
+        result_ok(outcome)?
+    }
+    await_active(bus, 0, 0)?
+    let final = bus.stats()?
+    expect(final.pending_memory == 0 && final.fetch_memory == 0 && final.memory_drops == 2,
+           "cancelled batch leaked budget")?
+}

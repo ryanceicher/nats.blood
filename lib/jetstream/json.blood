@@ -1,0 +1,25 @@
+namespace nats
+
+pub fn StoredMessage.decode_json<T: std.Json>(m: StoredMessage) -> T fails { Error } {
+    nats.decode_json<T>(m.data.view_of())?
+}
+
+pub fn JetStream.publish_json<T: std.Json>(js: JetStream, mut c: Client, subject: str, value: T)
+    -> PubAck needs { Network } fails { Error } {
+    js.publish(mut c, subject, json_bytes(value).view_of())?
+}
+
+pub fn SharedJetStream.publish_json<T: std.Json>(js: SharedJetStream, subject: str, value: T)
+    -> PubAck needs { Messaging, std.sys.Clock } fails { Error } {
+    js.publish(subject, json_bytes(value).view_of())?
+}
+
+pub fn AsyncPublisher.publish_json<T: std.Json>(mut p: AsyncPublisher, mut c: Client, subject: str, value: T)
+    -> u64 needs { Network } fails { Error } {
+    p.publish(mut c, subject, json_bytes(value).view_of())?
+}
+
+pub fn SharedAsyncPublisher.publish_json<T: std.Json>(mut p: SharedAsyncPublisher, subject: str, value: T)
+    -> u64 needs { Inboxes, std.sys.Clock } fails { Error } {
+    p.publish(subject, json_bytes(value).view_of())?
+}

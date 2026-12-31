@@ -1,0 +1,163 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn limited_route(name: str, subject: str, messages: u64, bytes: u64) -> EndpointConfig {
+    EndpointConfig { name: name.clone(), subject: subject.clone(),
+        limits: .Some(PendingLimits { messages, bytes }) }
+}
+
+priv fn induce_limit(mut c: Client, mut s: MicroService, sid: u64, subject: str, n: u64,
+                     log: std.sync.Mutex<HookRecord>) needs { Network } fails { Error } {
+    let events = watch_events(c, EventFilter { kinds: [.SlowConsumer] })?
+    defer release_listener(move events)
+    let target = inbox(mut c)
+    for _ in 0..n {
+        if n == 20 { publish(mut c, subject, "test")? }
+        else { publish_request(mut c, subject, target, "")? }
+    }
+    flush(mut c)?
+    // Keep the service busy until all messages have arrived. The first
+    // attempt to read from its group must report the outstanding drops.
+    let r = try s.next(mut c, 1000)
+    match move r {
+        .Ok(req) => { let ServiceRequest { .. } = req; fail invalid("service missed slow consumer") },
+        .Err(e) => check(e.kind == .SlowConsumer && e.sid == sid, "expected slow service on $subject")?,
+    }
+    let e = await_kind(events, .SlowConsumer, 1000)?
+    check(e.sid == sid && e.cause == .Some(.SlowConsumer), "connection error on wrong subscription")?
+    let recorded = log.with { mut state =>
+        state.failures.len() == 1 && state.subjects[0] == subject &&
+            state.failures[0].sid == sid && state.failures[0].kind == .SlowConsumer &&
+            state.failures[0].reason == s.stats().endpoints[0].last_error
+    }
+    check(recorded && !s.stopped() && s.stats().endpoints[0].num_errors == 1, "slow consumer error hook and stats")?
+}
+
+priv fn pending_cases(log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    provide { TestHooks(log) } {
+        let c = open_test()?
+        defer close(move c)
+        let index = 0u64
+        for cfg in [limited_route("test", "test.pending", 10, 1024),
+                    limited_route("test", "test.msg.only", 50, 0),
+                    limited_route("test", "test.bytes.only", 0, 4096)] {
+            let s = add_service(mut c, test_service_config())?
+            defer release_service(mut c, move s)
+            let sid = s.add_endpoint(mut c, cfg)?
+            check(s.info().endpoints.len() == 1, "missing endpoint")?
+            let limits = subscription_stats(c, sid)?.limits
+            let .Some(expected) = cfg.limits else { fail invalid("missing test limits") }
+            check(limits.bytes == expected.bytes && limits.messages == expected.messages, "limits not applied")?
+            let n = if cfg.subject == "test.pending" { 5u64 } else { 1u64 }
+            for _ in 0..n {
+                let request = request_async(mut c, cfg.subject, Headers {}, "test", 100)?
+                let req = s.next(mut c, 100)?
+                let delay = try wait_ms(10)
+                s.respond(mut c, move req, ServiceReply.new("OK"))?
+                joined(move delay)?
+                check(finish_request(mut c, request)?.text()? == "OK", "service with limits")?
+            }
+            row_ok(index)
+            index += 1
+        }
+        let invalid_limits = {
+            let s = add_service(mut c, test_service_config())?
+            defer release_service(mut c, move s)
+            try s.add_endpoint(mut c, limited_route("test", "test", 0, 0))
+        }
+        let failures = ""
+        go_row(mut failures, 3, try check(invalid_limits is .Err(Error { kind: .Invalid, .. }),
+                                        "zero message and byte limits accepted"))
+        let recovery = ""
+        {
+            let slow = add_service(mut c, test_service_config())?
+            defer release_service(mut c, move slow)
+            let sid = slow.add_endpoint(mut c, limited_route("slow", "test.slow", 2, 0))?
+            test_issues(mut recovery, "slow consumer notification", try induce_limit(mut c, mut slow, sid, "test.slow", 20, log))
+            // Both probes use the Go subject and queue group. Complete
+            // UNSUB before the worker probe so its requests cannot be
+            // load-balanced to this inactive subscription.
+            slow.stop(mut c)?
+        }
+        test_issues(mut recovery, "slow consumer recovery", try pending_workers(false))
+        go_row(mut failures, 4, try check(recovery.is_empty(), recovery))
+        check(failures.is_empty(), failures)?
+    }
+}
+
+// @go micro/test/service.TestEndpointPendingLimits core
+priv fn endpoint_limits() needs { TestHost } fails { Error } {
+    let log = std.sync.Mutex.new(HookRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    pending_cases(log)?
+}
+
+priv fn slow_owner(log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    provide { TestHooks(log) } {
+        let c = open_test()?
+        defer close(move c)
+        let a = add_service(mut c, ServiceConfig { name: "slow_a", version: "0.1.0" })?
+        defer release_service(mut c, move a)
+        let sid = a.add_endpoint(mut c, limited_route("work", "a.work", 1, 0))?
+        let b = add_service(mut c, ServiceConfig { name: "slow_b", version: "0.1.0" })?
+        defer release_service(mut c, move b)
+        let _ = b.add_endpoint(mut c, default_endpoint("b.work"))?
+        induce_limit(mut c, mut a, sid, "a.work", 5, log)?
+        check(!b.stopped() && b.stats().endpoints[0].num_errors == 0, "error leaked into other service")?
+        let ok = ServiceReply.new("ok")
+        let queued = a.next(mut c, 1000)?
+        a.respond(mut c, move queued, ok)?
+        check(serve_reply(mut c, mut a, "a.work", "", ok)?.text()? == "ok", "slow endpoint did not recover")?
+        check(serve_reply(mut c, mut b, "b.work", "", ok)?.text()? == "ok", "unrelated service stopped")?
+        check(failed_count(log) == 1, "unexpected service error")?
+    }
+}
+
+// @go micro/test/service.TestServiceSlowConsumerOnEndpoint core
+priv fn service_error_owner() needs { TestHost } fails { Error } {
+    let log = std.sync.Mutex.new(HookRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    slow_owner(log)?
+    pending_workers(true)?
+}
+
+priv fn slow_user(mut c: Client, events: EventListener, sub: str, subject: str)
+    needs { Network } fails { Error } {
+    let sid = subscribe(mut c, sub)?
+    set_pending_limits(mut c, sid, PendingLimits { messages: 1, bytes: 0 })?
+    let reply = inbox(mut c)
+    for _ in 0..5 { publish_request(mut c, subject, reply, "")? }
+    flush(mut c)?
+    let e = await_kind(events, .SlowConsumer, 1000)?
+    check(e.sid == sid, "expected error on user subscription")?
+    unsubscribe(mut c, sid)?
+}
+
+priv fn foreign_overflow(log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    provide { TestHooks(log) } {
+        for monitoring in [false, true] {
+            let c = open_test()?
+            defer close(move c)
+            let events = watch_events(c, EventFilter { kinds: [.SlowConsumer] })?
+            defer release_listener(move events)
+            let s = add_service(mut c, ServiceConfig { name: "foreign", version: "0.1.0" })?
+            defer release_service(mut c, move s)
+            let _ = s.add_endpoint(mut c, default_endpoint("orders.*"))?
+            if monitoring { slow_user(mut c, events, r"$SRV.PING", r"$SRV.PING")? }
+            else { slow_user(mut c, events, "orders.>", "orders.a.b")? }
+            let m = serve_reply(mut c, mut s, "orders.x", "", ServiceReply.new("ok"))?
+            check(m.text()? == "ok", "application endpoint stopped")?
+            let ping = query_service(mut c, mut s, r"$SRV.PING.foreign")?
+            check(ping.decode_json<ServicePing>()?.identity.id == s.id, "service ping stopped")?
+            check(failed_count(log) == 0 && !s.stopped(), "unrelated error reached service hook")?
+            row_ok(if monitoring { 1 } else { 0 })
+        }
+    }
+}
+
+// @go micro/test/service.TestServiceAsyncErrorOnForeignSubscription core
+priv fn service_ignores_foreign_errors() needs { TestHost } fails { Error } {
+    let log = std.sync.Mutex.new(HookRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    foreign_overflow(log)?
+}

@@ -1,0 +1,79 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn publish_receipt(js: JetStream, mut c: Client, subject: str, data: str, options: PublishOptions, asynchronous: bool)
+    -> PubAck needs { Network } fails { Error } {
+    if !asynchronous { return js.publish_with(mut c, subject, data, options)? }
+    let pipe = js.publisher(mut c)?
+    defer release_publisher(mut c, move pipe)
+    let ticket = pipe.publish_with(mut c, subject, data, options)?
+    let ack = pipe.wait_ack(mut c, ticket)?
+    check(pipe.pending() == 0, "publication did not clear")?
+    ack
+}
+
+// @go jetstream/test/publish.TestPublishWithTTL js
+// @go test/js.TestPublishWithTTL js
+// @go jetstream/test/publish.TestPublishAsyncWithTTL js
+// @go test/js.TestPublishAsyncWithTTL js
+priv fn js_publication_ttl() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: if legacy_test() { 10000 } else { 5000 } }
+    let s = js.bind_stream(js.create_stream(mut c, StreamConfig {
+        name: "foo", subjects: ["FOO.*"], max_msg_size: 64, allow_msg_ttl: true,
+    })?)?
+    let ack = publish_receipt(js, mut c, "FOO.1", "msg", PublishOptions { ttl: "1s" }, port_id().contains("Async"))?
+    let msg = if legacy_test() { js.get_msg(mut c, "foo", ack.seq)? } else { s.get_msg(mut c, ack.seq)? }
+    check(msg.headers.get("Nats-TTL") == "1s", "expected 1s TTL")?
+    wait_ms(1500)?
+    if legacy_test() { expect_missing(try js.get_msg(mut c, "foo", ack.seq))? }
+    else { expect_missing(try s.get_msg(mut c, ack.seq))? }
+}
+
+// @go jetstream/test/publish.TestMsgDeleteMarkerMaxAge js
+// @go test/js.TestMsgDeleteMarkerMaxAge js
+priv fn js_msg_delete_marker() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: if legacy_test() { 10000 } else { 5000 } }
+    let s = js.bind_stream(js.create_stream(mut c, StreamConfig {
+        name: "foo", subjects: ["FOO.*"], allow_msg_ttl: true,
+        subject_delete_marker_ttl: 50000000000, max_age: 1000000000,
+    })?)?
+    let _ = js.publish(mut c, "FOO.1", "msg1")?
+    wait_ms(1500)?
+    let msg = if legacy_test() { js.get_last_msg(mut c, "foo", "FOO.1")? } else { s.get_last_msg(mut c, "FOO.1")? }
+    check(msg.headers.get("Nats-Marker-Reason") == "MaxAge" && msg.headers.get("Nats-TTL") == "50s", "marker")?
+}
+
+// @go jetstream/test/publish.TestPublishTimeout js
+priv fn js_publish_timeout() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 200 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "foo", subjects: ["FOO.*"], no_ack: true })?
+    let start = std.sys.Clock.now()
+    want_error(try js.publish(mut c, "FOO.1", "msg"), .Timeout)?
+    let elapsed = std.sys.Clock.now() - start
+    check(elapsed >= 200000000 && elapsed <= 500000000, "unexpected duration $elapsed ns")?
+}
+
+// @go jetstream/test/publish.TestPublish js
+priv fn js_publish_small() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    for i in 0..4 {
+        let _ = js.create_stream(mut c, StreamConfig { name: "foo", subjects: ["FOO.*"], max_msg_size: 64 })?
+        if i == 0 || i == 1 {
+            let ack = if i == 0 { js.publish(mut c, "FOO.1", "msg")? } else {
+                js.publish_with(mut c, "FOO.1", "msg", PublishOptions { msg_id: "1" })?
+            }
+            check(ack.seq == 1 && ack.stream == "foo", "unexpected publication acknowledgment")?
+        } else if i == 2 { want_error(try js.publish(mut c, "", "msg"), .Invalid)? }
+        else { api_failure(try js.publish(mut c, "FOO.1", repeated("x", 65)), .MaxPayload, 10054)? }
+        js.delete_stream(mut c, "foo")?
+        row_ok(i)
+    }
+}

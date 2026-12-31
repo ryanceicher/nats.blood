@@ -1,0 +1,141 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_ack_action(mut m: Message, i: u64, ctx: RequestContext)
+    needs { Messaging, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    check(m.text()? == "i:$i", "message at $i")?
+    let timed = AckParameters { context: .Some(ctx) }
+    let wait = AckParameters { wait_ns: .Some(2000000000) }
+    let both = AckParameters { context: .Some(ctx), wait_ns: .Some(1000000000) }
+    if i == 1 || i == 3 || i == 5 || i == 7 {
+        let action: AckAction = match i { 1 => .Ack, 3 => .Nak, 5 => .Term, _ => .Progress }
+        let .Err(e) = try m.ack_shared_with(action, both) else { fail invalid("accepted two deadlines") }
+        check(e == invalid("context and timeout can not both be set") && !m.acknowledged(), e.reason)?
+    }
+    if i == 0 {
+        legacy_ack_metadata(m, 1, 1, 1)?
+        m.ack_shared()?
+    } else if i == 1 {
+        scope {
+            std.tasks.scope_token().cancel()
+            want_error(try m.ack_shared_with(.Ack, AckParameters { context: .Some(.Scoped) }), .Cancelled)?
+        }
+        check(!m.acknowledged(), "cancelled acknowledgement marked final")?
+        m.ack_shared_with(.Ack, timed)?
+        want_error(try m.ack_shared_with(.Ack, wait), .AlreadyAcked)?
+    } else if i == 2 { m.ack_shared_with(.Ack, AckParameters { confirmed: true })? }
+    else if i == 3 { m.nak_shared(0)? }
+    else if i == 4 { m.ack_shared_with(.Nak, wait)? }
+    else if i == 5 { m.term_shared("")? }
+    else if i == 6 { m.ack_shared_with(.Term, timed)? }
+    else {
+        m.ack_shared_with(.Progress, timed)?
+        m.ack_shared_with(.Progress, timed)?
+        check(!m.acknowledged(), "progress marked final")?
+        m.ack_shared_with(.Ack, timed)?
+    }
+    check(m.acknowledged(), "missing final acknowledgment")?
+}
+
+priv fn legacy_check_acks(bus: SharedClient, raw: bool) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        if raw {
+            let inbox = bus.inbox()?
+            let _ = js.create_consumer("TEST", ConsumerConfig { durable_name: "wq", deliver_subject: inbox.clone() })?
+            let sid = bus.subscribe(inbox)?
+            for i in 0..8 {
+                let ctx = RequestContext.after_ms(2000)
+                let m = bus.next_with_context(.Some(ctx), sid)?
+                legacy_ack_action(mut m, i, ctx)?
+            }
+        } else {
+            let sub = js.subscribe_push("TEST", ConsumerConfig { filter_subject: "foo", durable_name: "wq2" })?
+            defer release_shared_push(move sub)
+            for i in 0..8 {
+                let ctx = RequestContext.after_ms(2000)
+                let m = sub.next_with_context(.Some(ctx))?
+                legacy_ack_action(mut m, i, ctx)?
+            }
+        }
+    }
+}
+
+priv fn legacy_ack_policy(mut c: Client, js: JetStream, name: str, policy: AckPolicy) needs { Network } fails { Error } {
+    let sub = js.subscribe_push(mut c, "TEST", ConsumerConfig {
+        filter_subject: "foo", durable_name: name.clone(), ack_policy: policy,
+    })?
+    defer release_push(mut c, move sub)
+    let got = 0u64
+    let n = sub.consume(mut c, 2000) { _conn, _msg =>
+        got += 1
+        if got == 10 { .Drain } else { .Continue }
+    }?
+    check(n == 10 && got == 10, "consumer received $got messages")?
+    check(js.consumer_info(mut c, sub.consumer)?.config.ack_policy == policy, "consumer acknowledgment policy")?
+}
+
+priv fn legacy_delayed_nak(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let _ = js.publish(mut c, "bar", "msg")?
+    let sub = js.subscribe_push(mut c, "TEST", ConsumerConfig { filter_subject: "bar", durable_name: "nak_dur" })?
+    defer release_push(mut c, move sub)
+    let first = sub.next(mut c, 1000)?
+    first.nak_with_delay(mut c, 500)?
+    want_error(try sub.next(mut c, 250), .Timeout)?
+    let second = sub.next(mut c, 1000)?
+    second.nak_with_delay(mut c, 0)?
+    let third = sub.next(mut c, 250)?
+    third.ack(mut c)?
+}
+
+priv fn legacy_backoff(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let delivery = inbox(mut c)
+    let sid = subscribe(mut c, delivery)?
+    let cfg = ConsumerConfig {
+        durable_name: "backoff", filter_subject: "bar", deliver_subject: delivery,
+        backoff: [50000000, 250000000], max_deliver: 1,
+    }
+    let .Err(err) = try js.create_consumer(mut c, "TEST", cfg) else { fail invalid("expected invalid max deliver") }
+    let expected = "max deliver is required to be > length of backoff values"
+    cfg.max_deliver = 4
+    let info = js.create_consumer(mut c, "TEST", cfg)?
+    check(std.json.encode(info.config.backoff) == std.json.encode(cfg.backoff), "backoff configuration")?
+    let _ = next_for(mut c, sid, 1000)?
+    for i in 0..3 {
+        let start = std.sys.Clock.now()
+        let _ = next_for(mut c, sid, 1000)?
+        let elapsed = std.sys.Clock.now() - start
+        let low = if i == 0 { 25000000u64 } else { 200000000u64 }
+        let high = if i == 0 { 100000000u64 } else { 300000000u64 }
+        check(elapsed >= low && elapsed <= high, "backoff $i took $elapsed ns")?
+    }
+    want_error(try next_for(mut c, sid, 300), .Timeout)?
+    check(err.reason.contains(expected), "unexpected backoff diagnostic - ${err.reason}")?
+}
+
+// @go test/js.TestJetStreamSubscribe_AckPolicy reject-js
+priv fn legacy_ack_policies() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "TEST", subjects: ["foo", "bar"] })?
+    for i in 0..10 { let _ = js.publish(mut c, "foo", "i:$i")? }
+    let issues = ""
+    let checks = ""
+    for method in ["double_ack", "nak", "term", "in_progress"] {
+        test_issues(mut checks, method, try type_rejected("deadlines_$method", "argument_arity_mismatch"))
+    }
+    let names = ["ack-none", "ack-all", "ack-explicit"]
+    let policies = [AckPolicy.None, .All, .Explicit]
+    for i in 0..3 { go_row(mut issues, i, try legacy_ack_policy(mut c, js, names[i], policies[i])) }
+    for raw in [false, true] {
+        let r = try {
+            with_shared(opts()?, SharedOptions {}) { bus => legacy_check_acks(bus, raw)? }?
+            check(checks.is_empty(), checks)?
+        }
+        go_row(mut issues, if raw { 4 } else { 3 }, r)
+    }
+    go_row(mut issues, 5, try legacy_delayed_nak(mut c, js))
+    go_row(mut issues, 6, try legacy_backoff(mut c, js))
+    check(issues.is_empty(), issues)?
+}

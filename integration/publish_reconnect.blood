@@ -1,0 +1,63 @@
+namespace verify
+
+// Simulate a reconnect attempt blocked in DNS or a handshake. The previous
+// session's reply inboxes are unusable as soon as the connection is lost.
+priv layer HoldReconnect(entered: std.sync.WaitFlag, resume: std.sync.WaitFlag): nats.ReconnectPolicy {
+    fn choose(_servers: Vec<nats.Server>, _previous: nats.ServerInfo, _attempt: u64, suggested: nats.ReconnectChoice)
+        -> nats.ReconnectChoice fails { nats.Error } {
+        entered.notify_all()
+        let _ = resume.wait_timeout(750000000)
+        suggested
+    }
+}
+
+priv fn check_stale_publish(bus: nats.SharedClient, entered: std.sync.WaitFlag, resume: std.sync.WaitFlag)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let context = nats.JetStream {}
+        let producer = context.shared().publisher()?
+        defer nats.release_shared_publisher(move producer)
+        let q = bus.publish_queue(context)?
+        defer nats.release_publish_queue(move q)
+        let futures: Vec<nats.PubAckFuture> = []
+        defer std.Vec.drain_with(move futures) { move f => nats.release_pub_ack(move f) }
+        for _ in 0..100 { futures.push_linear(q.publish("held", "old")?) }
+        scope {
+            let attempt = fork { bus.force_reconnect(3000)? }
+            let result = try {
+                expect(entered.wait_timeout(2000000000), "never entered reconnect")?
+                let start = std.sys.Clock.now()
+                let single = try producer.publish("held", "single")
+                let group = try producer.publish_batch([nats.Message.new("held", "batch")])
+                expect(single is .Err(nats.Error { kind: .Disconnected, .. }), "old inbox accepted single publish")?
+                expect(group is .Err(nats.Error { kind: .Disconnected, .. }), "old inbox accepted batch")?
+                expect((try q.run(bus)) is .Err(nats.Error { kind: .Disconnected, .. }), "old queue remained active")?
+                for i in 0..100 {
+                    let receipt = futures[i].wait(0)?
+                    expect(receipt.result is .Err(nats.Error { kind: .Disconnected, .. }), "late result for stale queue")?
+                }
+                expect(q.pending() == 0 && q.pending_bytes() == 0, "pending budget retained during reconnect")?
+                expect(std.sys.Clock.now() - start < 100000000, "stale publishers waited for the new session")?
+            }
+            resume.notify_all()
+            let reconnected = std.tasks.Task.join(move attempt)
+            result_ok(result)?
+            result_ok(reconnected)?
+        }
+    }
+}
+
+priv fn drive_held_reconnect(opts: nats.Options, entered: std.sync.WaitFlag, resume: std.sync.WaitFlag)
+    needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    provide { HoldReconnect(entered, resume) } {
+        nats.with_shared(opts, nats.SharedOptions {}) { bus => check_stale_publish(bus, entered, resume)? }?
+    }
+}
+
+priv fn suspended_publish(opts: nats.Options) needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    let entered = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move entered)
+    let resume = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move resume)
+    drive_held_reconnect(opts, entered, resume)?
+}

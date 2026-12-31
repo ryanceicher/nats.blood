@@ -1,0 +1,87 @@
+namespace verify
+
+// A stale handle must never delete a replacement under the same durable
+// name. Borrowed consumers are detached without mutating server state.
+priv fn managed_lifetimes(js: nats.JetStream, mut c: nats.Client)
+    needs { nats.Network } fails { nats.Error } {
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "LEASE", subjects: ["work"] })?
+    let cfg = nats.ConsumerConfig { durable_name: "worker", filter_subject: "work" }
+    let sub = js.managed_push(mut c, "LEASE", cfg)?
+    defer nats.release_push(mut c, move sub)
+    let old = js.consumer_info(mut c, sub.consumer)?
+    js.delete_consumer(mut c, sub.consumer)?
+    cfg.deliver_subject = nats.inbox(mut c)
+    let current = js.create_consumer(mut c, "LEASE", cfg)?
+    expect(old.created != current.created, "expected a new consumer generation")?
+    expect((try sub.unsubscribe(mut c)) is .Err(nats.Error { kind: .Conflict, .. }), "accepted a stale subscription")?
+    let borrowed = js.managed_push(mut c, "LEASE", cfg)?
+    defer nats.release_push(mut c, move borrowed)
+    borrowed.unsubscribe(mut c)?
+    expect(js.consumer_info(mut c, sub.consumer)?.created == current.created, "deleted a borrowed consumer")?
+    js.delete_consumer(mut c, sub.consumer)?
+    let explicit = nats.PushOptions { manual_ack: true }
+    let owned = js.managed_push_with(mut c, "LEASE", cfg, explicit)?
+    defer nats.release_push(mut c, move owned)
+    let _ = js.publish(mut c, "work", "payload")?
+    let observed = try owned.consume(mut c, 100) { _conn, _m => nats.Flow.Continue }
+    expect(observed is .Err(nats.Error { kind: .Timeout, .. }), "expected an idle subscription")?
+    expect(js.consumer_info(mut c, owned.consumer)?.num_ack_pending == 1, "manual callback acknowledged its message")?
+    owned.unsubscribe(mut c)?
+    expect(js.consumer_names(mut c, "LEASE")?.is_empty(), "managed consumer was not deleted")?
+}
+
+// The same durable, delivery subject and SID on two connections must
+// remain distinct. A client identity check has to precede any mutation.
+priv fn push_identity(js: nats.JetStream, mut admin: nats.Client) needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let address = std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL
+    let a = nats.connect_url(address)?
+    defer nats.close(move a)
+    let b = nats.connect_url(address)?
+    defer nats.close(move b)
+    let cfg = nats.ConsumerConfig {
+        durable_name: "queue", deliver_subject: "deliver", deliver_group: "workers", filter_subject: "work", deliver_policy: .New,
+    }
+    let info = js.create_consumer(mut admin, "LEASE", cfg)?
+    let left = js.bind_push(mut a, info.consumer())?
+    defer nats.release_push(mut a, move left)
+    let right = js.bind_push(mut b, info.consumer())?
+    defer nats.release_push(mut b, move right)
+    expect(left.sid == right.sid && left.consumer == right.consumer, "test needs coincident delivery IDs")?
+    expect((try left.next(mut b, 100)) is .Err(nats.Error { kind: .Invalid, .. }), "wrong-connection delivery")?
+    expect((try left.drain(mut b)) is .Err(nats.Error { kind: .Invalid, .. }), "wrong-connection drain")?
+    expect((try left.unsubscribe(mut b)) is .Err(nats.Error { kind: .Invalid, .. }), "wrong-connection unsubscribe")?
+    left.stop(mut b)
+    expect(!left.is_closed(a) && !right.is_closed(b), "stopped a foreign push or poisoned the original handle")?
+    expect(js.subscription_consumer_info(mut a, left.sid)?.consumer() == info.consumer(), "left queue member lost")?
+    expect(js.subscription_consumer_info(mut b, right.sid)?.consumer() == info.consumer(), "right queue member lost")?
+    left.unsubscribe(mut a)?
+    nats.flush(mut a)?
+    let _ = js.publish(mut admin, "work", "right")?
+    let msg = right.next(mut b, 1000)?
+    expect(msg.text()? == "right", "right queue member lost delivery")?
+    msg.double_ack(mut b, 1000)?
+    right.unsubscribe(mut b)?
+    js.delete_consumer(mut admin, info.consumer())?
+}
+
+// Cancelling a callback must leave enough of the connection alive for
+// UNSUB and consumer cleanup. The next request uses the same socket.
+priv fn cancel_managed_push(js: nats.JetStream, mut c: nats.Client)
+    needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "EPHEMERAL", subjects: ["events"] })?
+    let sub = js.managed_push(mut c, "EPHEMERAL", nats.ConsumerConfig { filter_subject: "events" })?
+    defer nats.release_push(mut c, move sub)
+    let _ = js.publish(mut c, "events", "first")?
+    scope {
+        let token = std.tasks.scope_token()
+        let result = try sub.consume(mut c, 2000) { _conn, _msg =>
+            token.cancel()
+            .Continue
+        }
+        expect(result is .Err(nats.Error { kind: .Cancelled, .. }), "missing cancellation")?
+    }
+    expect(nats.status(c) == .Connected, "cancelled handler disconnected the client")?
+    expect(!nats.is_subscribed(c, sub.sid), "cancelled handler retained its subscription")?
+    expect(js.consumer_names(mut c, "EPHEMERAL")?.is_empty(), "cancelled handler retained its consumer")?
+    expect(nats.stats(c).reconnects == 0, "unexpected reconnect during cleanup")?
+}

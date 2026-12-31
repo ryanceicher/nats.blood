@@ -1,0 +1,27 @@
+namespace nats
+
+/// Each call uses a temporary inbox tied to one driver session. Disconnect,
+/// cancellation or an application error retires it even under backpressure.
+pub fn SharedJetStream.scan_direct(s: SharedJetStream, stream: str, opts: DirectOptions,
+                                   on_message: (move StoredMessage) -> () fails E)
+    -> DirectPage needs { Inboxes, std.sys.Clock } fails { Error, E } {
+    let (subject, json) = direct_command(s.context, stream, opts)?
+    let deadline = deadline_ms(s.context.timeout_ms)
+    let box = Inboxes.gather(subject, Headers {}, json, opts.batch + 1, deadline)?
+    defer Inboxes.release(box)
+    read_direct(opts, s.context.max_direct_bytes, on_message) {
+        try Inboxes.next_before(box, deadline)
+    }?
+}
+
+pub fn SharedJetStream.direct_batch(s: SharedJetStream, stream: str, opts: DirectOptions)
+    -> DirectBatch needs { Inboxes, std.sys.Clock } fails { Error } {
+    let messages: Vec<StoredMessage> = []
+    let page = s.scan_direct(stream, opts) { move m => messages.push(move m) }?
+    DirectBatch { messages, page }
+}
+
+pub fn Stream.direct_batch_shared(s: Stream, opts: DirectOptions)
+    -> DirectBatch needs { Inboxes, std.sys.Clock } fails { Error } {
+    s.js.shared().direct_batch(s.cache.config.name, opts)?
+}

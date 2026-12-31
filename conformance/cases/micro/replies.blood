@@ -1,0 +1,117 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn service_notification() -> Flow { .Stop }
+
+priv layer ContextResponse(source: std.tasks.CancelSource, value: str): EndpointHandler {
+    fn handle(_req: ServiceRequest) -> ServiceReply fails { Error } {
+        if source.is_cancelled() { return ServiceReply.error("400", "context canceled", "")? }
+        ServiceReply.new(value)
+    }
+}
+
+// @go micro/test/service.TestContextHandler core
+priv fn service_context() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = add_service(mut c, test_service_config())?
+    defer release_service(mut c, move s)
+    let _ = s.add_endpoint(mut c, default_endpoint("test.func"))?
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    provide { ContextResponse(source, "val") } {
+        let request = request_async(mut c, "test.func", Headers {}, "", 1000)?
+        s.serve_one(mut c, 1000)?
+        check(finish_request(mut c, request)?.text()? == "val", "context value")?
+        source.cancel()
+        let cancelled = request_async(mut c, "test.func", Headers {}, "", 1000)?
+        s.serve_one(mut c, 1000)?
+        let m = finish_request(mut c, cancelled)?
+        check(m.headers.get("Nats-Service-Error-Code") == "400", "context cancellation code")?
+    }
+}
+
+@derive(std.Json)
+priv struct ResponseData { a: str, b: u64 }
+
+priv fn reply_for(i: u64) -> ServiceReply fails { Error } {
+    let reply = match i {
+        0 | 1 | 2 => ServiceReply.new("OK"),
+        3 => ServiceReply.json_checked(Binding.single(ResponseData { a: "abc", b: 5 }))?,
+        5 | 6 => ServiceReply.error("500", "oops", "error!")?,
+        7 => ServiceReply.error("500", "oops", "")?,
+        8 => ServiceReply.error("", "oops", "")?,
+        9 => ServiceReply.error("500", "", "")?,
+        _ => fail invalid("unexpected response case"),
+    }
+    if i == 1 || i == 6 { reply.headers.set("key", "value")? }
+    reply
+}
+
+priv fn reply_case(i: u64) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let cfg = ServiceConfig { name: "CoolService", version: "0.1.0", description: "test service" }
+    let s = add_service(mut c, cfg)?
+    defer release_service(mut c, move s)
+    let _ = s.add_endpoint(mut c, default_endpoint("test.func"))?
+    check(s.info().identity.metadata.is_some(), "nil service metadata")?
+    let headers = Headers {}
+    headers.set("key", "value")?
+    let request = request_async(mut c, "test.func", headers, "req", if i >= 8 || i == 4 { 100 } else { 1000 })?
+    let req = s.next(mut c, 1000)?
+    let valid = req.message.headers.get("key") == "value" && std.bytes.eq(req.message.data.view_of(), "req")
+    if i == 2 {
+        let ServiceRequest { .. } = req
+        drain(mut c, 1000)?
+        check((try finish_request(mut c, request)).is_err(), "request survived connection close")?
+        return
+    }
+    if i == 4 || i >= 8 {
+        let ServiceRequest { .. } = req
+        check(valid, "missing request data or headers")?
+        if i == 4 {
+            // Exercise the same JSON response path with a real zero-argument
+            // function pointer and a live channel.
+            type_rejected("service_json", "type_argument")?
+            let f = Binding.callback<bool>(.Notify(service_notification))
+            let .Err(unsupported) = try ServiceReply.json_checked(f) else { fail invalid("serialized function") }
+            check(unsupported.kind == .Service && unsupported.reason.contains("cannot encode a function"), "invalid marshal diagnostic")?
+            let ch = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move ch)
+            let r = try ServiceReply.json_checked(Binding.channel(ch))
+            let .Err(e) = r else { fail invalid("serialized channel") }
+            check(e.kind == .Service && e.reason.starts_with("failed to marshal response"), "wrong marshal error")?
+        } else { want_error(try reply_for(i), .Invalid)? }
+        want_error(try finish_request(mut c, request), .Timeout)?
+        return
+    }
+    let reply = try reply_for(i)
+    match move reply {
+        .Ok(r) => s.respond(mut c, move req, r)?,
+        .Err(e) => { let ServiceRequest { .. } = req; fail e },
+    }
+    check(valid, "missing request data or headers")?
+    let result = finish_request(mut c, request)?
+    let has_header = i == 1 || i == 6
+    let n = if has_header { 1u64 } else { 0u64 }
+    if has_header { check(result.headers.get("key") == "value", "missing reply header")? }
+    if i >= 5 {
+        check(result.headers.fields.len() == n + 2 && result.headers.get("Nats-Service-Error") == "oops" &&
+              result.headers.get("Nats-Service-Error-Code") == "500", "invalid error headers")?
+        check(result.text()? == (if i == 7 { "" } else { "error!" }), "service error body")?
+    } else {
+        check(result.headers.fields.len() == n, "unexpected response headers")?
+        let expected = if i == 3 { "{\"a\":\"abc\",\"b\":5}" } else { "OK" }
+        check(result.text()?.trim() == expected, "invalid response body")?
+    }
+}
+
+// @go micro/test/service.TestRequestRespond reject-core
+priv fn endpoint_replies() needs { TestHost } fails { Error } {
+    let failures = ""
+    for i in 0..10 {
+        go_row(mut failures, i, try reply_case(i))
+    }
+    check(failures.is_empty(), failures)?
+}

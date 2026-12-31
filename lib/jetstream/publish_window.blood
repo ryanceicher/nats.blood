@@ -1,0 +1,18 @@
+namespace nats
+
+priv fn stall_budget(p: PublishWindow, subject: str, data: [u8], headers: Headers, retry: PublishRetry, stall_ms: u64)
+    -> u64 fails { Error } {
+    if stall_ms == 0 { fail invalid("stall wait should be more than 0") }
+    validate_subject(subject, false)?
+    let bytes = if !keep_publication(p, retry) { 0u64 }
+                else { retained_size(subject, data, headers, headers.wire_size()) }
+    if full(p.context.max_retry_bytes, 0, bytes) {
+        fail Error { kind: .SlowConsumer, reason: "message exceeds asynchronous retry buffer" }
+    }
+    bytes
+}
+
+priv fn would_stall(p: PublishWindow, bytes: u64) -> bool {
+    window_pending(p) >= p.context.max_pending || full(p.context.max_retry_bytes, p.held, bytes)
+}
+

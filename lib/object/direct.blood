@@ -1,0 +1,50 @@
+namespace nats
+
+// A bounded, in-memory get can avoid creating and deleting an ordered
+// consumer. Keep streaming and cross-bucket links on the ordered path.
+priv struct Download {
+    check: ChunkCheck,
+    bytes: std.bytes.Bytes,
+    size: u64 = 0,
+    chunks: u64 = 0,
+    verified: bool = false,
+}
+
+priv fn download_limit() -> Error {
+    Error { kind: .MaxPayload, reason: "object exceeds download limit" }
+}
+
+priv fn can_batch_object(store: ObjectStore, info: ObjectInfo) -> bool {
+    use_direct_object_reads(store) && store.bucket == info.bucket && info.chunks > 0 && info.chunks <= 32 &&
+    info.size <= 4194304 && info.size + info.chunks * 512 <= store.js.max_direct_bytes
+}
+
+priv fn new_download(info: ObjectInfo) -> Download fails { Error } {
+    let check = check_manifest(info)?
+    let cap = if info.chunks == 1 { 0u64 } else { std.num.min(info.size, 1048576) }
+    Download { check, bytes: std.bytes.Bytes.with_capacity(cap) }
+}
+
+priv fn direct_chunks(d: Download, info: ObjectInfo) -> DirectOptions {
+    DirectOptions { batch: info.chunks, seq: 1, next_by_subj: d.check.subject.clone() }
+}
+
+priv fn accept_chunk(mut d: Download, info: ObjectInfo, move entry: StoredMessage) fails { Error } {
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    d.verified = verify_chunk(mut d.check, info, mut d.size, mut d.chunks, entry.subject, entry.data.view_of())?
+    if info.chunks == 1 { d.bytes = entry.data }
+    else { d.bytes.push_bytes(entry.data.view_of()) }
+}
+
+priv fn finish_download(d: Download, info: ObjectInfo, move result: Result<DirectPage, Error>) -> bool
+    fails { Error } {
+    let page = match result {
+        .Ok(value) => value,
+        // A replica may not yet have caught up. A read on the ordered
+        // consumer checks the leader, and also works on pre-batch servers.
+        .Err(Error { kind: .Unsupported | .NoResponders | .NotFound, .. }) => return false,
+        .Err(e) => fail e,
+    }
+    if page.count != info.chunks || page.pending != 0 || !d.verified { fail digest_mismatch() }
+    true
+}

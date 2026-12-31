@@ -1,0 +1,48 @@
+namespace nats
+
+test "release without a publish task resolves queued futures" {
+    let js = JetStream { max_pending: 2, max_retry_bytes: 50, retain_published: true }
+    let (a, b) = {
+        let q = js.publish_queue()?
+        defer release_publish_queue(move q)
+        let a = q.publish("q", "one")?
+        errdefer release_pub_ack(move a)
+        let b = q.publish("q", "two")?
+        errdefer release_pub_ack(move b)
+        assert q.pending() == 2 && q.pending_bytes() > 0
+        let overflow = try q.publish("q", "more")
+        match move overflow {
+            .Ok(f) => { release_pub_ack(move f); assert false },
+            .Err(e) => assert e.kind == .SlowConsumer,
+        }
+        assert !a.ready() && !b.ready() && a.ticket != b.ticket
+        assert a.poll()?.is_none()
+        (move a, move b)
+    }
+    defer release_pub_ack(move a)
+    defer release_pub_ack(move b)
+    let .Some(receipt) = b.poll()? else { assert false; return }
+    assert receipt.ticket == b.ticket && receipt.result is .Err(Error { kind: .Cancelled, .. })
+    let .Some(m) = receipt.take_message() else { assert false; return }
+    assert m.text()? == "two"
+    assert a.ready() && !a.finished() && b.finished()
+    assert a.poll()? is .Some(PublishResult { result: .Err(Error { kind: .Cancelled, .. }), .. })
+    assert (try b.poll()) is .Err(Error { kind: .Closed, .. })
+}
+
+test "publish queue bounds reserved input capacity and rejects work after close" {
+    let q = JetStream { max_retry_bytes: 100 }.publish_queue()?
+    defer release_publish_queue(move q)
+    let oversized = try q.publish_msg(Message { subject: "q", data: std.bytes.Bytes.with_capacity(4096) })
+    match move oversized {
+        .Ok(f) => { release_pub_ack(move f); assert false },
+        .Err(e) => assert e.kind == .SlowConsumer,
+    }
+    assert q.pending() == 0 && q.pending_bytes() == 0
+    q.close()
+    let late = try q.publish("q", "one")
+    match move late {
+        .Ok(f) => { release_pub_ack(move f); assert false },
+        .Err(e) => assert e.kind == .Closed,
+    }
+}

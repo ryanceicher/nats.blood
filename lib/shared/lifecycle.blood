@@ -1,0 +1,108 @@
+namespace nats
+
+/// A consistent view of the connection at one point in the driver's loop.
+/// buffered counts protocol bytes, including offline records. queued_bytes()
+/// reports memory reserved by producers still waiting on the driver.
+pub struct ConnectionState {
+    status: Status,
+    url: str,
+    address: str,
+    local_address: str = "",
+    max_payload: u64,
+    buffered: u64,
+    buffer_capacity: u64 = 0,
+    subscriptions: u64,
+    /// Effective default MaxAckPending on managed subscriptions.
+    subscription_ack_limit: u64 = 65536,
+    waiting_calls: u64 = 0,
+    waiting_pulls: u64 = 0,
+    last_error: Option<Error>,
+    tls: Option<TlsState>,
+    multipath: Option<bool> = .None,
+}
+
+pub fn snapshot(c: Client) -> ConnectionState {
+    ConnectionState {
+        status: c.status, url: connected_url(c), address: connected_addr(c), local_address: local_addr(c),
+        max_payload: max_payload(c), buffered: buffered(c), subscriptions: num_subscriptions(c),
+        buffer_capacity: buffer_capacity(c), subscription_ack_limit: subscription_ack_cap(c.options),
+        last_error: last_error(c), tls: tls_state(c), multipath: multipath_tcp(c),
+    }
+}
+
+pub fn SharedClient.snapshot(bus: SharedClient) -> ConnectionState needs { std.sys.Clock } fails { Error } {
+    let .Snapshot(state) = call_driver(bus, .Snapshot, bus.timeout_ms)? else { fail driver_closed() }
+    state.take()
+}
+
+pub fn SharedClient.server_pool(bus: SharedClient) -> Vec<Server> needs { std.sys.Clock } fails { Error } {
+    let .Pool(pool) = call_driver(bus, .Pool, bus.timeout_ms)? else { fail driver_closed() }
+    pool
+}
+
+pub fn SharedClient.set_server_pool(bus: SharedClient, urls: Vec<str>) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .SetPool(urls.clone()), bus.timeout_ms)?
+}
+
+pub fn SharedClient.set_pending_limits(bus: SharedClient, sid: u64, limits: PendingLimits)
+    needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .SetLimits { sid, limits }, bus.timeout_ms)?
+}
+
+pub fn SharedClient.pending_stats(bus: SharedClient, sid: u64) -> SubscriptionStats
+    needs { std.sys.Clock } fails { Error } {
+    let s = bus.subscription_stats(sid)?
+    if s.channel { fail invalid("pending counters belong to the receiver") }
+    s
+}
+
+pub fn SharedClient.clear_max_pending(bus: SharedClient, sid: u64) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .ClearMax(sid), bus.timeout_ms)?
+}
+
+pub fn SharedClient.drain_subscription(bus: SharedClient, sid: u64) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .DrainSub(sid), bus.timeout_ms)?
+}
+
+pub fn SharedClient.start_drain(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .StartDrain, bus.timeout_ms)?
+}
+
+/// Finishes the drain and exits the driver. Fails while deliveries remain.
+pub fn SharedClient.finish_drain(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .FinishDrain, bus.timeout_ms)?
+}
+
+/// Stop intake, wait for active listen callbacks and flush their responses.
+/// Call from outside those callbacks. All phases share one deadline.
+/// Unread manual subscriptions must be consumed before the final barrier.
+/// A timeout does not undo an unsubscribe or cancel an application callback.
+pub fn SharedClient.drain(bus: SharedClient, timeout_ms: u64) needs { std.sys.Clock } fails { Error } {
+    let until = deadline_ms(timeout_ms)
+    let _ = call_before(bus, .StartDrain, until)?
+    let _ = call_before(bus, .Barrier, until)?
+    let _ = call_before(bus, .FinishDrain, until)?
+}
+
+/// Drain with a hard deadline. A timeout closes the connection, records
+/// the failure and leaves running handlers to return on their own. A
+/// disconnected client stops retrying immediately.
+pub fn SharedClient.drain_and_close(bus: SharedClient, timeout_ms: u64) needs { std.sys.Clock } fails { Error } {
+    if (try bus.drain(timeout_ms)) is .Err(e) {
+        if e.kind == .Timeout || e.kind == .Disconnected {
+            if e.kind == .Timeout { remember_failure(bus, e) }
+            bus.stop()
+        }
+        fail e
+    }
+}
+
+pub fn SharedClient.flush_timeout(bus: SharedClient, timeout_ms: u64) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .Flush, timeout_ms)?
+}
+
+pub fn SharedClient.rtt_ns(bus: SharedClient) -> u64 needs { std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    bus.flush()?
+    std.sys.Clock.now() - start
+}

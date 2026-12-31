@@ -1,0 +1,53 @@
+namespace nats
+
+// Reuse the wait storage on backpressure retries. Each lease has its own
+// absolute deadline. A timer never posts an expiry into a channel, so a
+// late tick cannot wake the next borrower. Recycle at most 16 idle flags.
+priv struct TimerPool {
+    idle: std.sync.Mutex<Vec<std.sync.WaitFlag>>,
+}
+
+priv linear struct Timer {
+    deadline: u64,
+    sleeper: std.sync.WaitFlag,
+}
+
+priv fn new_timer_pool() -> TimerPool {
+    TimerPool { idle: std.sync.Mutex.new<Vec<std.sync.WaitFlag>>([]) }
+}
+
+priv fn lease_timer(pool: TimerPool, ms: u64) -> Timer needs { std.sys.Clock } {
+    let next = pool.idle.with { mut idle => try idle.pop() }
+    let sleeper = match move next { .Ok(w) => w, .Err(_) => std.sync.WaitFlag.new() }
+    Timer { deadline: deadline_ms(ms), sleeper }
+}
+
+priv fn return_timer(pool: TimerPool, move timer: Timer) {
+    let Timer { sleeper, .. } = timer
+    let returned = Option.Some(move sleeper)
+    pool.idle.with { mut idle =>
+        if idle.len() < 16 {
+            let given = returned.take()
+            if move given is .Some(w) { idle.push(move w) }
+        }
+    }
+    if move returned is .Some(w) { std.sync.WaitFlag.close(move w) }
+}
+
+priv fn close_timers(move pool: TimerPool) {
+    let idle = std.sync.Mutex.into_inner(move pool.idle)
+    std.Vec.drain_with(move idle) { move w => std.sync.WaitFlag.close(move w) }
+}
+
+priv fn timer_expired(timer: Timer) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.now() >= timer.deadline
+}
+
+priv fn wait_timer(timer: Timer) needs { std.sys.Clock } fails { Error } {
+    loop {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let ns = remaining(timer.deadline) ?? 0
+        if ns == 0 { return }
+        let _ = timer.sleeper.wait_cancel(.Some(ns))
+    }
+}

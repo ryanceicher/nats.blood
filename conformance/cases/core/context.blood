@@ -1,0 +1,263 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn context_options() -> Options needs { std.sys.Env } fails { Error } {
+    let o = opts()?
+    o.legacy_requests = port_id().contains("Old")
+    o
+}
+
+// @go test/context.TestContextRequestWithNilConnection unit
+priv fn no_connection_context() needs { TestHost } fails { Error } {
+    let ctx = RequestContext.after_ms(100)
+    let .Err(e) = try request_if_connected(.None, .Some(ctx), "fast", "") else { fail invalid("nil connection accepted") }
+    check(e.kind == .Invalid && e.reason == "invalid connection", "wrong uninitialized connection error")?
+    let bus = SharedClient.new(1, 100)?
+    defer release_shared(move bus)
+    bus.stop()
+    want_error(try bus.request("foo", "", 100), .Closed)?
+    want_error(try request_if_connected(.Some(bus), .Some(ctx), "fast", ""), .Closed)?
+}
+
+priv fn reply_after(bus: SharedClient, sid: u64, ms: u64, data: str) needs { std.sys.Clock } fails { Error } {
+    let m = bus.next_for(sid, 1500)?
+    if ms > 0 { wait_ms(ms)? }
+    bus.respond(m, data)?
+}
+
+priv fn timed_request(bus: SharedClient, sid: u64, subject: str, delay: u64, text: str, end: u64)
+    -> Message needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let timeout = remaining_ms(end)?
+    scope {
+        let task = fork { reply_after(bus, sid, delay, text)? }
+        let result = try bus.request(subject, "", timeout)
+        joined(std.tasks.Task.join(move task))?
+        joined(move result)?
+    }
+}
+
+priv fn timed_out_context(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let fast = bus.subscribe("fast")?
+    let slow = bus.subscribe("slow")?
+    let hdr = bus.subscribe("hdrs")?
+    let until = deadline_ms(100)
+    check(timed_request(bus, fast, "fast", 0, "OK", until)?.text()? == "OK", "fast")?
+    want_error(try timed_request(bus, slow, "slow", 200, "NG", until), .Timeout)?
+    let expired = try bus.request("fast", "world", remaining_ms(until) ?? 0)
+    want_error(expired, .Timeout)?
+    let m = Message.new("hdrs", "")
+    m.headers.add("Hdr-Test", "1")?
+    scope {
+        let service = fork {
+            let req = bus.next_for(hdr, 1000)?
+            check(req.headers.get("Hdr-Test") == "1", "request header")?
+            let response = Message.new(req.reply, "+OK")
+            response.headers = req.headers.clone()
+            bus.publish_msg(move response)?
+        }
+        let result = try bus.request_msg(move m, 1000)
+        joined(std.tasks.Task.join(move service))?
+        let msg = joined(move result)?
+        check(msg.text()? == "+OK" && msg.headers.get("Hdr-Test") == "1", "header response")?
+    }
+}
+
+// @go test/context.TestContextRequestWithTimeout core
+// @go test/context.TestOldContextRequestWithTimeout core
+priv fn context_timeout() needs { TestHost } fails { Error } {
+    with_shared(context_options()?, SharedOptions {}) { bus => timed_out_context(bus)? }?
+}
+
+priv fn already_cancelled(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let fast = bus.subscribe("fast")?
+    scope {
+        let until = deadline_ms(100)
+        check(timed_request(bus, fast, "fast", 0, "OK", until)?.text()? == "OK", "before cancellation")?
+        std.tasks.scope_token().cancel()
+        for _ in 0..2 {
+            want_error(try bus.request("fast", "", 100), .Cancelled)?
+        }
+    }
+}
+
+// @go test/context.TestContextRequestWithTimeoutCanceled core
+// @go test/context.TestOldContextRequestWithTimeoutCanceled core
+priv fn context_already_cancelled() needs { TestHost } fails { Error } {
+    with_shared(context_options()?, SharedOptions {}) { bus => already_cancelled(bus)? }?
+}
+
+// @go test/context.TestContextOldRequestClosed core
+priv fn context_old_closed() needs { TestHost } fails { Error } {
+    with_shared(context_options()?, SharedOptions {}) { bus => close_pending_request(bus)? }?
+}
+
+priv fn extend_context(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let slow = bus.subscribe("slow")?
+    let slower = bus.subscribe("slower")?
+    let end = deadline_ms(100)
+    for _ in 0..2 {
+        check(timed_request(bus, slow, "slow", 40, "OK", end)?.text()? == "OK", "slow request")?
+    }
+    for _ in 0..10 {
+        end = deadline_ms(100)
+        check(timed_request(bus, slower, "slower", 70, "Also OK", end)?.text()? == "Also OK", "extension")?
+    }
+    scope {
+        let token = std.tasks.scope_token()
+        let task = fork {
+            let _ = bus.next_for(slow, 500)?
+            let _ = token.wait_timeout(remaining(end) ?? 1)
+            token.cancel()
+        }
+        let late = try bus.request("slow", "", 1000)
+        joined(std.tasks.Task.join(move task))?
+        want_error(late, .Cancelled)?
+    }
+}
+
+// @go test/context.TestContextRequestWithCancel core
+// @go test/context.TestOldContextRequestWithCancel core
+priv fn context_extend_cancel() needs { TestHost } fails { Error } {
+    with_shared(context_options()?, SharedOptions {}) { bus => extend_context(bus)? }?
+}
+
+priv fn request_deadline(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let slow = bus.subscribe("slow")?
+    let end = deadline_ms(100)
+    for _ in 0..2 {
+        check(timed_request(bus, slow, "slow", 40, "OK", end)?.text()? == "OK", "within deadline")?
+    }
+    want_error(try timed_request(bus, slow, "slow", 40, "OK", end), .Timeout)?
+}
+
+// @go test/context.TestContextRequestWithDeadline core
+// @go test/context.TestOldContextRequestWithDeadline core
+priv fn context_deadline() needs { TestHost } fails { Error } {
+    with_shared(context_options()?, SharedOptions {}) { bus => request_deadline(bus)? }?
+}
+
+priv fn first_two(bus: SharedClient, sid: u64, subject: str, end: u64, pause: u64)
+    needs { std.sys.Clock } fails { Error } {
+    for _ in 0..2 {
+        bus.publish(subject, "OK")?
+        if pause > 0 { wait_ms(pause)? }
+        check(bus.next_for(sid, remaining_ms(end)?)?.text()? == "OK", "delivery")?
+    }
+}
+
+// Both Go constructors result in a single absolute deadline for all three reads.
+// @go test/context.TestContextSubNextMsgWithTimeout core
+// @go test/context.TestContextSubNextMsgWithDeadline core
+priv fn context_next_deadline() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let end = deadline_ms(100)
+        let sid = bus.subscribe("slow")?
+        first_two(bus, sid, "slow", end, 40)?
+        want_error(try bus.next_for(sid, remaining_ms(end)?), .Timeout)?
+        check((try remaining(end)).is_err(), "expired too soon")?
+    }?
+}
+
+// @go test/context.TestContextSubNextMsgWithTimeoutCanceled core
+priv fn context_next_past_cancel() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let end = deadline_ms(100)
+        let sid = bus.subscribe("fast")?
+        first_two(bus, sid, "fast", end, 40)?
+        scope {
+            std.tasks.scope_token().cancel()
+            want_error(try bus.next_for(sid, remaining_ms(end)?), .Cancelled)?
+        }
+    }?
+}
+
+priv fn cancel_while_waiting(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let end = deadline_ms(100)
+    let first = bus.subscribe("foo")?
+    let sid = bus.subscribe("bar")?
+    first_two(bus, first, "foo", end, 0)?
+    bus.publish("bar", "Also OK")?
+    check(bus.next_for(sid, remaining_ms(end)?)?.text()? == "Also OK", "second subscription")?
+    scope {
+        let token = std.tasks.scope_token()
+        let task = fork { let _ = token.wait_timeout(remaining(end) ?? 1); token.cancel() }
+        let late = try bus.next_for(sid, 1000)
+        std.tasks.Task.join_ok(move task)
+        want_error(late, .Cancelled)?
+    }
+}
+
+// @go test/context.TestContextSubNextMsgWithCancel core
+priv fn context_next_cancel() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => cancel_while_waiting(bus)? }?
+}
+
+// @go test/context.TestContextRequestConnClosed core
+priv fn context_closed() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        bus.stop()
+        want_error(try bus.request("foo", "", 100), .Closed)?
+    }?
+}
+
+// @go test/context.TestContextBadSubscription core
+priv fn context_bad_subscription() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let sid = bus.subscribe("foo")?
+        bus.unsubscribe(sid)?
+        want_error(try bus.next_for(sid, 100), .NoSubscription)?
+    }?
+}
+
+// @go test/context.TestFlushWithContext core
+priv fn context_flush() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        check((try bus.flush_timeout(0)).is_err(), "missing deadline")?
+        let .Err(missing) = try bus.flush_with_context(.None) else { fail invalid("accepted missing context") }
+        let .Err(empty) = try bus.flush_with_context(.Some(.Background)) else { fail invalid("accepted unbounded flush") }
+        check(missing.kind == .Invalid && missing.reason == "invalid context" &&
+              empty.kind == .Invalid && empty.reason == "context requires a deadline", "wrong context validation")?
+        bus.flush_with_context(.Some(RequestContext.after_ms(1000)))?
+        scope {
+            std.tasks.scope_token().cancel()
+            want_error(try bus.flush_timeout(10000), .Cancelled)?
+            want_error(try bus.flush_with_context(.Some(RequestContext.after_ms(10000))), .Cancelled)?
+        }
+        bus.stop()
+        want_error(try bus.flush_timeout(1000), .Closed)?
+        want_error(try bus.flush_with_context(.Some(RequestContext.after_ms(1000))), .Closed)?
+        row_ok(0)
+    }?
+}
+
+priv fn unsub_during_next(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    bus.unsubscribe(sid)?
+    want_error(try bus.next_for(sid, 500), .NoSubscription)?
+    let other = bus.subscribe("foo")?
+    scope {
+        let task = fork { wait_ms(100)?; bus.unsubscribe(other)? }
+        let result = try bus.next_for(other, 1000)
+        joined(std.tasks.Task.join(move task))?
+        want_error(result, .NoSubscription)?
+    }
+}
+
+// @go test/context.TestUnsubscribeAndNextMsgWithContext core
+priv fn context_unsub_next() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => unsub_during_next(bus)? }?
+}
+
+// @go test/context.TestContextInvalid core
+priv fn context_invalid() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let sid = bus.subscribe("foo")?
+        check((try bus.request("foo", "", 0)).is_err(), "invalid request timeout")?
+        check((try bus.next_for(sid, 0)).is_err(), "invalid next timeout")?
+        want_error(try bus.request_with_context(.None, "foo", ""), .Invalid)?
+        want_error(try bus.next_with_context(.None, sid), .Invalid)?
+        let deadline = RequestContext.after_ms(20)
+        want_error(try bus.next_with_context(.Some(deadline), sid), .DeadlineExceeded)?
+        want_error(try bus.request_with_context(.Some(deadline), "foo", ""), .DeadlineExceeded)?
+    }?
+}

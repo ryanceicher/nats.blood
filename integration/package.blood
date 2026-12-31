@@ -1,0 +1,6 @@
+Package {
+    name: "verify"
+    entry: "verify.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "nats", allow_ffi: true }]
+}

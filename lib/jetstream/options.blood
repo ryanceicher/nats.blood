@@ -1,0 +1,88 @@
+namespace nats
+
+/// Select which direct API calls reach the current ClientTrace layer.
+/// Each snapshot owns its own selection. Handlers remain scoped effects.
+@derive(Copy, Eq)
+pub struct TraceOptions {
+    request_sent: bool = true,
+    response_received: bool = true,
+    request_failed: bool = true,
+}
+
+/// Configuration before resolving a domain or custom API prefix. Leave
+/// both empty for the default JetStream API on the connected account.
+@derive(Eq)
+pub struct JetStreamOptions {
+    api_prefix: str = "",
+    domain: str = "",
+    timeout_ms: u64 = 5000,
+    ack_timeout_ms: Option<u64> = .None,
+    publish_retries: u64 = 2,
+    retry_wait_ms: u64 = 250,
+    max_pending: u64 = 4000,
+    max_retry_bytes: u64 = 67108864,
+    retain_published: bool = false,
+    max_direct_bytes: u64 = 67108864,
+    trace: TraceOptions = TraceOptions {},
+}
+
+@derive(Copy, Eq)
+pub enum ApiRoute { Default, Domain, Prefix }
+
+/// Validate publishing limits at construction even if a publisher will
+/// be created later.
+pub fn JetStream.with_options(opts: JetStreamOptions) -> JetStream fails { Error } {
+    if !opts.domain.is_empty() && !opts.api_prefix.is_empty() { fail invalid("choose one API prefix or domain") }
+    let js = if !opts.domain.is_empty() { JetStream.domain(opts.domain)? }
+             else if !opts.api_prefix.is_empty() { JetStream.with_prefix(opts.api_prefix)? }
+             else { JetStream {} }
+    js.timeout_ms = opts.timeout_ms
+    js.ack_timeout_ms = opts.ack_timeout_ms
+    js.publish_retries = opts.publish_retries
+    js.retry_wait_ms = opts.retry_wait_ms
+    js.max_pending = opts.max_pending
+    js.max_retry_bytes = opts.max_retry_bytes
+    js.retain_published = opts.retain_published
+    js.max_direct_bytes = opts.max_direct_bytes
+    js.trace = opts.trace
+    validate_window(js)?
+    js
+}
+
+/// An independent snapshot. The resolved wire subject remains in js.prefix.
+pub fn JetStream.options(js: JetStream) -> JetStreamOptions {
+    let opts = JetStreamOptions {
+        timeout_ms: js.timeout_ms, ack_timeout_ms: js.ack_timeout_ms, publish_retries: js.publish_retries,
+        retry_wait_ms: js.retry_wait_ms, max_pending: js.max_pending, max_retry_bytes: js.max_retry_bytes,
+        retain_published: js.retain_published, max_direct_bytes: js.max_direct_bytes, trace: js.trace,
+    }
+    if js.route == .Domain && js.prefix.len() > 8 && js.prefix.starts_with(r"$JS.") && js.prefix.ends_with(".API") {
+        opts.domain = js.prefix[4..js.prefix.len() - 4].clone()
+    } else if js.route == .Prefix || js.prefix != r"$JS.API" {
+        opts.api_prefix = js.prefix.clone()
+    }
+    opts
+}
+
+/// A context bound to one owned client. into_client returns ownership to
+/// the caller. The view is available even when no request is in progress.
+pub linear struct JetStreamClient {
+    context: JetStream,
+    priv client: Client,
+}
+
+pub fn JetStream.attach(js: JetStream, move c: Client) -> JetStreamClient {
+    JetStreamClient { context: js.clone(), client: c }
+}
+
+pub fn JetStreamClient.connection(bound: JetStreamClient) -> view Client from { bound } { bound.client }
+
+pub fn JetStreamClient.run<R>(mut bound: JetStreamClient, body: (JetStream, mut Client) -> R fails E)
+    -> R fails E {
+    body(bound.context, mut bound.client)?
+}
+
+pub fn JetStreamClient.into_client(move bound: JetStreamClient) -> Client {
+    let JetStreamClient { client, .. } = bound
+    client
+}

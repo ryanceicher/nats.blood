@@ -1,0 +1,59 @@
+namespace nats
+
+/// A format plus optional subject-aware wire transformations. Append the
+/// result to the empty output buffer and return None, or return an error.
+/// Use WireValue for application types other than the built-in types.
+@derive(Copy)
+pub struct Encoder {
+    format: Encoding = .Default,
+    wrap: Option<fn(str, [u8], mut std.bytes.Bytes) -> Option<Error>> = .None,
+    unwrap: Option<fn(str, [u8], mut std.bytes.Bytes) -> Option<Error>> = .None,
+}
+
+/// Register codecs during assembly, before borrowing the registry for a
+/// client. Each registry can override the built-in names independently.
+pub struct EncoderRegistry {
+    priv entries: Map<str, Encoder> = Map.new(),
+}
+
+pub fn EncoderRegistry.new() -> EncoderRegistry { EncoderRegistry {} }
+
+pub fn EncoderRegistry.register(mut registry: EncoderRegistry, name: str, move encoder: Encoder) fails { Error } {
+    if name.is_empty() { fail invalid("encoder name required") }
+    registry.entries.insert(name.clone(), move encoder)
+}
+
+pub fn EncoderRegistry.lookup(registry: EncoderRegistry, name: str) -> Encoder fails { Error } {
+    if registry.entries.get_cloned_str(name) is .Some(codec) { return codec }
+    Encoder { format: Encoding.named(name)? }
+}
+
+pub fn EncoderRegistry.client(registry: EncoderRegistry, bus: Option<view SharedClient>, name: str)
+    -> EncodedClient from { registry, bus } fails { Error } {
+    let connection = encoder_connection(bus)?
+    EncodedClient { connection, codec: registry.lookup(name)? }
+}
+
+pub fn Encoder.encode<T: WireValue + std.Portable>(encoder: Encoder, subject: str, source: Binding<T>)
+    -> std.bytes.Bytes fails { Error } {
+    wrap_bytes(encoder, subject, encoder.format.encode(source)?)?
+}
+
+priv fn wrap_bytes(encoder: Encoder, subject: str, move data: std.bytes.Bytes)
+    -> std.bytes.Bytes fails { Error } {
+    if encoder.wrap is .Some(apply) {
+        let body = std.bytes.Bytes.new()
+        if apply(subject, data.view_of(), mut body) is .Some(e) { fail e.clone() }
+        return body
+    }
+    data
+}
+
+pub fn Encoder.decode<T: WireValue>(encoder: Encoder, subject: str, data: [u8]) -> T fails { Error } {
+    if encoder.unwrap is .Some(apply) {
+        let body = std.bytes.Bytes.new()
+        if apply(subject, data, mut body) is .Some(e) { fail e.clone() }
+        return WireValue.decode(body.view_of(), encoder.format)?
+    }
+    WireValue.decode(data, encoder.format)?
+}

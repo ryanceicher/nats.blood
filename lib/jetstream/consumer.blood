@@ -1,0 +1,171 @@
+namespace nats
+
+priv fn validate_consumer(key: Consumer) fails { Error } {
+    valid_name(key.stream)?
+    valid_name(key.name)?
+}
+
+priv fn validate_consumer_config(cfg: ConsumerConfig) fails { Error } {
+    validate_priority(cfg)?
+    if !cfg.name.is_empty() { valid_name(cfg.name)? }
+    if !cfg.durable_name.is_empty() {
+        valid_name(cfg.durable_name)?
+        if !cfg.name.is_empty() && cfg.name != cfg.durable_name {
+            fail invalid("consumer name and durable name differ")
+        }
+    }
+    if !cfg.filter_subject.is_empty() {
+        validate_subject(cfg.filter_subject, true)?
+        if !cfg.filter_subjects.is_empty() { fail invalid("choose filter_subject or filter_subjects") }
+    }
+    for filter in cfg.filter_subjects { validate_subject(filter, true)? }
+    if !cfg.deliver_subject.is_empty() {
+        validate_subject(cfg.deliver_subject, false)?
+    } else if !cfg.deliver_group.is_empty() || cfg.flow_control || cfg.idle_heartbeat > 0 {
+        fail invalid("push settings require a delivery subject")
+    }
+    if cfg.opt_start_time.is_some() && cfg.opt_start_seq > 0 {
+        fail invalid("choose a start time or sequence")
+    }
+}
+
+priv fn consumer_command(stream: str, cfg: ConsumerConfig, action: str)
+    -> (str, str, str) needs { std.sys.Random } fails { Error } {
+    valid_name(stream)?
+    validate_consumer_config(cfg)?
+    let name = cfg.name.clone()
+    if name.is_empty() { name = cfg.durable_name.clone() }
+    if name.is_empty() {
+        if action == "update" { fail invalid("updating an unnamed consumer") }
+        name = random_id()?
+    }
+    let suffix = "CONSUMER.CREATE.$stream.$name"
+    // A wildcard is legal in the filter inside JSON. Keep it out of the
+    // literal publication subject for servers running in pedantic mode.
+    if valid_subject(cfg.filter_subject, false) { suffix.push(".${cfg.filter_subject}") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("stream_name", stream)
+    w.field("config", cfg)
+    w.field_str("action", action)
+    w.end_object()
+    (suffix, w.finish(), name)
+}
+
+priv fn verify_consumer_identity(info: ConsumerInfo, stream: str, name: str) fails { Error } {
+    if info.stream_name != stream || info.name != name {
+        fail Error { kind: .Protocol, reason: "unexpected consumer identity in server response" }
+    }
+}
+
+priv fn verify_consumer_filters(cfg: ConsumerConfig, info: ConsumerInfo) fails { Error } {
+    if !cfg.filter_subjects.is_empty() && info.config.filter_subjects.is_empty() {
+        fail Error { kind: .Unsupported, reason: "server did not apply multiple consumer filters" }
+    }
+    if cfg.priority_policy.is_some() && info.config.priority_policy != cfg.priority_policy {
+        fail Error { kind: .Unsupported, reason: "server did not apply the requested priority policy" }
+    }
+}
+
+priv fn put_consumer(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig, action: str)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    put_consumer_before(js, mut c, stream, cfg, action, deadline_ms(js.timeout_ms))?
+}
+
+priv fn put_consumer_before(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig, action: str, deadline: u64)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    let (suffix, json, name) = consumer_command(stream, cfg, action)?
+    let msg = api_message_before(js, mut c, suffix, json, deadline)?
+    let info: ConsumerInfo = std.json.decode_bytes<ConsumerInfo>(msg.data.view_of()) catch { _ => fail bad_json() }
+    verify_consumer_identity(info, stream, name)?
+    verify_consumer_filters(cfg, info)?
+    info
+}
+
+pub fn JetStream.create_consumer(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    put_consumer(js, mut c, stream, cfg, "create")?
+}
+
+pub fn JetStream.update_consumer(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    put_consumer(js, mut c, stream, cfg, "update")?
+}
+
+pub fn JetStream.create_or_update_consumer(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    put_consumer(js, mut c, stream, cfg, "")?
+}
+
+pub fn JetStream.consumer_info(js: JetStream, mut c: Client, key: Consumer) -> ConsumerInfo
+    needs { Network } fails { Error } {
+    validate_consumer(key)?
+    let info: ConsumerInfo = js.call(mut c, "CONSUMER.INFO.${key.stream}.${key.name}", "")?
+    verify_consumer_identity(info, key.stream, key.name)?
+    info
+}
+
+pub fn JetStream.delete_consumer(js: JetStream, mut c: Client, key: Consumer)
+    needs { Network } fails { Error } {
+    validate_consumer(key)?
+    check_success(js, mut c, "CONSUMER.DELETE.${key.stream}.${key.name}", "")?
+    consumer_deleted(mut c, js, key)
+}
+
+/// Pause until an RFC3339 timestamp, or use resume_consumer to continue.
+pub fn JetStream.pause_consumer(js: JetStream, mut c: Client, key: Consumer, until: str)
+    -> ConsumerPause needs { Network } fails { Error } {
+    validate_consumer(key)?
+    let req = if until.is_empty() { "{}" } else { "{\"pause_until\":${std.json.encode(until)}}" }
+    js.call(mut c, "CONSUMER.PAUSE.${key.stream}.${key.name}", req)?
+}
+
+pub fn JetStream.resume_consumer(js: JetStream, mut c: Client, key: Consumer)
+    -> ConsumerPause needs { Network } fails { Error } {
+    js.pause_consumer(mut c, key, "")?
+}
+
+/// Use seq 0 for the server's default reset position. The returned reset_seq
+/// indicates the actual stream sequence selected by the server.
+pub fn JetStream.reset_consumer(js: JetStream, mut c: Client, key: Consumer, seq: u64)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    validate_consumer(key)?
+    let req = if seq == 0 { "{}" } else { "{\"seq\":$seq}" }
+    let info: ConsumerInfo = js.call(mut c, "CONSUMER.RESET.${key.stream}.${key.name}", req)?
+    verify_consumer_identity(info, key.stream, key.name)?
+    info
+}
+
+pub fn JetStream.unpin_consumer(js: JetStream, mut c: Client, key: Consumer, group: str)
+    needs { Network } fails { Error } {
+    validate_consumer(key)?
+    let req = "{\"group\":${std.json.encode(group)}}"
+    let _ = api_message(js, mut c, "CONSUMER.UNPIN.${key.stream}.${key.name}", req)?
+}
+
+@derive(std.Json)
+pub struct ConsumerPage {
+    total: u64,
+    offset: u64,
+    limit: u64,
+    consumers: Vec<ConsumerInfo> = [],
+    missing: Vec<str> = [],
+}
+
+pub fn JetStream.consumer_page(js: JetStream, mut c: Client, stream: str, offset: u64) -> ConsumerPage
+    needs { Network } fails { Error } {
+    valid_name(stream)?
+    js.call(mut c, "CONSUMER.LIST.$stream", "{\"offset\":$offset}")?
+}
+
+pub fn JetStream.list_consumers(js: JetStream, mut c: Client, stream: str) -> Vec<ConsumerInfo>
+    needs { Network } fails { Error } {
+    let items = js.iter_consumers(stream)?
+    items.collect(mut c)?
+}
+
+pub fn JetStream.consumer_names(js: JetStream, mut c: Client, stream: str) -> Vec<str>
+    needs { Network } fails { Error } {
+    let items = js.iter_consumer_names(stream)?
+    items.collect(mut c)?
+}

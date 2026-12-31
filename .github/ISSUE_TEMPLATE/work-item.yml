@@ -1,0 +1,35 @@
+name: Work item
+description: Define a focused change and how a reviewer can verify it
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For private security reports, follow SECURITY.md. Use only sanitized examples and logs.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Goal
+      description: What happens today and which observable result would help?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: Which client behavior, platforms or tools are involved?
+    validations:
+      required: true
+  - type: textarea
+    id: exclusions
+    attributes:
+      label: Out of scope
+      description: Which existing behavior and adjacent work must stay unchanged?
+    validations:
+      required: true
+  - type: textarea
+    id: proof
+    attributes:
+      label: Done check / Proof required
+      description: Give a command or scenario and the expected result on a disposable server when applicable.
+    validations:
+      required: true

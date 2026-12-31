@@ -1,0 +1,142 @@
+namespace nats
+
+/// JetStream over the Messaging service. Independent calls can run in
+/// parallel on one driver. Configuration is separate from connection lifetime.
+pub struct SharedJetStream {
+    context: JetStream = JetStream {},
+}
+
+pub fn JetStream.shared(js: JetStream) -> SharedJetStream {
+    SharedJetStream { context: js.clone() }
+}
+
+priv fn shared_api_message(js: JetStream, suffix: str, data: [u8]) -> Message
+    needs { Messaging } fails { Error } {
+    let subject = js_subject(js, suffix)?
+    let msg = Messaging.request(subject, Headers {}, data, js.timeout_ms) catch {
+        Error { kind: .NoResponders, .. } => fail api_unavailable(js),
+        e => fail e,
+    }
+    verify_api(msg)?
+    msg
+}
+
+pub fn SharedJetStream.api(s: SharedJetStream, suffix: str, json: str) -> str
+    needs { Messaging } fails { Error } {
+    shared_api_message(s.context, suffix, json)?.text()?
+}
+
+pub fn SharedJetStream.call<T: std.Json>(s: SharedJetStream, suffix: str, json: str) -> T
+    needs { Messaging } fails { Error } {
+    let msg = shared_api_message(s.context, suffix, json)?
+    std.json.decode_bytes<T>(msg.data.view_of()) catch { _ => fail bad_json() }
+}
+
+priv fn shared_success(s: SharedJetStream, suffix: str, json: str)
+    needs { Messaging } fails { Error } {
+    let result: Success = s.call(suffix, json)?
+    if !result.success { fail Error { kind: .JetStream, reason: "unsuccessful JetStream operation" } }
+}
+
+pub fn SharedJetStream.account_info(s: SharedJetStream) -> AccountInfo
+    needs { Messaging } fails { Error } {
+    s.call("INFO", "")?
+}
+
+priv fn shared_publish(js: JetStream, retry: PublishRetry, subject: str, headers: Headers, data: [u8])
+    -> PubAck needs { Messaging, std.sys.Clock } fails { Error } {
+    if retry.wait_ms > 86400000 { fail invalid("retry wait is too long") }
+    let deadline = deadline_ms(js.timeout_ms)
+    let retries: u64 = 0
+    loop {
+        let timeout = remaining_ms(deadline)?
+        let result = try {
+            let msg = Messaging.request(subject, headers, data, timeout)?
+            parse_ack(msg)?
+        }
+        match result {
+            .Ok(ack) => return ack,
+            .Err(e) => publish_retry(retry, e, mut retries, deadline)?,
+        }
+    }
+}
+
+pub fn SharedJetStream.publish(s: SharedJetStream, subject: str, data: [u8])
+    -> PubAck needs { Messaging, std.sys.Clock } fails { Error } {
+    shared_publish(s.context, default_retry(s.context), subject, Headers {}, data)?
+}
+
+pub fn SharedJetStream.publish_with(s: SharedJetStream, subject: str, data: [u8], opts: PublishOptions)
+    -> PubAck needs { Messaging, std.sys.Clock } fails { Error } {
+    shared_publish(s.context, publication_retry(s.context, opts)?, subject, publication_headers(opts)?, data)?
+}
+
+pub fn SharedJetStream.publish_msg(s: SharedJetStream, m: Message)
+    -> PubAck needs { Messaging, std.sys.Clock } fails { Error } {
+    if !m.reply.is_empty() { fail invalid("JetStream publish owns the reply subject") }
+    shared_publish(s.context, default_retry(s.context), m.subject, m.headers, m.data.view_of())?
+}
+
+pub fn SharedJetStream.get_message(s: SharedJetStream, stream: str, opts: GetOptions, direct: bool)
+    -> StoredMessage needs { Messaging } fails { Error } {
+    let (suffix, json) = get_command(stream, opts, direct)?
+    if direct {
+        let subject = js_subject(s.context, suffix)?
+        let msg = Messaging.request(subject, Headers {}, json, s.context.timeout_ms)?
+        return decode_direct(move msg)?
+    }
+    let response: GetResponse = s.call(suffix, json)?
+    decode_stored(response.message)?
+}
+
+pub fn SharedJetStream.get_msg(s: SharedJetStream, stream: str, seq: u64)
+    -> StoredMessage needs { Messaging } fails { Error } {
+    s.get_message(stream, GetOptions { seq }, false)?
+}
+
+pub fn SharedJetStream.direct_get(s: SharedJetStream, stream: str, seq: u64)
+    -> StoredMessage needs { Messaging } fails { Error } {
+    s.get_message(stream, GetOptions { seq }, true)?
+}
+
+pub fn SharedJetStream.direct_last(s: SharedJetStream, stream: str, subject: str)
+    -> StoredMessage needs { Messaging } fails { Error } {
+    s.get_message(stream, GetOptions { last_by_subj: subject.clone() }, true)?
+}
+
+pub fn SharedJetStream.get_last_msg(s: SharedJetStream, stream: str, subject: str) -> StoredMessage
+    needs { Messaging } fails { Error } {
+    s.get_message(stream, GetOptions { last_by_subj: subject.clone() }, false)?
+}
+
+priv fn shared_delete_stored(s: SharedJetStream, stream: str, seq: u64, erase: bool)
+    needs { Messaging } fails { Error } {
+    valid_name(stream)?
+    if seq == 0 { fail invalid("expected positive sequence") }
+    shared_success(s, "STREAM.MSG.DELETE.$stream", "{\"seq\":$seq,\"no_erase\":${!erase}}")?
+}
+
+pub fn SharedJetStream.delete_msg(s: SharedJetStream, stream: str, seq: u64)
+    needs { Messaging } fails { Error } {
+    shared_delete_stored(s, stream, seq, false)?
+}
+
+pub fn SharedJetStream.secure_delete_msg(s: SharedJetStream, stream: str, seq: u64)
+    needs { Messaging } fails { Error } {
+    shared_delete_stored(s, stream, seq, true)?
+}
+
+
+pub fn SharedJetStream.increment(s: SharedJetStream, subject: str, delta: i64)
+    -> PubAck needs { Messaging, std.sys.Clock } fails { Error } {
+    let ack = s.publish_with(subject, "", PublishOptions { increment: .Some(delta) })?
+    if ack.value.is_empty() { fail Error { reason: "missing stream counter value" } }
+    ack
+}
+
+pub fn SharedJetStream.counter_value(s: SharedJetStream, stream: str, subject: str)
+    -> str needs { Messaging } fails { Error } {
+    let msg = s.get_last_msg(stream, subject)?
+    let value: CounterValue = std.json.decode_bytes(msg.data.view_of()) catch { _ => fail bad_json() }
+    value.val
+}

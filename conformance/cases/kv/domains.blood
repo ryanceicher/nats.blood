@@ -1,0 +1,118 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn kv_account_data(mut c: Client, kv: KeyValue, value: str, revision: u64)
+    needs { Network } fails { Error } {
+    let e = kv.get(mut c, "map") catch { e => fail js_diagnostic(move e, "cross-account read") }
+    check(e.key == "map" && e.text()? == value && e.revision == revision, "cross-account get")?
+}
+
+// @go jetstream/test/kv.TestKeyValueCrossAccounts js-accounts
+// @go test/kv.TestKeyValueCrossAccounts js-accounts
+priv fn kv_cross_accounts() needs { TestHost } fails { Error } {
+    let a = opts()?
+    a.user = "a"
+    a.password = "a"
+    let owner = connect_with(a)?
+    defer close(move owner)
+    let kv = test_bucket(mut owner, "Map", 10)?
+    let w = kv.watch(mut owner, "map", WatchOptions {})?
+    defer release_watcher(mut owner, move w)
+    kv_ready(mut owner, mut w)?
+    let i = opts()?
+    i.user = "i"
+    i.password = "i"
+    i.inbox_prefix = "accI"
+    let client = connect_with(i)?
+    defer close(move client)
+    let js = JetStream.with_prefix("fromA")?
+    let imported = js.create_key_value(mut client, KeyValueConfig { bucket: "Map", history: 10 }) catch { e => fail js_diagnostic(move e, "imported bucket") }
+    let remote = imported.watch(mut client, "map", WatchOptions {}) catch { e => fail js_diagnostic(move e, "imported watch setup") }
+    defer release_watcher(mut client, move remote)
+    kv_ready(mut client, mut remote)?
+    let rev = imported.put(mut client, "map", "value") catch { e => fail js_diagnostic(move e, "imported put") }
+    // Check reads before waiting on either watcher. Keep exercising updates
+    // and deletes even if the importing account missed a notification.
+    let errors = ""
+    kv_account_data(mut owner, kv, "value", rev)?
+    kv_account_data(mut client, imported, "value", rev)?
+    test_issues(mut errors, "owner put watch", try kv_event(mut owner, mut w, "map", "value", rev, .Put))
+    test_issues(mut errors, "imported put watch", try kv_event(mut client, mut remote, "map", "value", rev, .Put))
+    let next = imported.update(mut client, "map", "updated", rev)?
+    kv_account_data(mut owner, kv, "updated", next)?
+    kv_account_data(mut client, imported, "updated", next)?
+    test_issues(mut errors, "owner update watch", try kv_event(mut owner, mut w, "map", "updated", next, .Put))
+    test_issues(mut errors, "imported update watch", try kv_event(mut client, mut remote, "map", "updated", next, .Put))
+    let purged = imported.purge(mut client, "map")?
+    test_issues(mut errors, "owner purge watch", try kv_event(mut owner, mut w, "map", "", purged, .Purge))
+    test_issues(mut errors, "imported purge watch", try kv_event(mut client, mut remote, "map", "", purged, .Purge))
+    let cleanup = try {
+        let _ = imported.purge_deletes(mut client, -1)?
+        check(kv.status(mut owner)?.info.state.messages == 0, "cross-account purge cleanup")?
+    }
+    test_issues(mut errors, "cross-account purge deletes", cleanup)
+    let _ = imported.delete(mut client, "map")?
+    test_issues(mut errors, "owner get deleted key", try expect_missing(try kv.get(mut owner, "map")))
+    check(errors.is_empty(), errors)?
+}
+
+priv fn kv_wait_gone(mut c: Client, kv: KeyValue, key: str) needs { Network } fails { Error } {
+    let end = deadline_ms(10000)
+    loop {
+        if (try kv.get(mut c, key)) is .Err(e) && e.is_not_found() { return }
+        let _ = remaining_ms(end)?
+        wait_ms(10)?
+    }
+}
+
+// @go jetstream/test/kv.TestKeyValueMirrorCrossDomains js-leaf
+// @go test/kv.TestKeyValueMirrorCrossDomains js-leaf
+priv fn kv_mirror_domains() needs { TestHost } fails { Error } {
+    let hub = open_test()?
+    defer close(move hub)
+    let kv = test_bucket(mut hub, "TEST", 1)?
+    let _ = kv.put(mut hub, "name", "derek")?
+    let _ = kv.put(mut hub, "age", "22")?
+    let _ = kv.put(mut hub, "v", "v")?
+    let _ = kv.delete(mut hub, "v")?
+    let leaf = connect_with(Options { servers: [setting("PORT_LEAF")?] })?
+    defer close(move leaf)
+    let js = JetStream {}
+    let cfg = KeyValueConfig {
+        bucket: "MIRROR", mirror: .Some(StreamSource.from_domain("TEST", "HUB")?),
+    }
+    let before = std.json.encode(cfg)
+    let _ = js.create_key_value(mut leaf, cfg)?
+    check(std.json.encode(cfg) == before, "mirror config changed")?
+    check(js.stream_info(mut leaf, "KV_MIRROR")?.config.mirror_direct, "mirror direct disabled")?
+    let deadline = deadline_ms(5000)
+    while js.stream_info(mut leaf, "KV_MIRROR")?.state.messages != 3 {
+        let _ = remaining_ms(deadline)?
+        wait_ms(15)?
+    }
+    let mirror = js.key_value(mut leaf, "MIRROR")?
+    let _ = mirror.put(mut leaf, "name", "rip")?
+    let _ = mirror.put(mut leaf, "v", "vv")?
+    kv_wait_value(mut hub, kv, "v", "vv", 10000)?
+    check(kv.get(mut hub, "v")?.operation == .Put, "hub put")?
+    let _ = mirror.delete(mut leaf, "v")?
+    kv_wait_gone(mut hub, kv, "v")?
+    kv_wait_value(mut hub, kv, "name", "rip", 10000)?
+    let w = mirror.watch_all(mut leaf, WatchOptions {})?
+    defer release_watcher(mut leaf, move w)
+    // Modern Go binds on nc (the hub), legacy Go on lnc (the leaf).
+    let via = JetStream.domain("HUB")?
+    let remote = if legacy_test() { via.key_value(mut leaf, "TEST")? } else { via.key_value(mut hub, "TEST")? }
+    if legacy_test() { let _ = remote.put(mut leaf, "name", "ivan")? }
+    else { let _ = remote.put(mut hub, "name", "ivan")? }
+    kv_wait_value(mut leaf, mirror, "name", "ivan", 10000)?
+    if legacy_test() { let _ = remote.put(mut leaf, "v", "vv")? }
+    else { let _ = remote.put(mut hub, "v", "vv")? }
+    kv_wait_value(mut leaf, mirror, "v", "vv", 10000)?
+    check(mirror.get(mut leaf, "v")?.operation == .Put, "leaf put")?
+    if legacy_test() { let _ = remote.delete(mut leaf, "v")? }
+    else { let _ = remote.delete(mut hub, "v")? }
+    kv_wait_gone(mut leaf, mirror, "v")?
+    control("stop 0")?
+    kv_wait_value(mut leaf, mirror, "name", "ivan", 10000)?
+}

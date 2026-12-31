@@ -1,0 +1,37 @@
+namespace natscli
+
+priv fn io_label(kind: std.sys.IoKind) -> str {
+    // IoKind renders localized operating system messages for some errors.
+    match kind {
+        .NotFound => "NotFound", .Denied => "Denied", .NotPermitted => "NotPermitted", .Exists => "Exists",
+        .NotDir => "NotDir", .IsDir => "IsDir", .Invalid => "Invalid",
+        .NotEmpty => "NotEmpty", .TimedOut => "TimedOut", .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof", .WouldBlock => "WouldBlock", .Other { .. } => "Other",
+    }
+}
+
+// JSON errors use the final stderr line. Keep stdout exclusively for data,
+// including records already written before an ACK or a flush failed.
+priv fn report_error(source: str, kind: str, reason: str, code: u64 = 0, err_code: u64 = 0, sid: u64 = 0)
+    needs { std.sys.Stdio, std.sys.Env } {
+    if !(enabled("NATS_JSON") ?? false) {
+        if source == "io" { std.sys.Stdio.eprintln(single_line(reason)) }
+        else { std.sys.Stdio.eprintln("$kind: ${diagnostic(reason)}") }
+        return
+    }
+    let label = if (try kind.split_once(".")) is .Ok(parts) { parts.after.clone() } else { kind.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_str("source", source)
+    w.field_str("kind", label)
+    w.field_str("message", bounded_diagnostic(reason))
+    w.field_bool("truncated", reason.len() > DIAGNOSTIC_LIMIT)
+    w.field_u64("code", code)
+    w.field_u64("err_code", err_code)
+    w.field_u64("sid", sid)
+    w.end_object()
+    w.end_object()
+    std.sys.Stdio.eprintln(w.finish())
+}

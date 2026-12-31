@@ -1,0 +1,80 @@
+namespace nats
+
+pub linear struct SharedKeyWatcher {
+    priv feed: SharedMessages,
+    priv state: KeyWatchState,
+}
+
+pub fn SharedKeyValue.watch_filtered(kv: SharedKeyValue, patterns: Vec<str>, opts: WatchOptions)
+    -> SharedKeyWatcher needs { Messaging, std.sys.Random } fails { Error } {
+    let filters = key_filters(kv.store, patterns)?
+    let feed = shared_watch(kv.store.js, kv.store.stream, filters, opts)?
+    let state = key_watch_state(kv.store, opts, feed.initial_pending)
+    SharedKeyWatcher { feed, state }
+}
+
+pub fn SharedKeyValue.watch(kv: SharedKeyValue, pattern: str, opts: WatchOptions)
+    -> SharedKeyWatcher needs { Messaging, std.sys.Random } fails { Error } {
+    kv.watch_filtered([pattern.clone()], opts)?
+}
+
+pub fn SharedKeyValue.watch_all(kv: SharedKeyValue, opts: WatchOptions)
+    -> SharedKeyWatcher needs { Messaging, std.sys.Random } fails { Error } {
+    kv.watch_filtered([], opts)?
+}
+
+pub fn SharedKeyWatcher.next(mut w: SharedKeyWatcher, timeout_ms: u64)
+    -> KeyUpdate needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    if std.tasks.scope_cancelled() { w.stop(); fail caller_cancelled() }
+    if w.feed.is_closed() { fail Error { kind: .Closed, reason: "watch closed" } }
+    key_update(mut w.state, mut w.feed, timeout_ms) { feed, ms => feed.next(ms)? }?
+}
+
+pub fn SharedKeyWatcher.stop(mut w: SharedKeyWatcher) needs { Pulls } { w.feed.stop() }
+pub fn SharedKeyWatcher.is_closed(w: SharedKeyWatcher) -> bool { std.tasks.scope_cancelled() || w.feed.is_closed() }
+
+pub fn release_shared_watcher(move w: SharedKeyWatcher) -> Option<Error> needs { Messaging, Pulls } {
+    let SharedKeyWatcher { feed, .. } = w
+    release_shared_messages(move feed)
+}
+
+pub fn SharedKeyValue.keys_filtered(kv: SharedKeyValue, filters: Vec<str>)
+    -> Vec<str> needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let keys = kv.list_keys_filtered(filters)?
+    defer { let _ = release_shared_key_lister(move keys) }
+    let names: Vec<str> = []
+    while keys.next(kv.store.js.timeout_ms)? is .Some(name) { names.push(move name) }
+    names
+}
+
+pub fn SharedKeyValue.keys(kv: SharedKeyValue)
+    -> Vec<str> needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    keys_or_error(kv.keys_filtered([])?)?
+}
+
+pub fn SharedKeyValue.history(kv: SharedKeyValue, key: str)
+    -> Vec<KeyValueEntry> needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    check_key(key)?
+    let watch = kv.watch(key, WatchOptions { include_history: true })?
+    defer { let _ = release_shared_watcher(move watch) }
+    let entries: Vec<KeyValueEntry> = []
+    while watch.next(kv.store.js.timeout_ms)? is .Entry(entry) { entries.push(move entry) }
+    if entries.is_empty() { fail missing_key() }
+    entries
+}
+
+pub fn SharedKeyValue.purge_deletes(kv: SharedKeyValue, older_than_ms: i64)
+    -> u64 needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let cutoff = purge_cutoff(older_than_ms)?
+    let watch = kv.watch_all(WatchOptions { meta_only: true })?
+    defer { let _ = release_shared_watcher(move watch) }
+    let js = kv.store.js.shared()
+    let count: u64 = 0
+    while watch.next(kv.store.js.timeout_ms)? is .Entry(entry) {
+        if entry.operation == .Put { continue }
+        let opts = marker_purge(kv.store, entry, cutoff)?
+        count += js.purge_stream(kv.store.stream, opts)?
+    }
+    count
+}
+

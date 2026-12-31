@@ -1,0 +1,103 @@
+namespace nats
+
+@derive(std.Json)
+priv struct RestoreTarget {
+    deliver_subject: str,
+}
+
+priv fn restore_manifest(snapshot: StreamSnapshot) -> str fails { Error } {
+    valid_name(snapshot.name)?
+    if snapshot.bytes == 0 || snapshot.config()?.name != snapshot.name {
+        fail invalid("snapshot size or stream name mismatch")
+    }
+    let _ = snapshot.state()?
+    let _ = decode_object_digest(snapshot.digest) catch { _ => fail invalid("invalid snapshot digest") }
+    std.json.encode(snapshot_metadata(snapshot.manifest)?)
+}
+
+priv fn restore_subject(target: RestoreTarget, stream: str) fails { Error } {
+    let subject = target.deliver_subject
+    validate_subject(subject, false)?
+    let names = subject.split_views(".")
+    if names.len() != 5 || names[0] != r"$JS" || names[1] != "SNAPSHOT" || names[2] != "RESTORE" || names[3] != stream {
+        fail Error { reason: "unexpected restore delivery subject" }
+    }
+}
+
+priv fn corrupt_snapshot() -> Error {
+    Error { kind: .DigestMismatch, reason: "snapshot length or SHA-256 mismatch" }
+}
+
+// Hold the last block until both byte count and digest match. A source
+// failure must not signal successful EOF to a server performing a restore.
+priv fn read_snapshot(snapshot: StreamSnapshot, chunk_size: u64, read: (mut std.bytes.Bytes, u64) -> u64 fails E,
+                      send: ([u8]) -> Result<(), Error>) fails { Error, E } {
+    if chunk_size == 0 { fail invalid("empty snapshot block") }
+    let digest = std.crypto.Sha256.new()
+    let remaining = snapshot.bytes
+    let buf = std.bytes.Bytes.with_capacity(chunk_size)
+    while remaining > 0 {
+        let block = std.num.min(remaining, chunk_size)
+        buf.clear()
+        while buf.len() < block {
+            let start = buf.len()
+            let limit = block - start
+            let n = read(mut buf, limit)?
+            if n == 0 || n > limit || buf.len() != start + n { fail corrupt_snapshot() }
+        }
+        digest.update(buf.view_of())
+        remaining -= block
+        if remaining == 0 {
+            let extra = std.bytes.Bytes.new()
+            if read(mut extra, 1)? != 0 || !extra.is_empty() || object_digest(mut digest) != snapshot.digest {
+                fail corrupt_snapshot()
+            }
+        }
+        if send(buf.view_of()) is .Err(e) { fail e }
+    }
+}
+
+/// Verify a complete snapshot against its manifest before starting a restore.
+pub fn StreamSnapshot.verify(snapshot: StreamSnapshot, read: (mut std.bytes.Bytes, u64) -> u64 fails E)
+    fails { Error, E } {
+    let _ = restore_manifest(snapshot)?
+    read_snapshot(snapshot, 131072, read) { _ => .Ok(()) }?
+}
+
+priv fn send_restore(snapshot: StreamSnapshot, target: RestoreTarget, limit: u64,
+                     read: (mut std.bytes.Bytes, u64) -> u64 fails E, exchange: ([u8]) -> Result<Message, Error>)
+    -> StreamInfo fails { Error, E } {
+    restore_subject(target, snapshot.name)?
+    read_snapshot(snapshot, std.num.min(limit, 131072), read) { bytes =>
+        try {
+            let m = match exchange(bytes) { .Ok(msg) => msg, .Err(e) => fail e }
+            if m.headers.status >= 300 { fail failure_status(m.headers) }
+            if !m.data.is_empty() {
+                verify_api(m)?
+                fail Error { reason: "expected an empty restore acknowledgment" }
+            }
+        }
+    }?
+    let final = match exchange("") { .Ok(msg) => msg, .Err(e) => fail e }
+    verify_api(final)?
+    let info: StreamInfo = std.json.decode_bytes(final.data.view_of()) catch { _ => fail bad_json() }
+    verify_stream_name(info, snapshot.name)?
+    info
+}
+
+/// Restore into an absent stream. No overwrite, automatic deletion or
+/// replay of an unconfirmed block. Each input read appends up to limit
+/// bytes and returns the appended count. A zero return signals EOF.
+pub fn JetStream.restore_stream(js: JetStream, mut c: Client, snapshot: StreamSnapshot,
+                                read: (mut std.bytes.Bytes, u64) -> u64 fails E)
+    -> StreamInfo needs { Network } fails { Error, E } {
+    let json = restore_manifest(snapshot)?
+    let target: RestoreTarget = js.call(mut c, "STREAM.RESTORE.${snapshot.name}", json)?
+    let epoch = c.stats.reconnects
+    send_restore(snapshot, target, max_payload(c), read) { data =>
+        try {
+            if epoch != c.stats.reconnects { fail Error { kind: .Disconnected, reason: "restore interrupted" } }
+            request(mut c, target.deliver_subject, data, js.timeout_ms)?
+        }
+    }?
+}

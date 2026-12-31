@@ -1,0 +1,169 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn force_probe(bus: SharedClient, sid: u64) needs { std.sys.Clock } fails { Error } {
+    bus.publish("foo", "msg")?
+    check(bus.next_for(sid, 1000)?.text()? == "msg", "subscription lost")?
+}
+
+// @go test/reconnect.TestForceReconnect restart
+// @go test/reconnect.TestForceReconnectDisallowReconnect core
+priv fn manual_reconnect() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    let automatic = !port_id().ends_with("DisallowReconnect")
+    if !automatic { o.max_reconnect = 0 }
+    o.reconnect_wait_ms = 10000
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter { kinds: [.Reconnecting, .Reconnected] })?
+        defer release_listener(move events)
+        let sid = bus.subscribe("foo")?
+        force_probe(bus, sid)?
+        bus.force_reconnect(2000)?
+        single_event(events, .Reconnecting, 0)?
+        single_event(events, .Reconnected, 0)?
+        force_probe(bus, sid)?
+        if automatic {
+            control("stop 0")?
+            single_event(events, .Reconnecting, 0)?
+            check((try bus.next_for(sid, 100)).is_err(), "received data while disconnected")?
+            control("start 0")?
+            bus.force_reconnect(2000)?
+            let _ = await_kind(events, .Reconnected, 1000)?
+            force_probe(bus, sid)?
+        }
+    }?
+}
+
+priv fn coalesce_handover(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    let events = bus.watch_events(EventFilter { kinds: [.Reconnecting, .Reconnected] })?
+    defer release_listener(move events)
+    // Go queues these asynchronously. Queue all ten before waiting, matching
+    // that submission order even though Blood's public method blocks.
+    let pending: Vec<ReplyPort> = []
+    defer std.Vec.drain_with(move pending) { move p => release_port(move p) }
+    let end = deadline_ms(3000)
+    for _ in 0..10 { pending.push(begin_call(bus, .Reconnect, end, .None)?) }
+    for p in pending { let _ = finish_call(bus, p, end)? }
+    single_event(events, .Reconnecting, 0)?
+    single_event(events, .Reconnected, 0)?
+    want_error(try events.next(200), .Timeout)?
+    bus.force_reconnect(2000)?
+    single_event(events, .Reconnecting, 0)?
+    single_event(events, .Reconnected, 0)?
+}
+
+// @go test/reconnect.TestForceReconnectSubsequentCalls core
+priv fn forced_in_quick_succession() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.reconnect_wait_ms = 10000
+    with_test_driver(o) { bus => coalesce_handover(bus)? }?
+}
+
+priv fn interrupted_request(bus: SharedClient, with_context: bool) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("hang")?
+    scope {
+        let request_task = fork {
+            let until = deadline_ms(5000)
+            bus.request("hang", "", if with_context { remaining_ms(until)? } else { 5000 })?
+        }
+        let operation = try {
+            let _ = bus.next_for(sid, 1000)?
+            bus.force_reconnect(2000)?
+        }
+        let reply = std.tasks.Task.join(move request_task)
+        joined(move operation)?
+        want_error(reply, .Disconnected)?
+    }
+}
+
+// @go test/reconnect.TestForceReconnectPendingRequest core
+priv fn force_with_request() needs { TestHost } fails { Error } {
+    for context in [true, false] {
+        with_test_driver(opts()?) { bus => interrupted_request(bus, context)? }?
+        row_ok(if context { 1 } else { 0 })
+    }
+}
+
+priv layer ExpiringSigner(calls: std.sync.Atomic<u64>): Signer needs { std.sys.Fs, Native } {
+    fn sign(_identity: Identity, nonce: str) -> UserProof fails { Error } {
+        let jwt = if calls.fetch_add(1, .AcqRel) == 0 { "first.jwt" } else { "one.jwt" }
+        file_proof("one.nk", jwt, nonce)?
+    }
+}
+
+priv fn renewed_session(o: Options, calls: std.sync.Atomic<u64>, forced: bool) needs { TestHost } fails { Error } {
+    provide { ExpiringSigner(calls) } {
+        with_test_driver(o) { bus =>
+            let events = bus.watch_events(EventFilter {})?
+            defer release_listener(move events)
+            let e = await_kind(events, .Disconnected, 2200)?
+            check(e.cause == .Some(.Authentication) && std.text.ascii_lower_str(e.detail).contains("authentication expired"),
+                  "expected expired JWT - ${e.detail}")?
+            if forced { bus.force_reconnect(2000)? }
+            let _ = await_kind(events, .Reconnecting, 2000)?
+            let _ = await_kind(events, .Reconnected, 2000)?
+            check(calls.load(.Acquire) >= 2, "did not refresh user JWT on reconnect")?
+            bus.flush()?
+        }?
+    }
+}
+
+// @go test/reconnect.TestAuthExpiredReconnect expiring
+// @go test/reconnect.TestAuthExpiredForceReconnect expiring
+priv fn expired_user_login() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    check(connect_failure(o)?.kind == .Authentication, "anonymous connection succeeded")?
+    let forced = port_id().contains("Force")
+    o.reconnect_wait_ms = if forced { 10000 } else { 100 }
+    o.identity = .External("rotating")
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    renewed_session(o, calls, forced)?
+}
+
+priv fn limit_recovery(events: EventListener, account: bool) needs { std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let e = await_kind(events, .Disconnected, 2000)?
+    check(e.cause == .Some(.MaxConnections) && (!account || std.text.ascii_lower_str(e.detail).contains("account")),
+          "wrong limit error - ${e.detail}")?
+    control("raise")?
+    let _ = await_kind(events, .Reconnected, 3000)?
+}
+
+priv fn hold_both(o: Options, first: SharedClient, account: bool) needs { TestHost } fails { Error } {
+    with_test_driver(o) { second =>
+        let a = first.watch_events(EventFilter { kinds: [.Disconnected, .Reconnected] })?
+        defer release_listener(move a)
+        let b = second.watch_events(EventFilter { kinds: [.Disconnected, .Reconnected] })?
+        defer release_listener(move b)
+        check(first.status() == .Connected && second.status() == .Connected, "second connection not admitted")?
+        control("lower")?
+        wait_evicted(a, b)?
+        check(first.status() != .Connected || second.status() != .Connected, "no client evicted")?
+        if a.pending() > 0 { limit_recovery(a, account)? } else { limit_recovery(b, account)? }
+        check(first.status() == .Connected && second.status() == .Connected, "did not rejoin after limit relaxed")?
+    }?
+}
+
+// @go test/reconnect.TestAlwaysReconnectOnMaxConnectionsExceededErr max-global
+// @go test/reconnect.TestAlwaysReconnectOnAccountMaxConnectionsExceededErr max-account
+priv fn reconnect_after_limits() needs { TestHost } fails { Error } {
+    let account = port_id().contains("Account")
+    let o = quick_options()?
+    o.reconnect_wait_ms = if account { 200 } else { 10 }
+    o.max_reconnect = std.u64.MAX
+    o.connect_timeout_ms = 200
+    o.name = "A"
+    if account { o.user = "user1"; o.password = "pass1" }
+    let other = o.clone()
+    other.name = "B"
+    with_test_driver(o) { bus =>
+        if account {
+            let e = connect_failure(other)?
+            check(e.kind == .MaxConnections && std.text.ascii_lower_str(e.reason).contains("account"),
+                  "account connection limit - ${e.reason}")?
+            control("raise")?
+            bus.flush()?
+        }
+        hold_both(other, bus, account)?
+    }?
+}

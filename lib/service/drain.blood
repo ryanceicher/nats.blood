@@ -1,0 +1,74 @@
+namespace nats
+
+// One shared barrier for all endpoint and control subjects. If a previous
+// wait was interrupted, its original PING remains authoritative.
+priv fn queue_group_drain(mut c: Client, group: DeliveryInbox) -> u64 fails { Error } {
+    check_open(c)?
+    if c.inbox_id != group.owner { fail invalid("service belongs to another connection") }
+    if c.status == .Draining { return queue_start_drain(mut c)? }
+    if c.drains.len() >= 65536 { fail busy() }
+    let need = false
+    let target = c.pong_received
+    for i in 0..c.subs.len() {
+        let sub = c.subs.values_view()[i]
+        if sub.group != group.sid || sub.stats.draining { continue }
+        if sub.drain_target != 0 {
+            target = std.num.max(target, sub.drain_target)
+        } else {
+            c.tx.push_str("UNSUB ${c.subs.keys_view()[i]}\r\n")
+            need = true
+        }
+    }
+    if need {
+        target = barrier(mut c, .Group(group.sid))
+        let subs = c.subs.values_view_mut()
+        for sub in mut subs {
+            if sub.group == group.sid && !sub.stats.draining { sub.drain_target = target }
+        }
+    }
+    target
+}
+
+/// Unsubscribe every route, handle accepted requests and flush responses.
+/// On handler failure the service stays draining. Retry or call stop().
+pub fn MicroService.drain(mut s: MicroService, mut c: Client) -> u64
+    needs { Network, EndpointHandler } fails { Error } {
+    if s.stopped { return 0 }
+    check_service(s, c)?
+    let group = service_anchor(s)?
+    let target = queue_group_drain(mut c, group)?
+    s.draining = true
+    wait_drain(mut c, target)?
+    let count: u64 = 0
+    let timeout = c.options.timeout_ms
+    loop {
+        let req = s.next(mut c, timeout) catch {
+            Error { kind: .NoSubscription, .. } => break,
+            e => fail e,
+        }
+        serve_request(mut s, mut c, move req)?
+        count += 1
+    }
+    s.stop(mut c)?
+    count
+}
+
+pub fn MicroService.drain_shared(mut s: MicroService, bus: SharedClient) -> u64
+    needs { std.sys.Clock, EndpointHandler, ServiceHooks } fails { Error } {
+    if s.stopped { return 0 }
+    let group = service_anchor(s)?
+    if bus.owner.load(.Acquire) != group.owner { fail invalid("service belongs to another connection") }
+    s.draining = true
+    let _ = call_driver(bus, .DrainGroup(group), bus.timeout_ms)?
+    let count: u64 = 0
+    loop {
+        let req = s.next_shared(bus, bus.timeout_ms) catch {
+            Error { kind: .NoSubscription, .. } => break,
+            e => fail e,
+        }
+        serve_request_shared(mut s, bus, move req)?
+        count += 1
+    }
+    s.stop_shared(bus)?
+    count
+}

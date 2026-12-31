@@ -1,0 +1,89 @@
+namespace nats
+
+/// Bucket names use STREAM.NAMES so a name lookup never loads stream configs.
+pub struct BucketNames {
+    priv pages: Listing<str>,
+    priv prefix: str,
+}
+
+pub fn BucketNames.next(mut list: BucketNames, mut c: Client) -> Option<str> needs { Network } fails { Error } {
+    while list.pages.next(mut c)? is .Some(stream) {
+        if stream.starts_with(list.prefix) { return .Some(bucket_name(stream, list.prefix)) }
+    }
+    .None
+}
+
+pub fn BucketNames.next_shared(mut list: BucketNames) -> Option<str> needs { Messaging } fails { Error } {
+    while list.pages.next_shared()? is .Some(stream) {
+        if stream.starts_with(list.prefix) { return .Some(bucket_name(stream, list.prefix)) }
+    }
+    .None
+}
+
+pub fn BucketNames.stop(mut list: BucketNames) { list.pages.stop() }
+pub fn BucketNames.is_closed(list: BucketNames) -> bool { list.pages.is_closed() }
+pub fn BucketNames.buffered(list: BucketNames) -> u64 { list.pages.buffered() }
+pub fn BucketNames.missing(list: BucketNames) -> u64 { list.pages.missing() }
+
+pub fn BucketNames.collect(mut list: BucketNames, mut c: Client) -> Vec<str> needs { Network } fails { Error } {
+    let out: Vec<str> = []
+    while list.next(mut c)? is .Some(name) { out.push(move name) }
+    out
+}
+
+pub fn BucketNames.collect_shared(mut list: BucketNames) -> Vec<str> needs { Messaging } fails { Error } {
+    let out: Vec<str> = []
+    while list.next_shared()? is .Some(name) { out.push(move name) }
+    out
+}
+
+/// Convert the backing stream to its Key Value or Object Store status.
+pub trait BucketStatus {
+    fn from_stream(move info: StreamInfo) -> Self;
+}
+
+impl BucketStatus for KeyValueStatus {
+    fn from_stream(move info: StreamInfo) -> Self { bucket_status(move info) }
+}
+
+impl BucketStatus for ObjectStoreStatus {
+    fn from_stream(move info: StreamInfo) -> Self { store_status(move info) }
+}
+
+/// Buffer a single server page, transferring each stream into the returned
+/// status. Subject filters alone can match unrelated streams on the account.
+pub struct Stores<T> {
+    priv pages: Listing<StreamInfo>,
+    priv prefix: str,
+}
+
+pub fn Stores.next<T: BucketStatus>(mut list: Stores<T>, mut c: Client) -> Option<T> needs { Network } fails { Error } {
+    while list.pages.next(mut c)? is .Some(info) {
+        if info.config.name.starts_with(list.prefix) { return .Some(BucketStatus.from_stream(move info)) }
+    }
+    .None
+}
+
+pub fn Stores.next_shared<T: BucketStatus>(mut list: Stores<T>) -> Option<T> needs { Messaging } fails { Error } {
+    while list.pages.next_shared()? is .Some(info) {
+        if info.config.name.starts_with(list.prefix) { return .Some(BucketStatus.from_stream(move info)) }
+    }
+    .None
+}
+
+pub fn Stores.stop<T>(mut list: Stores<T>) { list.pages.stop() }
+pub fn Stores.is_closed<T>(list: Stores<T>) -> bool { list.pages.is_closed() }
+pub fn Stores.buffered<T>(list: Stores<T>) -> u64 { list.pages.buffered() }
+pub fn Stores.missing<T>(list: Stores<T>) -> u64 { list.pages.missing() }
+
+pub fn Stores.collect<T: BucketStatus>(mut list: Stores<T>, mut c: Client) -> Vec<T> needs { Network } fails { Error } {
+    let out: Vec<T> = []
+    while list.next(mut c)? is .Some(status) { out.push(move status) }
+    out
+}
+
+pub fn Stores.collect_shared<T: BucketStatus>(mut list: Stores<T>) -> Vec<T> needs { Messaging } fails { Error } {
+    let out: Vec<T> = []
+    while list.next_shared()? is .Some(status) { out.push(move status) }
+    out
+}

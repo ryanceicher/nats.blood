@@ -1,0 +1,62 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn ws_stress_worker(o: Options, job: u64, ready: std.sync.Atomic<u64>, golden: std.bytes.Bytes,
+                         total: u64) needs { Network } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    let subject = if job % 4 < 2 { "foo" } else { "bar" }
+    if job < 4 {
+        let sub = SubscriptionOptions { subject: subject.clone(), limits: .Some(PendingLimits {
+            messages: std.u64.MAX, bytes: std.u64.MAX }) }
+        let sid = subscribe_with(mut c, sub)?
+        flush(mut c)?
+        let _ = ready.fetch_add(1, .Release)
+        let msg = Message.empty()
+        for i in 0..(total / 2) {
+            next_for_into(mut c, sid, mut msg, 15000)?
+            let data = msg.data.view_of()
+            check(data.len() >= 4, "truncated message $i")?
+            let n = std.bytes.load_u32_be(data, 0).to_u64()
+            check(n <= golden.len() && data.len() == n + 4, "invalid size $n")?
+            check(std.bytes.eq(data[4..data.len()], golden.view_range(0, n)), "corrupted message $i")?
+        }
+        check(subscription_stats(c, sid)?.dropped == 0, "dropped messages")?
+    } else {
+        let rng = std.rand.seeded(job * 333)
+        let end = deadline_ms(5000)
+        while ready.load(.Acquire) != 4 { let _ = remaining(end)?; wait_ms(1)? }
+        let buf = std.bytes.Bytes.with_capacity(golden.len() + 4)
+        for _ in 0..(total / 4) {
+            let n = rng.below(if rng.below(100) > 80 { golden.len() } else { 1024 })
+            buf.clear()
+            buf.push_u32_be(n.to_u32())
+            buf.push_bytes(golden.view_range(0, n))
+            publish(mut c, subject, buf.view_of())?
+        }
+        flush(mut c)?
+    }
+}
+
+// @go test/ws.TestWSStress ws-plain
+priv fn ws_stress() needs { TestHost } fails { Error } {
+    if std.sys.Env.var("BLOOD_CONFORMANCE_STRESS") != .Some("1") {
+        return port_skip("upstream calls SkipNow. Use --stress for the full million-message run in both modes.")?
+    }
+    let golden = ws_random_data(100000, 2931)
+    let issues = ""
+    for compression in [false, true] {
+        let ready = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move ready) }
+        let o = opts()?
+        if compression { o.servers = [setting("PORT_COMPRESSED")?] }
+        o.websocket.compression = compression
+        let jobs = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+        let results = std.tasks.par_map(jobs) { job => try ws_stress_worker(o, job, ready, golden, 1000000) }
+        let outcome = try {
+            for result in results { if result is .Err(e) { fail e.clone() } }
+        }
+        go_row(mut issues, if compression { 1 } else { 0 }, outcome)
+    }
+    check(issues.is_empty(), issues)?
+}

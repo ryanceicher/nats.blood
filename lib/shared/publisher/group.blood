@@ -1,0 +1,79 @@
+namespace nats
+
+// Only coalesce submissions already waiting. If the next message exceeds
+// the command budget, send the prefix before falling back to a single send.
+priv struct PublicationGroup {
+    messages: Vec<Message>,
+    tickets: Vec<u64>,
+    bytes: u64,
+}
+
+priv fn stage_publication(q: PublishQueue, mut window: PublishWindow, mut slots: PublicationTargets,
+                          mut group: PublicationGroup, move entry: QueuedPublication,
+                          observe: PublishResult -> ()) needs { std.sys.Clock } {
+    let reply = ""
+    let staged = try queue_publication(mut window, entry.message.subject, entry.message.data.view_of(),
+                                      entry.message.headers, entry.retry) { _, subject =>
+        reply = subject.clone()
+    }
+    match staged {
+        .Ok(ticket) => {
+            let QueuedPublication { target, message, .. } = entry
+            message.reply = reply
+            group.bytes += message_charge(message)
+            group.messages.push(move message)
+            group.tickets.push(ticket)
+            add_publication(mut slots, ticket, move target)
+        },
+        .Err(e) => failed_submission(q, move entry, e, observe),
+    }
+}
+
+priv fn submit_group(q: PublishQueue, mut window: PublishWindow, mut slots: PublicationTargets,
+                     move group: PublicationGroup, observe: PublishResult -> ()) needs { Inboxes } {
+    let PublicationGroup { tickets, messages, .. } = group
+    if tickets.is_empty() || q.abort.is_set() { return }
+    let submitted = try Inboxes.send_batch_on(window.inbox, move messages)
+    let .Err(e) = submitted else { return }
+    check_publication_error(mut slots, e)
+    for id in tickets {
+        let port = take_target(mut slots, id)
+        let .Some(target) = move port else { continue }
+        settle_ticket(mut window, id)
+        let value = deliver_result(mut window, PublishResult { ticket: id, result: .Err(e.clone()) })
+        resolve_publication(q, move target, move value) { item => observe(item) }
+    }
+}
+
+priv fn send_group(q: PublishQueue, limit: u64, mut p: SharedAsyncPublisher, mut slots: PublicationTargets,
+                   move first: QueuedPublication, observe: PublishResult -> ()) needs { std.sys.Clock, Inboxes } {
+    let count = std.num.min(128u64, q.commands.len() + 1)
+    let budget = p.window.inbox.batch_bytes.to_u64()
+    let extra = p.window.base.len() + 21
+    if count == 1 || queued_size(first.message) > limit ||
+       first.target.bytes + extra + std.mem.size_of<Message>() * count > budget {
+        send_queued(q, mut p, mut slots, move first, observe)
+        return
+    }
+    let group = PublicationGroup {
+        messages: Vec.with_capacity(count), tickets: Vec.with_capacity(count), bytes: 0,
+    }
+    group.bytes = batch_charge(group.messages)
+    stage_publication(q, mut p.window, mut slots, mut group, move first) { item => observe(item) }
+    for _ in 1..count {
+        if q.abort.is_set() || std.tasks.scope_cancelled() { break }
+        let received = q.commands.try_recv()
+        let .Ok(entry) = move received else { break }
+        if queued_size(entry.message) > limit || full(budget, group.bytes, entry.target.bytes + extra) {
+            submit_group(q, mut p.window, mut slots, move group) { item => observe(item) }
+            if slots.terminal is .Some(e) {
+                failed_submission(q, move entry, e, observe)
+                return
+            }
+            send_queued(q, mut p, mut slots, move entry, observe)
+            return
+        }
+        stage_publication(q, mut p.window, mut slots, mut group, move entry) { item => observe(item) }
+    }
+    submit_group(q, mut p.window, mut slots, move group, observe)
+}

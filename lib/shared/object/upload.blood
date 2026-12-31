@@ -1,0 +1,115 @@
+namespace nats
+
+/// Pipeline up to 16 unacknowledged chunks on this connection. Publish the
+/// metadata only after collecting a valid acknowledgment for every chunk.
+pub linear struct SharedObjectWriter {
+    priv upload: Upload,
+    priv publisher: SharedAsyncPublisher,
+    priv cleanup_error: Option<Error> = .None,
+}
+
+pub fn SharedObjectStore.begin_upload(o: SharedObjectStore, meta: ObjectMeta)
+    -> SharedObjectWriter needs { Messaging, Inboxes, ConnectionInfo, std.sys.Random } fails { Error } {
+    let upload = prepare_shared_upload(o, meta)?
+    open_shared_writer(move upload)?
+}
+
+priv fn prepare_shared_upload(o: SharedObjectStore, meta: ObjectMeta)
+    -> Upload needs { Messaging, ConnectionInfo, std.sys.Random } fails { Error } {
+    let limit = ConnectionInfo.snapshot()?.max_payload
+    new_upload(o.store, meta, limit) { shared_existing(o, meta.name)? }?
+}
+
+priv fn open_shared_writer(move upload: Upload) -> SharedObjectWriter needs { Inboxes } fails { Error } {
+    let publisher = chunk_context(upload.store).shared().publisher()?
+    SharedObjectWriter { upload, publisher }
+}
+
+pub fn SharedObjectWriter.chunk_size(w: SharedObjectWriter) -> u64 { w.upload.info.meta.options.max_chunk_size }
+pub fn SharedObjectWriter.written(w: SharedObjectWriter) -> u64 { w.upload.info.size }
+
+pub fn SharedObjectWriter.write(mut w: SharedObjectWriter, bytes: [u8])
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    shared_chunks(mut w.upload, mut w.publisher, bytes)?
+}
+
+priv fn shared_chunks(mut upload: Upload, mut publisher: SharedAsyncPublisher, bytes: [u8])
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    write_chunks(mut upload, bytes) { stream, subject, data =>
+        if publisher.pending() >= publisher.window.context.max_pending {
+            valid_chunk_ack(publisher.next_ack()?.ack()?, stream)?
+        }
+        let _ = publisher.publish(subject, data)?
+    }?
+}
+
+pub fn SharedObjectWriter.finish(mut w: SharedObjectWriter)
+    -> ObjectInfo needs { Messaging, Inboxes, std.sys.Clock } fails { Error } {
+    if w.upload.state != .Writing { fail invalid("upload already finished or aborted") }
+    errdefer abort_write(mut w.upload)
+    while w.publisher.pending() > 0 {
+        valid_chunk_ack(w.publisher.next_ack()?.ack()?, w.upload.store.stream)?
+    }
+    finish_shared_upload(mut w.upload, mut w.cleanup_error)?
+}
+
+priv fn finish_shared_upload(mut upload: Upload, mut cleanup_error: Option<Error>)
+    -> ObjectInfo needs { Messaging, std.sys.Clock } fails { Error } {
+    let info = commit_upload(mut upload) { store, manifest, revision =>
+        try shared_metadata(store, mut manifest, revision)
+    }?
+    if !upload.previous.is_empty() &&
+       (try shared_purge_chunks(upload.store, upload.previous)) is .Err(e) {
+        cleanup_error = .Some(e)
+    }
+    info
+}
+
+/// Reports cleanup separately from commit. A failed cleanup of a previous
+/// version does not undo a successful metadata write.
+pub fn release_shared_upload(move w: SharedObjectWriter) -> Option<Error>
+    needs { Messaging, Inboxes, std.sys.Clock } {
+    let SharedObjectWriter { upload, publisher, cleanup_error } = w
+    let cleanup = clean_upload(upload)
+    if cleanup {
+        while publisher.pending() > 0 {
+            if (try publisher.next_ack()) is .Err(e) { cleanup_error = .Some(e); break }
+        }
+    }
+    release_shared_publisher(move publisher)
+    if cleanup && (try shared_purge_chunks(upload.store, upload.info.nuid)) is .Err(e) {
+        return .Some(e)
+    }
+    cleanup_error
+}
+
+pub fn SharedObjectStore.put(o: SharedObjectStore, meta: ObjectMeta, data: [u8])
+    -> ObjectInfo needs { Messaging, Inboxes, ConnectionInfo, std.sys.Clock, std.sys.Random } fails { Error } {
+    let upload = prepare_shared_upload(o, meta)?
+    if single_chunk(upload, data.len()) { return put_shared_single(move upload, data)? }
+    let w = open_shared_writer(move upload)?
+    defer { let _ = release_shared_upload(move w) }
+    w.write(data)?
+    w.finish()?
+}
+
+priv fn put_shared_single(move upload: Upload, data: [u8])
+    -> ObjectInfo needs { Messaging, std.sys.Clock } fails { Error } {
+    let js = chunk_context(upload.store)
+    validate_window(js)?
+    let expiry = js.ack_timeout_ms ?? js.timeout_ms
+    errdefer {
+        if clean_upload(upload) { let _ = try shared_purge_chunks(upload.store, upload.info.nuid) }
+    }
+    write_chunks(mut upload, data) { stream, subject, bytes =>
+        let msg = Messaging.request(subject, Headers {}, bytes, expiry)?
+        valid_chunk_ack(parse_ack(msg)?, stream)?
+    }?
+    let cleanup: Option<Error> = .None
+    finish_shared_upload(mut upload, mut cleanup)?
+}
+
+pub fn SharedObjectStore.put_bytes(o: SharedObjectStore, name: str, data: [u8])
+    -> ObjectInfo needs { Messaging, Inboxes, ConnectionInfo, std.sys.Clock, std.sys.Random } fails { Error } {
+    o.put(ObjectMeta { name: name.clone() }, data)?
+}

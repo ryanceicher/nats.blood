@@ -1,0 +1,77 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_queue_pending(bus: SharedClient, ids: [u64], total: u64) needs { std.sys.Clock } fails { Error } {
+    let end = deadline_ms(2000)
+    loop {
+        let count = 0u64
+        for sid in ids {
+            let pending = bus.subscription_stats(sid)?.queued
+            check(pending != total, "all $total messages went to one member of ${ids.len()}")?
+            count += pending
+        }
+        if count == total { return }
+        if std.sys.Clock.now() >= end { fail invalid("$count of $total messages queued") }
+        wait_ms(5)?
+    }
+}
+
+priv fn legacy_join_queue(js: SharedJetStream, stream: str, cfg: ConsumerConfig, subs: std.sync.Channel<SharedPushSubscription>)
+    -> u64 needs { Messaging, Inboxes, std.sys.Random } fails { Error } {
+    let sub = js.subscribe_push(stream, cfg)?
+    legacy_keep_member(move sub, subs)?
+}
+
+priv fn legacy_keep_member(move sub: SharedPushSubscription, subs: std.sync.Channel<SharedPushSubscription>)
+    -> u64 needs { Inboxes } fails { Error } {
+    let sid = sub.sid()
+    let result = subs.try_send(move sub)
+    match move result {
+        .Ok(_) => sid,
+        .Err(.Full { item }) => { release_shared_push(move item); fail invalid("extra subscriber") },
+        .Err(.Closed { item }) => { release_shared_push(move item); fail invalid("closed member channel") },
+    }
+}
+
+priv fn legacy_queue_attempt(bus: SharedClient, js: SharedJetStream, delivery: str)
+    needs { std.sys.Clock, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let jobs = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        let cfg = ConsumerConfig {
+            filter_subject: "foo", durable_name: "bar", deliver_group: "bar", deliver_subject: delivery.clone(),
+        }
+        let _ = js.create_stream(stream_spec("TEST", "foo"))?
+        defer { let _ = try js.delete_stream("TEST") }
+        let subs = std.sync.Channel.new<SharedPushSubscription>(10)
+        defer std.sync.Channel.close_drain(move subs) { move item => release_shared_push(move item) }
+        let results = std.tasks.par_map(jobs) { _ => try legacy_join_queue(js, "TEST", cfg, subs) }
+        let ids: Vec<u64> = []
+        let first_error = ""
+        for result in results {
+            match result {
+                .Ok(sid) => ids.push(sid),
+                .Err(e) => if first_error.is_empty() { first_error = e.reason.clone() },
+            }
+        }
+        let info = js.stream_info("TEST")?
+        check(info.state.consumer_count == 1, "expected exactly one consumer")?
+        for _ in 0..1000 { let _ = js.publish("foo", "Hello")? }
+        let distribution = try legacy_queue_pending(bus, ids.view_of(), 1000)
+        check(ids.len() == jobs.len(), "only ${ids.len()} of 10 subscribers joined - $first_error")?
+        joined(move distribution)?
+    }
+}
+
+// @go test/js.TestJetStreamConcurrentQueueDurablePushConsumers js
+priv fn legacy_shared_queue() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let js = JetStream { timeout_ms: 10000 }.shared()
+        // Go supplies only the group. On a mismatch, report whether a
+        // prearranged delivery subject fixes the distribution as a control.
+        if (try legacy_queue_attempt(bus, js, "")) is .Err(err) {
+            let fixed = try legacy_queue_attempt(bus, js, "_INBOX.queue")
+            let control = if fixed.is_ok() { "passed" } else { "failed" }
+            fail invalid("${err.reason}. With a shared delivery subject the control $control")
+        }
+    }?
+}

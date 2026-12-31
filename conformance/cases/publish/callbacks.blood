@@ -1,0 +1,153 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv struct AckObservation {
+    ticket: u64,
+    value: Result<PubAck, Error>,
+    original: Option<Message>,
+    pending: u64,
+    finished: bool,
+}
+
+priv fn log_ack(q: PublishQueue, log: std.sync.Mutex<Vec<AckObservation>>, ack: PublishResult) {
+    log.with { mut rows =>
+        rows.push(AckObservation {
+            ticket: ack.ticket, value: ack.result.clone(), original: ack.message(), pending: q.pending(), finished: q.finished(),
+        })
+    }
+}
+
+priv fn record_acks(bus: SharedClient, q: PublishQueue, log: std.sync.Mutex<Vec<AckObservation>>)
+    needs { std.sys.Clock } fails { Error } {
+    q.run_with(bus) { ack => log_ack(q, log, ack) }?
+}
+
+priv fn with_observer(bus: SharedClient, q: PublishQueue, disconnected: bool,
+                      exercise: () -> Result<(), Error>) -> Vec<AckObservation>
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let log = std.sync.Mutex.new(Vec.new<AckObservation>())
+    errdefer { let _ = std.sync.Mutex.into_inner(move log) }
+    scope {
+        let worker = fork { record_acks(bus, q, log)? }
+        let attempt = exercise()
+        if attempt.is_err() { q.stop() } else { q.close() }
+        let outcome = std.tasks.Task.join(move worker)
+        joined(move attempt)?
+        if disconnected { want_error(outcome, .Disconnected)? } else { joined(move outcome)? }
+    }
+    check(q.finished() && q.pending() == 0, "publisher remained active")?
+    std.sync.Mutex.into_inner(move log)
+}
+
+priv fn interrupt_observer(bus: SharedClient) needs { TestHost } fails { Error } {
+    let sid = bus.subscribe("events")?
+    bus.flush()?
+    let q = JetStream { ack_timeout_ms: .Some(0), retain_published: true }.publish_queue()?
+    defer release_publish_queue(move q)
+    let pending = q.publish("events", "pending")?
+    defer release_pub_ack(move pending)
+    let log = with_observer(bus, q, true) { try {
+        let _ = bus.next_for(sid, 2000)?
+        check(!q.finished() && !pending.ready(), "completion before disconnect")?
+        bus.force_reconnect(2000)?
+        want_error(try q.drain(2000), .Disconnected)?
+    } }?
+    check(log.len() == 1 && log[0].ticket == pending.ticket, "missing disconnect callback")?
+    let .Some(msg) = log[0].original else { fail invalid("original publication missing") }
+    check(msg.subject == "events" && msg.text()? == "pending", "wrong original message")?
+    want_error(log[0].value, .Disconnected)?
+    check(log[0].pending == 0 && !log[0].finished, "pending and completion order in callback")?
+    want_error(try pending.wait_ack(1000), .Disconnected)?
+}
+
+// @go jetstream/jetstream.TestJetStreamReconnectErrorCallback core
+// @go js.TestJetStreamReconnectErrorCallback core
+priv fn js_publisher_disconnect_callback() needs { TestHost } fails { Error } {
+    with_shared(quick_options()?, SharedOptions {}) { bus => interrupt_observer(bus)? }?
+}
+
+priv fn late_watch(bus: SharedClient, old: PublishQueue) needs { std.sys.Clock } fails { Error } {
+    let .Some(watch) = old.watch else { fail invalid("publisher missing connection watcher") }
+    check(watch.events.next(1000)?.is_none(), "old watcher did not exit after publisher cleanup")?
+    old.run(bus)?
+}
+
+priv fn watch_count(bus: SharedClient) -> u64 {
+    bus.listeners.state.with_mutex { mut set => set.items.len() }
+}
+
+priv fn stop_before_running(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } fails { Error } {
+    for reuse in [false, true] {
+        let before = watch_count(bus)
+        let context = JetStream {}
+        let old = bus.publish_queue(context)?
+        defer release_publish_queue(move old)
+        check(watch_count(bus) == before + 1, "connection watcher not registered")?
+        old.stop()
+        check(watch_count(bus) == before, "stop did not detach old connection watcher")?
+        let current = if reuse { bus.publish_queue(context)? } else { context.publish_queue()? }
+        defer release_publish_queue(move current)
+        if reuse {
+            let f = current.publish("again", "alive")?
+            release_pub_ack(move f)
+        }
+        scope {
+            let task = fork { late_watch(bus, old)? }
+            let done = try old.drain(1000)
+            let result = std.tasks.Task.join(move task)
+            joined(move done)?
+            joined(move result)?
+        }
+        check(old.finished() && !current.finished() && current.pending() == (if reuse { 1 } else { 0 }),
+              "old publisher leaked work into the next one")?
+        if reuse {
+            check(watch_count(bus) == before + 1, "cleanup removed the replacement watcher")?
+            bus.force_reconnect(2000)?
+            want_error(try current.run(bus), .Disconnected)?
+            check(watch_count(bus) == before && current.finished() && current.pending() == 0,
+                  "replacement watcher failed to clear pending results")?
+        }
+        row_ok(if reuse { 1 } else { 0 })
+    }
+}
+
+// @go jetstream/jetstream.TestJetStreamReconnectWatcherCleanup core
+// @go js.TestJetStreamReconnectWatcherCleanup core
+priv fn js_publisher_stop_race() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => stop_before_running(bus)? }?
+}
+
+priv fn test_async_callbacks(bus: SharedClient, timeout: bool, skip_ok: bool) needs { TestHost } fails { Error } {
+    let js = JetStream { ack_timeout_ms: .Some(if timeout { 50u64 } else { 5000u64 }) }
+    provide { Messaging.Shared(bus) } {
+        let _ = js.shared().create_stream(StreamConfig { name: "foo", subjects: ["FOO.*"], no_ack: timeout })?
+    }
+    let q = js.publish_queue()?
+    defer release_publish_queue(move q)
+    let f = q.publish("FOO.A", if timeout && !skip_ok { "hello" } else { "flightless, not fightless" })?
+    defer release_pub_ack(move f)
+    let log = with_observer(bus, q, false) { try {
+        if timeout { want_error(try f.wait_ack(1000), .Timeout)? } else {
+            check(f.wait_ack(1000)?.stream == "foo", "missing future ack")?
+        }
+        check(f.finished() && q.pending() == 0, "future timed out or pending count did not clear")?
+        q.drain(100)?
+    } }?
+    if skip_ok { wait_ms(100)? }
+    check(log.len() == 1 && log[0].ticket == f.ticket, "expected one callback")?
+    if timeout { want_error(log[0].value, .Timeout)? } else {
+        let .Ok(ack) = log[0].value else { fail invalid("callback received publish error") }
+        check(ack.stream == "foo" && ack.seq == 1, "wrong callback acknowledgment")?
+    }
+}
+
+// @go jetstream/test/publish.TestPublishAsyncAckHandler js
+// @go jetstream/test/publish.TestPublishAsyncAckHandlerSkippedOnTimeout js
+// @go jetstream/test/publish.TestPublishAsyncAckTimeout js
+// @go test/js.TestPublishAsyncAckTimeout js
+priv fn js_check_async_ack() needs { TestHost } fails { Error } {
+    let id = port_id()
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        test_async_callbacks(bus, id.ends_with("Timeout"), id.ends_with("SkippedOnTimeout"))?
+    }?
+}

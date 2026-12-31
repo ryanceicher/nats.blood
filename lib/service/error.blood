@@ -1,0 +1,35 @@
+namespace nats
+
+/// Connection failure associated with a service route. A remote error
+/// reply uses ServiceError instead. Preserve the typed cause for callers
+/// that need the subscription ID or the server's status codes.
+pub struct ServiceFailure {
+    subject: str,
+    description: str,
+    cause: Option<Error> = .None,
+}
+
+pub fn ServiceFailure.from_error(subject: str, e: Error) -> ServiceFailure {
+    ServiceFailure { subject: subject.clone(), description: e.reason.clone(), cause: .Some(e.clone()) }
+}
+
+pub fn ServiceFailure.message(f: ServiceFailure) -> str {
+    "${std.json.encode(f.subject)}: ${f.description}"
+}
+
+pub fn ServiceFailure.matches(f: ServiceFailure, other: ServiceFailure) -> bool {
+    f.subject == other.subject && f.description == other.description
+}
+
+pub fn ServiceFailure.caused_by(f: ServiceFailure, e: Error) -> bool {
+    let .Some(cause) = f.cause else { return false }
+    cause.kind == e.kind && cause.code == e.code && cause.err_code == e.err_code &&
+        cause.reason == e.reason && cause.sid == e.sid
+}
+
+priv fn service_error_text(subject: str, e: Error) -> str {
+    if e.kind == .SlowConsumer { return e.reason.clone() }
+    let detail = ServiceFailure.from_error(subject, e)
+    detail.description = "service error: ${e.reason}"
+    detail.message()
+}

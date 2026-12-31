@@ -1,0 +1,434 @@
+namespace nats
+
+@derive(Copy)
+pub struct PendingLimits {
+    messages: u64 = 500000,
+    bytes: u64 = 67108864,
+}
+
+/// Translate signed NATS pending limits. A negative dimension is
+/// unlimited and zero is an error in this form. The unsigned record
+/// represents an unlimited dimension with zero.
+pub fn PendingLimits.from_signed(messages: i64, bytes: i64) -> PendingLimits fails { Error } {
+    if messages == 0 || bytes == 0 { fail invalid("pending limits cannot be zero") }
+    PendingLimits {
+        messages: if messages < 0 { 0 } else { messages.to_u64() },
+        bytes: if bytes < 0 { 0 } else { bytes.to_u64() },
+    }
+}
+
+pub struct SubscriptionStats {
+    delivered: u64 = 0,
+    received: u64 = 0,
+    dropped: u64 = 0,
+    queued: u64 = 0,
+    /// Messages with no status code or a nonempty payload. This excludes
+    /// JetStream heartbeat and flow-control frames in the same inbox.
+    queued_data: u64 = 0,
+    queued_data_bytes: u64 = 0,
+    bytes: u64 = 0,
+    /// Contribution to the connection's pending_memory estimate.
+    pending_memory: u64 = 0,
+    max_queued: u64 = 0,
+    max_bytes: u64 = 0,
+    auto_limit: u64 = 0,
+    denied: bool = false,
+    channel: bool = false,
+    listening: bool = false,
+    draining: bool = false,
+    limits: PendingLimits = PendingLimits {},
+}
+
+priv struct Pending {
+    order: u64,
+    charge: u64,
+    message: Message,
+}
+
+priv struct Subscription {
+    subject: str,
+    queue: str,
+    stats: SubscriptionStats,
+    pending: std.VecDeque<Pending>,
+    slow: bool = false,
+    memory_limited: bool = false,
+    internal: bool = false,
+    multiplexed: bool = false,
+    persistent: bool = false,
+    push: bool = false,
+    consumer_deleted: bool = false,
+    rendezvous: bool = false,
+    receiving: bool = false,
+    pulse: bool = false,
+    last_consumer: u64 = 0,
+    previous: u64 = 0,
+    group: u64 = 0,
+    reported_drops: u64 = 0,
+    observed_slow: bool = false,
+    active_callback: bool = false,
+    callback_bytes: u64 = 0,
+    output: u64 = 0,
+    drain_target: u64 = 0,
+}
+
+priv fn no_subscription() -> Error {
+    Error { kind: .NoSubscription, reason: "subscription is not active" }
+}
+
+priv fn subscription_index(c: Client, sid: u64) -> u64 fails { Error } {
+    c.subs.index_of(sid) catch { _ => fail no_subscription() }
+}
+
+pub fn subscription_stats(c: Client, sid: u64) -> SubscriptionStats fails { Error } {
+    let .Some(sub) = c.subs.get_view(sid) else { fail no_subscription() }
+    sub.stats.clone()
+}
+
+/// Pending counters are local to a client-owned delivery queue.
+/// For user channels use subscription_stats to see delivery and drops.
+pub fn pending_stats(c: Client, sid: u64) -> SubscriptionStats fails { Error } {
+    let stats = subscription_stats(c, sid)?
+    if stats.channel { fail invalid("pending counters belong to the receiver") }
+    stats
+}
+
+pub fn is_subscribed(c: Client, sid: u64) -> bool { c.subs.contains(sid) }
+
+pub fn set_pending_limits(mut c: Client, sid: u64, limits: PendingLimits) fails { Error } {
+    let i = subscription_index(c, sid)?
+    if c.subs.values_view()[i].output != 0 { fail invalid("channel capacity is set by its receiver") }
+    let values = c.subs.values_view_mut()
+    values[i].stats.limits = limits
+}
+
+pub fn clear_max_pending(mut c: Client, sid: u64) fails { Error } {
+    let i = subscription_index(c, sid)?
+    let values = c.subs.values_view_mut()
+    if values[i].output != 0 { fail invalid("pending counters belong to the receiver") }
+    values[i].stats.max_queued = 0
+    values[i].stats.max_bytes = 0
+}
+
+priv fn sub_command(mut tx: std.bytes.Bytes, subject: str, queue: str, sid: u64) {
+    if queue.is_empty() { tx.push_str("SUB $subject $sid\r\n") }
+    else { tx.push_str("SUB $subject $queue $sid\r\n") }
+}
+
+priv fn track_subscription(mut c: Client, subject: str, queue: str, limit: u64, mux: bool) -> u64 {
+    c.sid += 1
+    let sid = c.sid
+    let limits = PendingLimits { messages: c.options.pending_messages, bytes: c.options.pending_bytes }
+    c.subs.insert(sid, Subscription {
+        internal: mux, multiplexed: mux,
+        subject: subject.clone(), queue: queue.clone(), pending: std.VecDeque.new(),
+        stats: SubscriptionStats { limits, auto_limit: limit },
+    })
+    sid
+}
+
+priv fn start_subscription(mut c: Client, subject: str, queue: str, limit: u64) -> u64 fails { Error } {
+    if c.status != .Disconnected || c.options.max_reconnect == 0 { check_open(c)? }
+    if c.status == .Draining { fail Error { kind: .Closed, reason: "connection is draining" } }
+    validate_subject(subject, true)?
+    if !queue.is_empty() {
+        if queue.len() > 1024 { fail invalid("queue name too long") }
+        let queue_bytes: [u8] = queue
+        for b in queue_bytes {
+            if b <= 32 || b == 127 { fail invalid("invalid queue name") }
+        }
+    }
+    let sid = track_subscription(mut c, subject, queue, limit, false)
+    // Offline subscriptions are serialized once when the transport resumes.
+    if c.status == .Disconnected { return sid }
+    sub_command(mut c.tx, subject, queue, sid)
+    if limit > 0 { c.tx.push_str("UNSUB $sid $limit\r\n") }
+    sid
+}
+
+pub fn subscribe(mut c: Client, subject: str) -> u64 needs { Network } fails { Error } {
+    queue_subscribe(mut c, subject, "")?
+}
+
+pub fn queue_subscribe(mut c: Client, subject: str, queue: str) -> u64 needs { Network } fails { Error } {
+    let sid = start_subscription(mut c, subject, queue, 0)?
+    errdefer forget(mut c, sid)
+    send_pending(mut c)?
+    event(mut c, Event { kind: .SubscriptionActive, sid })
+    sid
+}
+
+priv fn forget(mut c: Client, sid: u64) {
+    if c.subs.remove(sid) is .Some(sub) {
+        if sub.internal && !c.consumer_routes.is_empty() { let _ = c.consumer_routes.remove(sid) }
+        if sub.output != 0 { detach_channel(mut c, sub.output) }
+        if sub.group == sid { unregister_service(c.listeners, sid) }
+        release_pending(mut c.stats, sub.stats)
+        if !sub.internal { event(mut c, Event { kind: .SubscriptionClosed, sid }) }
+    }
+}
+
+pub fn unsubscribe(mut c: Client, sid: u64) needs { Network } fails { Error } {
+    let .Some(sub) = c.subs.get_view(sid) else { fail no_subscription() }
+    if c.status == .Draining { fail Error { kind: .Closed, reason: "connection is draining" } }
+    let mux = sub.multiplexed
+    forget(mut c, sid)
+    if mux || c.status == .Disconnected { return }
+    check_open(c)?
+    c.tx.push_str("UNSUB $sid\r\n")
+    send_pending(mut c)?
+}
+
+/// Stop after a total number of deliveries, including messages already seen.
+pub fn auto_unsubscribe(mut c: Client, sid: u64, max: u64) needs { Network } fails { Error } {
+    if c.status != .Disconnected { check_open(c)? }
+    let i = subscription_index(c, sid)?
+    if c.subs.values_view()[i].multiplexed { fail invalid("request limit is fixed") }
+    let received = c.subs.values_view()[i].stats.received
+    if max <= received {
+        unsubscribe(mut c, sid)?
+        return
+    }
+    let values = c.subs.values_view_mut()
+    values[i].stats.auto_limit = max
+    if c.status == .Disconnected { return }
+    let server_limit = max - values[i].previous
+    c.tx.push_str("UNSUB $sid $server_limit\r\n")
+    send_pending(mut c)?
+}
+
+priv fn finished(s: SubscriptionStats) -> bool {
+    s.queued == 0 && (s.draining || (s.auto_limit > 0 && s.received >= s.auto_limit))
+}
+
+priv fn queued_size(m: Message) -> u64 { m.data.len() + m.header_bytes.to_u64() }
+
+// VecDeque retains both internal buffers after a burst. Keep small
+// queues warm. Shrink a large one only after at least 31/32 of its peak
+// capacity is idle, so a busy subscriber won't copy its backlog repeatedly.
+priv fn trim_pending(mut queue: std.VecDeque<Pending>) {
+    let cap = queue.capacity()
+    if cap <= 64 { return }
+    if !queue.is_empty() && (cap < 512 || queue.len() > cap / 32) { return }
+    let compact = std.VecDeque.new<Pending>()
+    while queue.pop_front() is .Some(item) { compact.push_back(move item) }
+    queue = move compact
+}
+
+priv fn take_pending(mut sub: Subscription, mut stats: Stats) -> Option<Message> {
+    let .Some(item) = sub.pending.pop_front() else { return .None }
+    trim_pending(mut sub.pending)
+    let size = queued_size(item.message)
+    sub.stats.delivered += 1
+    sub.stats.queued -= 1
+    if is_delivery_data(item.message) {
+        sub.stats.queued_data -= 1
+        sub.stats.queued_data_bytes -= size
+    }
+    sub.stats.bytes -= size
+    sub.stats.pending_memory -= item.charge
+    stats.pending_memory -= item.charge
+    stats.pending_msgs -= 1
+    stats.pending_bytes -= size
+    // A burst of drops on a service queue is a single incident until
+    // the worker catches up. A partially drained queue can fill again
+    // while the handler is still busy with that same burst.
+    if sub.group == 0 || sub.stats.queued == 0 { sub.slow = false }
+    .Some(item.message)
+}
+
+priv fn pending_limit_reason(sub: Subscription) -> str {
+    if sub.memory_limited { "connection pending memory limit exceeded" }
+    else { "subscription pending limit exceeded" }
+}
+
+// Report a burst of drops once before returning the retained messages.
+// Drains and callback consumers already have a separate event path.
+priv fn unreported_drop(c: Client, sid: u64) -> Option<Error> {
+    if c.stats.dropped == 0 || sid == 0 { return .None }
+    let .Some(sub) = c.subs.get_view(sid) else { return .None }
+    if sub.internal || sub.output != 0 || sub.stats.listening ||
+       sub.stats.draining || !sub.slow || sub.reported_drops == sub.stats.dropped { return .None }
+    .Some(Error { kind: .SlowConsumer, sid, reason: pending_limit_reason(sub) })
+}
+
+priv fn mark_drop_reported(mut c: Client, sid: u64) {
+    let .Ok(i) = try c.subs.index_of(sid) else { return }
+    let subs = c.subs.values_view_mut()
+    subs[i].reported_drops = subs[i].stats.dropped
+}
+
+priv fn can_wait(c: Client, sid: u64) -> bool {
+    if sid != 0 {
+        let .Some(sub) = c.subs.get_view(sid) else { return false }
+        return sub.output == 0
+    }
+    for sub in c.subs.values_view() { if !sub.internal && sub.output == 0 && !sub.stats.listening { return true } }
+    false
+}
+
+priv fn pending_index(c: Client, wanted: u64) -> Option<u64> {
+    if c.stats.pending_msgs == 0 { return .None }
+    if wanted != 0 {
+        let .Ok(i) = try c.subs.index_of(wanted) else { return .None }
+        if c.subs.values_view()[i].stats.queued == 0 { return .None }
+        return .Some(i)
+    }
+    // Global next() preserves arrival order even if selective reads have
+    // temporarily queued messages under several different subscriptions.
+    let first: u64 = std.u64.MAX
+    let index: Option<u64> = .None
+    let values = c.subs.values_view()
+    for i in 0..values.len() {
+        if !values[i].internal && !values[i].stats.listening && values[i].pending.front() is .Some(head) && head.order < first {
+            first = head.order
+            index = .Some(i)
+        }
+    }
+    index
+}
+
+priv fn take_queued(mut c: Client, wanted: u64) -> Option<Message> {
+    let .Some(i) = pending_index(c, wanted) else { return .None }
+    take_queued_at(mut c, i)
+}
+
+priv fn take_queued_at(mut c: Client, i: u64) -> Option<Message> {
+    let values = c.subs.values_view_mut()
+    let notify = values[i].slow && !values[i].internal && !values[i].stats.draining
+    let result = take_pending(mut values[i], mut c.stats)
+    if finished(c.subs.values_view()[i].stats) {
+        let sid = c.subs.keys_view()[i]
+        forget(mut c, sid)
+    } else if notify {
+        event(mut c, Event { kind: .SubscriptionActive, sid: c.subs.keys_view()[i] })
+    }
+    result
+}
+
+priv fn full(limit: u64, used: u64, extra: u64) -> bool {
+    limit != 0 && (used > limit || extra > limit - used)
+}
+
+@derive(Copy)
+priv enum QueueResult { Pending, Full { memory: bool } }
+
+// Take ownership only if the message fits. A driver can still offer a
+// rejected message to a waiting reader before we count it as dropped.
+priv fn try_queue(mut sub: Subscription, mut stats: Stats, mut m: Message, memory_limit: u64) -> QueueResult {
+    let size = queued_size(m)
+    let limits = sub.stats.limits
+    // Include a shared callback until its next receive or release. Keep
+    // queued and bytes themselves as exact counts of retained entries.
+    let occupied = sub.stats.queued + (if sub.active_callback { 1u64 } else { 0u64 })
+    let used = sub.stats.bytes + sub.callback_bytes
+    sub.stats.max_queued = std.num.max(sub.stats.max_queued, occupied + 1)
+    sub.stats.max_bytes = std.num.max(sub.stats.max_bytes, used + size)
+    let sid_full = full(limits.messages, occupied, 1) || full(limits.bytes, used, size)
+    let charge = if sid_full { 0u64 } else { delivery_charge(m) }
+    if sid_full || full(memory_limit, stats.pending_memory, charge) { return .Full { memory: !sid_full } }
+    stats.pending_msgs += 1
+    stats.pending_bytes += size
+    stats.pending_memory += charge
+    stats.peak_pending_memory = std.num.max(stats.peak_pending_memory, stats.pending_memory)
+    sub.stats.pending_memory += charge
+    sub.stats.queued += 1
+    if is_delivery_data(m) {
+        sub.stats.queued_data += 1
+        sub.stats.queued_data_bytes += size
+    }
+    sub.stats.bytes += size
+    let queued = std.mem.replace(mut m, Message.empty())
+    sub.pending.push_back(Pending { order: stats.in_msgs, charge, message: queued })
+    .Pending
+}
+
+priv fn record_drop(mut sub: Subscription, mut stats: Stats, memory: bool) -> bool {
+    if memory { stats.memory_drops += 1 }
+    if !sub.slow { sub.memory_limited = memory }
+    sub.stats.dropped += 1
+    stats.dropped += 1
+    let notify = !sub.slow
+    if sub.slow && sub.observed_slow { sub.reported_drops = sub.stats.dropped }
+    sub.slow = true
+    notify
+}
+
+priv fn slow_event(mut c: Client, sid: u64, reason: str) {
+    let e = Error { kind: .SlowConsumer, reason: reason.clone(), sid }
+    event(mut c, error_event(.SlowConsumer, e))
+    c.last_error = .Some(e)
+}
+
+priv fn route(mut c: Client, mut m: Message, wanted: u64) -> bool {
+    route_or_offer(mut c, mut m, wanted) { mut _, _ => false }
+}
+
+@inline
+priv fn route_or_offer(mut c: Client, mut m: Message, wanted: u64, offer: (mut Message, bool) -> bool) -> bool {
+    // In-flight messages for an unsubscribed SID are legal.
+    let i = if c.mux_sid != 0 && m.sid == c.mux_sid {
+        let .Some(index) = mux_index(c, m.subject, wanted) else { return false }
+        m.sid = c.subs.keys_view()[index]
+        index
+    } else if c.subs.len() == 1 {
+        if c.subs.keys_view()[0] != m.sid { return false }
+        0u64
+    } else {
+        let .Ok(index) = try c.subs.index_of(m.sid) else { return false }
+        index
+    }
+    let sid = m.sid
+    if m.headers.status == 100 && m.data.is_empty() && c.subs.values_view()[i].push {
+        if route_push_control(mut c, i, mut m) { return false }
+    }
+    let values = c.subs.values_view_mut()
+    values[i].stats.received += 1
+    let slot = values[i].output
+    if slot != 0 {
+        route_channel(mut c, i, sid, slot, std.mem.replace(mut m, Message.empty()))
+        return false
+    }
+    let direct = (wanted == 0 && !values[i].internal && !values[i].stats.listening) || wanted == sid
+    let delivered = direct
+    let notify = false
+    if !direct && try_queue(mut values[i], mut c.stats, mut m, c.options.max_pending_memory) is .Full { memory } {
+        // Never bypass earlier deliveries or a callback's own flow control.
+        delivered = values[i].stats.queued == 0 && !values[i].stats.listening && offer(mut m, values[i].internal)
+        if !delivered {
+            m = Message.empty()
+            notify = record_drop(mut values[i], mut c.stats, memory)
+        }
+    }
+    if delivered {
+        values[i].stats.delivered += 1
+        if values[i].slow {
+            values[i].slow = false
+            if !values[i].internal { event(mut c, Event { kind: .SubscriptionActive, sid }) }
+        }
+    } else if notify {
+        let group = values[i].group
+        let reason = pending_limit_reason(values[i])
+        if group != 0 && dispatch_service_overflow(c.listeners, group, sid, reason) {
+            values[i].reported_drops = values[i].stats.dropped
+            values[i].observed_slow = true
+            let e = Error { kind: .SlowConsumer, reason, sid }
+            remember_event(mut c, error_event(.SlowConsumer, e))
+            c.last_error = .Some(e)
+        } else {
+            values[i].observed_slow = false
+            slow_event(mut c, sid, reason)
+        }
+    }
+    if finished(c.subs.values_view()[i].stats) { forget(mut c, sid) }
+    direct
+}
+
+priv fn persistent_sub(mut c: Client, subject: str, queue: str) -> u64 fails { Error } {
+    let sid = start_subscription(mut c, subject, queue, 0)?
+    let i = subscription_index(c, sid)?
+    let subs = c.subs.values_view_mut()
+    subs[i].internal = true
+    subs[i].persistent = true
+    sid
+}
+

@@ -1,0 +1,83 @@
+namespace verify
+
+priv fn receipt_options() -> nats.JetStream {
+    nats.JetStream { retain_published: true, max_pending: 6, max_retry_bytes: 128,
+        publish_retries: 0, timeout_ms: 250 }
+}
+
+priv fn read_receipt(move result: nats.PublishResult, payload: str, rejected: bool) fails { nats.Error } {
+    let .Some(m) = result.take_message() else { fail invalid("no retained message") }
+    expect(result.take_message().is_none(), "message returned twice")?
+    expect(m.subject == "receipt" && m.text()? == payload, "wrong message for publication")?
+    if rejected {
+        expect(m.headers.get("Nats-Expected-Last-Sequence") == "0", "original headers lost")?
+        expect(result.result is .Err(nats.Error { kind: .Conflict, .. }), "missing rejection")?
+    } else {
+        expect(result.ack()?.stream == "RECEIPTS", "ack mismatch")?
+    }
+}
+
+priv fn receipt_stream() -> nats.StreamConfig {
+    nats.StreamConfig { name: "RECEIPTS", subjects: ["receipt"], storage: .Memory }
+}
+
+priv fn receipt_checks(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let js = receipt_options()
+    let _ = js.create_stream(mut c, receipt_stream())?
+    let p = js.publisher(mut c)?
+    defer nats.release_publisher(mut c, move p)
+    let first = p.publish(mut c, "receipt", "received")?
+    let opts = nats.PublishOptions { expected_last_seq: .Some(0) }
+    let second = p.publish_with(mut c, "receipt", "rejected", opts)?
+    read_receipt(p.wait_result(mut c, second)?, "rejected", true)?
+    expect(p.pending() == 1 && p.retained_bytes() == 15, "released out-of-order payload too early")?
+    let overflow = try p.publish(mut c, "receipt", std.bytes.Bytes.zeroed(110).view_of())
+    expect(overflow is .Err(nats.Error { kind: .SlowConsumer, .. }), "missing receipt byte limit")?
+    read_receipt(p.wait_result(mut c, first)?, "received", false)?
+    expect(p.retained_bytes() == 0, "receipt byte leak")?
+    let sid = nats.subscribe(mut c, "silent")?
+    let _ = p.publish(mut c, "silent", "expired")?
+    let expired = p.next_ack(mut c)?
+    expect(expired.result is .Err(nats.Error { kind: .Timeout, .. }), "missing expired result")?
+    let .Some(m) = expired.take_message() else { fail invalid("no expired publication") }
+    expect(m.text()? == "expired", "expired publication payload")?
+    let _ = p.publish(mut c, "silent", "cancelled")?
+    let cancelled = p.cancel_pending()
+    expect(cancelled.len() == 1 && p.retained_bytes() == 0, "cancel accounting")?
+    let .Some(original) = cancelled[0].take_message() else { fail invalid("no cancelled publication") }
+    expect(original.text()? == "cancelled", "wrong cancelled payload")?
+    let known = p.publish(mut c, "receipt", "known")?
+    let marker = p.publish(mut c, "receipt", "mark")?
+    expect(p.wait_ack(mut c, marker)?.seq == 3 && p.outstanding() == 0, "missing stored receipt")?
+    let unresolved = p.publish(mut c, "silent", "ambiguous")?
+    let reserved = p.retained_bytes()
+    nats.force_reconnect(mut c, 2000)?
+    expect((try p.complete(mut c)) is .Err(nats.Error { kind: .Disconnected, .. }), "stale reply stream")?
+    expect(p.pending() == 2 && p.retained_bytes() == reserved, "partial completion lost a receipt")?
+    read_receipt(p.wait_result(mut c, known)?, "known", false)?
+    let remaining = p.cancel_pending()
+    expect(remaining.len() == 1 && remaining[0].ticket == unresolved, "wrong abandoned ticket")?
+    let .Some(last) = remaining[0].take_message() else { fail invalid("missing ambiguous payload") }
+    expect(last.text()? == "ambiguous" && p.retained_bytes() == 0, "wrong restored payload")?
+    nats.unsubscribe(mut c, sid)?
+}
+
+priv fn shared_receipt_checks(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = receipt_options().shared()
+        let _ = js.create_stream(receipt_stream())?
+        let p = js.publisher()?
+        defer nats.release_shared_publisher(move p)
+        let _ = p.publish("receipt", "first")?
+        let bad = p.publish_with("receipt", "rejected", nats.PublishOptions { expected_last_seq: .Some(0) })?
+        read_receipt(p.wait_result(bad)?, "rejected", true)?
+        let _ = p.publish("receipt", "third")?
+        let total: u64 = 0
+        p.complete_with() { move r =>
+            let payload = if r.ticket == 1 { "first" } else { "third" }
+            read_receipt(move r, payload, false)?
+            total += 1
+        }?
+        expect(total == 2 && p.retained_bytes() == 0, "missing shared callbacks")?
+    }
+}

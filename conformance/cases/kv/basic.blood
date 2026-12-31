@@ -1,0 +1,134 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn test_bucket(mut c: Client, name: str, history: u64) -> KeyValue needs { Network } fails { Error } {
+    let js = JetStream {}
+    js.create_key_value(mut c, KeyValueConfig { bucket: name.clone(), history })?
+}
+
+// @go jetstream/test/kv.TestKeyValueBasics js
+// @go test/kv.TestKeyValueBasics js
+priv fn bucket_basics() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let modern = !legacy_test()
+    let js = JetStream { timeout_ms: if modern { 5000 } else { 10000 } }
+    let cfg = KeyValueConfig { bucket: "TEST", history: 5, ttl: 3600000000000 }
+    if modern {
+        cfg.metadata.insert("foo", "bar")
+        cfg.limit_marker_ttl = 60000000000
+    }
+    let kv = js.create_key_value(mut c, cfg)?
+    check(kv.bucket == "TEST", "bucket name")?
+    check(kv.put(mut c, "name", "derek")? == 1, "initial revision")?
+    if modern { want_error(try kv.put(mut c, ".invalid", "value"), .Invalid)? }
+    let first = kv.get(mut c, "name")?
+    check(first.revision == 1 && first.text()? == "derek", "initial value")?
+    if modern { want_error(try kv.get(mut c, ".invalid"), .Invalid)? }
+    let _ = kv.delete(mut c, "name")?
+    expect_missing(try kv.get(mut c, "name"))?
+    check(kv.create(mut c, "name", "derek")? == 3, "recreation after delete")?
+    want_error(try kv.delete_with(mut c, "name", DeleteOptions { revision: .Some(4) }), .Conflict)?
+    let _ = kv.delete_with(mut c, "name", DeleteOptions { revision: .Some(3) })?
+    if modern { want_error(try kv.delete(mut c, ".invalid"), .Invalid)? }
+    let rev = kv.update(mut c, "name", "rip", 4)?
+    want_error(try kv.update(mut c, "name", "ik", 3), .Conflict)?
+    let _ = kv.update(mut c, "name", "ik", rev)?
+    let age = kv.create(mut c, "age", "22")?
+    let _ = kv.update(mut c, "age", "33", age)?
+    let stats = kv.status(mut c)?
+    check(stats.bucket == "TEST" && stats.history == 5 && stats.ttl == cfg.ttl && stats.values == 7,
+          "bucket status")?
+    check(stats.info.config.name == "KV_TEST", "JetStream backing stream")?
+    if modern { check(stats.config().metadata.get_view("foo") == .Some("bar"), "bucket metadata")? }
+}
+
+// @go jetstream/test/kv.TestKeyValueTTL js
+priv fn bucket_ttl() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let kv = js.create_key_value(mut c, KeyValueConfig {
+        bucket: "TEST", history: 5, ttl: 100000000, limit_marker_ttl: 1000000000,
+    })?
+    let _ = kv.put(mut c, "name", "pp")?
+    let w = kv.watch_all(mut c, WatchOptions { updates_only: true })?
+    defer release_watcher(mut c, move w)
+    wait_ms(500)?
+    expect_missing(try kv.get(mut c, "name"))?
+    let .Entry(entry) = w.next(mut c, 2000)? else { fail invalid("missing TTL marker") }
+    check(entry.operation == .Purge && entry.key == "name", "purge notification")?
+}
+
+// @go jetstream/test/kv.TestCreateKeyValue js
+priv fn bucket_create_only() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let cfg = KeyValueConfig { bucket: "TEST.", description: "Test KV" }
+    want_error(try js.create_key_value(mut c, cfg), .Invalid)?
+    cfg.bucket = "TEST"
+    let _ = js.create_key_value(mut c, cfg)?
+    cfg.description = "New KV"
+    api_failure(try js.create_key_value(mut c, cfg), .Conflict, 10058)?
+    want_error(try js.create_key_value(mut c, KeyValueConfig { bucket: "NEW", history: 200 }), .Invalid)?
+}
+
+// @go jetstream/test/kv.TestUpdateKeyValue js
+// @go jetstream/test/kv.TestCreateOrUpdateKeyValue js
+priv fn bucket_modify() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let cfg = KeyValueConfig { bucket: "TEST", description: "Test KV" }
+    let upsert = port_id().contains("CreateOrUpdate")
+    if upsert {
+        want_error(try js.create_or_update_key_value(mut c, KeyValueConfig { bucket: "TEST." }), .Invalid)?
+        let _ = js.create_or_update_key_value(mut c, cfg)?
+    } else {
+        want_error(try js.update_key_value(mut c, cfg), .NotFound)?
+        let _ = js.create_key_value(mut c, cfg)?
+    }
+    cfg.description = "New KV"
+    let kv = if upsert { js.create_or_update_key_value(mut c, cfg)? } else { js.update_key_value(mut c, cfg)? }
+    check(kv.status(mut c)?.config().description == cfg.description, "updated description")?
+}
+
+// @go jetstream/test/kv.TestKeyValueHistory js
+// @go test/kv.TestKeyValueHistory js
+priv fn bucket_history() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let kv = test_bucket(mut c, "LIST", 10)?
+    for i in 0..50 { let _ = kv.put(mut c, "age", "${i + 22}")? }
+    let entries = kv.history(mut c, "age")?
+    check(entries.len() == 10, "retained history")?
+    for i in 0..entries.len() {
+        let e = entries[i]
+        check(e.key == "age" && e.revision == i + 41 && e.text()? == "${i + 62}", "entry $i")?
+    }
+}
+
+// @go jetstream/test/kv.TestKeyValueBindStore js
+// @go test/kv.TestKeyValueBindStore js
+priv fn bucket_bind() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = test_bucket(mut c, "WATCH", 1)?
+    let _ = js.key_value(mut c, "WATCH")?
+    let _ = js.create_stream(mut c, StreamConfig { name: "KV_TEST", subjects: ["foo"] })?
+    want_error(try js.key_value(mut c, "TEST"), .Invalid)?
+}
+
+// @go jetstream/test/kv.TestKeyValueDeleteStore js
+// @go test/kv.TestKeyValueDeleteStore js
+priv fn bucket_delete() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = test_bucket(mut c, "WATCH", 1)?
+    js.delete_key_value(mut c, "WATCH")?
+    if !legacy_test() { api_failure(try js.delete_key_value(mut c, "WATCH"), .NotFound, 10059)? }
+    want_error(try js.key_value(mut c, "WATCH"), .NotFound)?
+}

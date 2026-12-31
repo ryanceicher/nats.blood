@@ -1,0 +1,85 @@
+namespace nats
+
+/// Point-in-time reads with ADR-31 multi_last. History must still contain
+/// the requested versions. An empty filters list selects the whole bucket.
+/// The server can reject a wildcard matching more than 1024 subjects.
+pub struct KeySnapshotOptions {
+    filters: Vec<str> = [],
+    up_to_revision: u64 = 0,
+    up_to_time: Option<str> = .None,
+    include_deleted: bool = false,
+    page_size: u64 = 256,
+}
+
+pub struct KeySnapshot {
+    /// The server's high-water mark for these pages. Zero for no matches.
+    revision: u64 = 0,
+    entries: Vec<KeyValueEntry> = [],
+}
+
+priv fn snapshot_entry(kv: KeyValue, move m: StoredMessage) -> KeyValueEntry fails { Error } {
+    let prefix = kv.read_prefix
+    if !m.subject.starts_with(prefix) || m.subject.len() <= prefix.len() {
+        fail Error { reason: "unexpected key value subject in direct response" }
+    }
+    let key = m.subject[prefix.len()..m.subject.len()].clone()
+    check_key(key)?
+    KeyValueEntry {
+        key, bucket: kv.bucket.clone(), revision: m.seq, operation: kv_operation(m.headers),
+        created: parse_time(m.time)?, value: m.data,
+    }
+}
+
+priv fn key_snapshot(kv: KeyValue, opts: KeySnapshotOptions,
+                     get: (JetStream, DirectOptions) -> Result<DirectBatch, Error>)
+    -> KeySnapshot needs { std.sys.Clock } fails { Error } {
+    if !kv.direct { fail Error { kind: .Unsupported, reason: "snapshot requires direct access" } }
+    let request = DirectOptions {
+        multi_last: key_filters(kv, opts.filters)?, batch: opts.page_size,
+        up_to_seq: opts.up_to_revision, up_to_time: opts.up_to_time.clone(),
+    }
+    let deadline = deadline_ms(kv.js.timeout_ms)
+    let js = kv.js.clone()
+    let result = KeySnapshot {}
+    let expected: u64 = 0
+    loop {
+        js.timeout_ms = remaining_ms(deadline)?
+        let outcome = get(js, request)
+        if outcome is .Err(Error { kind: .NotFound, .. }) {
+            if result.revision == 0 { return result }
+            fail direct_gap()
+        }
+        let batch = outcome?
+        let page = batch.page
+        if result.revision == 0 { result.revision = page.up_to_seq }
+        else if page.up_to_seq != result.revision || page.count > expected || page.pending != expected - page.count {
+            // Retention or a purge removed history between pages. Avoid
+            // returning a partial snapshot as if it were complete.
+            fail direct_gap()
+        }
+        expected = page.pending
+        for m in move batch.messages {
+            let entry = snapshot_entry(kv, move m)?
+            if opts.include_deleted || entry.operation == .Put { result.entries.push(move entry) }
+        }
+        let .Some(next) = page.next else { break }
+        if js.max_direct_bytes <= page.bytes { fail Error { kind: .MaxPayload, reason: "KV snapshot exceeds byte limit" } }
+        js.max_direct_bytes -= page.bytes
+        request = next.clone()
+    }
+    let n = result.entries.len()
+    for i in 0..n { result.entries[i].delta = n - i - 1 }
+    result
+}
+
+/// Returns retained values in revision order. The timeout and direct byte
+/// limit cover the entire read, including every continuation.
+pub fn KeyValue.snapshot(kv: KeyValue, mut c: Client, opts: KeySnapshotOptions)
+    -> KeySnapshot needs { Network } fails { Error } {
+    key_snapshot(kv, opts) { js, req => try js.direct_batch(mut c, kv.stream, req) }?
+}
+
+pub fn SharedKeyValue.snapshot(kv: SharedKeyValue, opts: KeySnapshotOptions)
+    -> KeySnapshot needs { Inboxes, std.sys.Clock } fails { Error } {
+    key_snapshot(kv.store, opts) { js, req => try js.shared().direct_batch(kv.store.stream, req) }?
+}

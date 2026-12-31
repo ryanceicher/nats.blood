@@ -1,0 +1,92 @@
+namespace nats
+
+/// A single fast-ingest batch bound to one connection generation.
+/// Release this handle even after an error. Release cannot roll back data.
+pub linear struct FastBatch {
+    priv state: FastState,
+}
+
+pub fn FastBatch.id(b: FastBatch) -> str { b.state.id.clone() }
+pub fn FastBatch.status(b: FastBatch) -> FastStatus { b.state.status.clone() }
+
+/// Inspect the target stream first. An old server treating these messages
+/// as ordinary publishes could otherwise store data before signaling failure.
+pub fn JetStream.begin_fast(js: JetStream, mut c: Client, stream: str, options: FastOptions) -> FastBatch
+    needs { Network } fails { Error } {
+    let cfg = js.stream_info(mut c, stream)?.config
+    check_fast_config(cfg, options)?
+    let id = random_id()?
+    let base = "${inbox(mut c)}.$id"
+    let box = open_reply_window(mut c, base, fast_capacity(options), true)?
+    FastBatch { state: fast_state(js, move cfg, options, move id, base, box) }
+}
+
+priv fn FastBatch.exchange(mut b: FastBatch, mut c: Client, subject: str, data: [u8], headers: Headers, action: FastAction)
+    -> Option<PubAck> needs { Network } fails { Error } {
+    fast_exchange(mut b.state, subject, headers, action) { state, step =>
+        try {
+            let box = state.inbox
+            check_inbox(c, box)?
+            match step {
+                .Read(until) => .Some(next_window_reply(mut c, box.sid, until)?),
+                .Ping(reply) => {
+                    publish_to_inbox(mut c, state.last_subject, reply, Headers {}, "")?
+                    .None
+                },
+                .Send(reply) => {
+                    let dest = if action == .End { state.last_subject } else { subject }
+                    publish_to_inbox(mut c, dest, reply, headers, data)?
+                    .None
+                },
+            }
+        }
+    }?
+}
+
+pub fn FastBatch.append(mut b: FastBatch, mut c: Client, subject: str, data: [u8])
+    needs { Network } fails { Error } {
+    let _ = b.exchange(mut c, subject, data, Headers {}, .Append)?
+}
+
+pub fn FastBatch.append_with(mut b: FastBatch, mut c: Client, subject: str, data: [u8], opts: PublishOptions)
+    needs { Network } fails { Error } {
+    let _ = b.exchange(mut c, subject, data, batch_headers(opts)?, .Append)?
+}
+
+/// Refresh an active batch and request the latest flow interval.
+/// A ping does not acknowledge messages past the latest completed interval.
+pub fn FastBatch.ping(mut b: FastBatch, mut c: Client) needs { Network } fails { Error } {
+    let _ = b.exchange(mut c, "", "", Headers {}, .Ping)?
+}
+
+pub fn FastBatch.commit(mut b: FastBatch, mut c: Client) -> FastResult needs { Network } fails { Error } {
+    let result = b.exchange(mut c, "", "", Headers {}, .End)?
+    fast_finish(b.state, move result)?
+}
+
+pub fn FastBatch.commit_with(mut b: FastBatch, mut c: Client, subject: str, data: [u8], opts: PublishOptions)
+    -> FastResult needs { Network } fails { Error } {
+    let result = b.exchange(mut c, subject, data, batch_headers(opts)?, .Commit)?
+    fast_finish(b.state, move result)?
+}
+
+pub fn release_fast(mut c: Client, move b: FastBatch) {
+    let FastBatch { state } = b
+    if state.inbox.owner == c.inbox_id { retire(mut c, state.inbox.sid) }
+}
+
+pub fn JetStream.publish_fast(js: JetStream, mut c: Client, stream: str, messages: [Message], opts: FastOptions)
+    -> FastResult needs { Network } fails { Error } {
+    fast_input(messages)?
+    let b = js.begin_fast(mut c, stream, opts)?
+    defer release_fast(mut c, move b)
+    for m in messages { fast_subject(b.state, m.subject, m.headers)? }
+    let last = messages.len() - 1
+    for i in 0..last {
+        let m = messages[i]
+        let _ = b.exchange(mut c, m.subject, m.data.view_of(), m.headers, .Append)?
+    }
+    let m = messages[last]
+    let result = b.exchange(mut c, m.subject, m.data.view_of(), m.headers, .Commit)?
+    fast_finish(b.state, move result)?
+}

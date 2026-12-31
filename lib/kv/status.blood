@@ -1,0 +1,23 @@
+namespace nats
+
+/// Settings reported by the server, including defaults and source transforms.
+/// Change the returned value and pass it to update_key_value to modify a bucket.
+pub fn KeyValueStatus.config(status: KeyValueStatus) -> KeyValueConfig {
+    let cfg = status.info.config
+    KeyValueConfig {
+        bucket: status.bucket.clone(),
+        description: cfg.description.clone(),
+        max_value_size: cfg.max_msg_size,
+        history: std.num.max(1i64, cfg.max_msgs_per_subject).to_u64(),
+        ttl: cfg.max_age, max_bytes: cfg.max_bytes, storage: cfg.storage,
+        num_replicas: cfg.num_replicas, placement: cfg.placement.clone(),
+        republish: cfg.republish.clone(), mirror: cfg.mirror.clone(),
+        sources: cfg.sources.clone(), compression: cfg.compression == .S2,
+        limit_marker_ttl: cfg.subject_delete_marker_ttl, allow_msg_ttl: cfg.allow_msg_ttl,
+        metadata: cfg.metadata.clone(),
+    }
+}
+
+pub fn KeyValueStatus.is_compressed(status: KeyValueStatus) -> bool {
+    status.info.config.compression == .S2
+}

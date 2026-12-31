@@ -1,0 +1,221 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/drain.TestDrain core
+priv fn subscriber_drain() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    for _ in 0..100 { publish(mut c, "foo", "Don't forget about me")? }
+    drain_subscription(mut c, sid)?
+    check(subscription_status(c, sid) == .Draining, "drain not active")?
+    let count = listen(mut c, sid, 1000) { mut _client, mut _msg => wait_ms(1)?; .Continue }?
+    check(count == 100 && subscription_status(c, sid) == .Closed, "expected all callbacks before close")?
+}
+
+// @go test/drain.TestDrainQueueSub core
+priv fn drain_queue() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    for _ in 0..32 { let _ = queue_subscribe(mut c, "foo", "bar")? }
+    let _ = queue_subscribe(mut c, "foo", "bar")?
+    for _ in 0..4096 { publish(mut c, "foo", "Don't forget about me")? }
+    let end = deadline_ms(5000)
+    for i in 1..=4096 {
+        let m = next_timeout(mut c, remaining_ms(end)?)?
+        check(m.text()? == "Don't forget about me", "lost queued data")?
+        if i % 3 == 0 && m.sid <= 32 && subscription_status(c, m.sid) == .Active {
+            drain_subscription(mut c, m.sid)?
+        }
+    }
+    check(stats(c).in_msgs == 4096 && stats(c).pending_msgs == 0, "queue total")?
+}
+
+// @go test/drain.TestDrainUnSubs core
+priv fn drain_unsubs() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    for gradual in [false, true] {
+        let subs: Vec<u64> = []
+        for _ in 0..100 { subs.push(subscribe(mut c, "foo")?) }
+        check(num_subscriptions(c) == 100, "initial subscriptions")?
+        for sid in subs {
+            if gradual { drain_subscription(mut c, sid)? } else { unsubscribe(mut c, sid)? }
+        }
+        check(num_subscriptions(c) == 0, "retained subscriptions")?
+    }
+}
+
+priv fn slow_drain(bus: SharedClient, reconnect_during: bool) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    scope {
+        let worker = fork { bus.listen(sid, 2000) { mut _msg => wait_ms(100)?; .Continue }? }
+        let action = try {
+            post_n(bus, "foo", "Slow Slow", 10)?
+            let n = bus.subscription_stats(sid)?.queued
+            check(n == 9 || n == 10, "pending before drain")?
+            bus.drain_subscription(sid)?
+            if reconnect_during { bus.force_reconnect(1000)? }
+        }
+        let calls = std.tasks.Task.join(move worker)
+        joined(move action)?
+        check(joined(move calls)? == 10, "all ten callbacks")?
+    }
+    want_error(try bus.subscription_stats(sid), .NoSubscription)?
+    want_error(try bus.request("foo", "", 1000), .NoResponders)?
+}
+
+// @go test/drain.TestDrainSlowSubscriber core
+priv fn drain_slow_sub() needs { TestHost } fails { Error } {
+    for reset in [false, true] {
+        with_shared(opts()?, SharedOptions {}) { bus => slow_drain(bus, reset)? }?
+        row_ok(if reset { 1 } else { 0 })
+    }
+}
+
+// @go test/drain.TestDrainConnection core
+priv fn drain_conn() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let other = open_test()?
+    defer close(move other)
+    let replies = subscribe(mut other, "bar")?
+    flush(mut other)?
+    let sid = subscribe(mut c, "foo")?
+    let events = watch_events(c, EventFilter {})?
+    defer release_listener(move events)
+    for _ in 0..50 { publish_request(mut c, "foo", "bar", "Slow Slow")? }
+    let start = std.sys.Clock.now()
+    start_drain(mut c)?
+    check((try subscribe(mut c, "foo")).is_err(), "admitted new subscription during drain")?
+    publish(mut c, "baz", "Slow Slow")?
+    let received = listen(mut c, sid, 1000) { mut client, mut msg =>
+        wait_ms(10)?
+        respond(mut client, msg, "Stop bugging me")?
+        .Continue
+    }?
+    finish_drain(mut c)?
+    let _ = await_kind(events, .Drained, 2000)?
+    check(status(c) == .Closed, "still open at end of drain")?
+    check(received == 50 && std.sys.Clock.now() - start >= 500000000, "drain exited too soon")?
+    for _ in 0..50 { check(next_for(mut other, replies, 2000)?.text()? == "Stop bugging me", "lost response")? }
+    // On another handle, probe this destructive operation before consuming
+    // the pending messages. A successful unsubscribe would discard them.
+    let extra = open_test()?
+    defer close(move extra)
+    let active = subscribe(mut extra, "check.unsub")?
+    publish(mut extra, "check.unsub", "queued")?
+    start_drain(mut extra)?
+    check((try unsubscribe(mut extra, active)).is_err(), "unsubscribe accepted while draining")?
+}
+
+// @go test/drain.TestDrainConnectionAutoUnsub core
+priv fn drain_auto_unsub() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let events = watch_events(c, EventFilter {})?
+    defer release_listener(move events)
+    let sid = subscribe(mut c, "foo")?
+    auto_unsubscribe(mut c, sid, 10)?
+    send_n(mut c, "foo", "Only 10 please!", 50)?
+    let count = drain_with(mut c, 2000) { mut _client, mut _msg => wait_ms(10)? }?
+    let _ = await_kind(events, .Drained, 1000)?
+    check(status(c) == .Closed, "still open at end of drain")?
+    check(count == 10 && last_error(c).is_none(), "auto unsubscribe drain")?
+}
+
+priv fn deadline_drain(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    let entered = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move entered)
+    scope {
+        let worker = fork {
+            bus.listen(sid, 1000) { mut _m => entered.notify_all(); wait_ms(100)?; .Continue }?
+        }
+        let result = try {
+            bus.publish("foo", "msg")?
+            wait_started(entered)?
+            bus.drain_and_close(1)?
+        }
+        let _ = std.tasks.Task.join(move worker)
+        if result.is_err() { want_error(result, .Timeout)? }
+        check(bus.status() == .Closed && bus.failure() is .Some(Error { kind: .Timeout, .. }),
+              "expected close and retained drain timeout")?
+    }
+}
+
+// @go test/drain.TestDrainConnLastError core
+priv fn drain_last_error() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus => deadline_drain(bus)? }?
+}
+
+// @go test/drain.TestDrainConnDuringReconnect restart
+priv fn drain_reconnecting() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = 500
+    let bus = SharedClient.new(16, 2000)?
+    defer release_shared(move bus)
+    scope {
+        let worker = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move worker) }
+        bus.flush()?
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("stop 0")?
+        let _ = await_kind(events, .Reconnecting, 1000)?
+        want_error(try bus.drain_and_close(20), .Disconnected)?
+        check((try await_kind(events, .Closed, 2000)).is_ok(), "drain during reconnect did not close the connection")?
+    }
+}
+
+priv fn remove_drain_handler(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let events = bus.watch_events(EventFilter { kinds: [.Closed] })?
+    defer release_listener(move events)
+    scope {
+        let closing = fork { bus.drain(1000)? }
+        events.stop()
+        joined(std.tasks.Task.join(move closing))?
+        check(events.is_closed(), "removed listener remains open")?
+    }
+}
+
+// @go test/drain.TestDrainClosedHandlerRace core
+priv fn drain_closed_race() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => remove_drain_handler(bus)? }?
+}
+
+priv fn interrupt_drain(bus: SharedClient, use_request: bool) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    if use_request { want_error(try bus.request("nobody", "", 1000), .NoResponders)? }
+    let sid = bus.subscribe("pending")?
+    let entered = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move entered)
+    let release = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move release)
+    let count = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move count) }
+    let events = bus.watch_events(EventFilter { sid })?
+    defer release_listener(move events)
+    scope {
+        let listener = fork { blocked_callback(bus, sid, entered, release, count)? }
+        let sender = try { bus.publish("pending", "")?; bus.flush()?; wait_started(entered)? }
+        let closing = fork { bus.drain(2000)? }
+        let state = try await_kind(events, .SubscriptionDraining, 1000)
+        bus.stop()
+        release.notify_all()
+        let _ = std.tasks.Task.join(move listener)
+        let _ = std.tasks.Task.join(move closing)
+        joined(move sender)?
+        let _ = joined(move state)?
+        check(bus.is_closed(), "close during drain")?
+        wait_ms(250)?
+        check(bus.is_closed() && bus.status() == .Closed, "resurrected after drain")?
+    }
+}
+
+// @go test/drain.TestDrainConnectionCloseDuringDrain core
+priv fn close_during_drain() needs { TestHost } fails { Error } {
+    for use_request in [false, true] {
+        with_shared(opts()?, SharedOptions {}) { bus => interrupt_drain(bus, use_request)? }?
+        row_ok(if use_request { 1 } else { 0 })
+    }
+}

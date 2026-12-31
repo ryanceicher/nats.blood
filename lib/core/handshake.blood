@@ -1,0 +1,242 @@
+namespace nats
+
+/// Public, credential-free subset of the most recent server INFO.
+pub struct ServerInfo {
+    id: str = "",
+    name: str = "",
+    version: str = "",
+    host: str = "",
+    port: u64 = 0,
+    client_id: u64 = 0,
+    client_ip: str = "",
+    cluster: str = "",
+    domain: str = "",
+    account: str = "",
+    system_account: bool = false,
+    protocol: u64 = 0,
+    max_payload: u64 = 0,
+    headers: bool = false,
+    auth_required: bool = false,
+    websocket: bool = false,
+    compression: bool = false,
+    tls_version: str = "",
+    tls_required: bool = false,
+    tls_available: bool = false,
+    jetstream: bool = false,
+    api_level: u64 = 0,
+    lame_duck: bool = false,
+    connect_urls: Vec<str> = [],
+    // Updates are incremental. Keep a dirty bit until discovery is safe
+    // to run, including across the initial handshake and reconnect barrier.
+    priv topology_changed: bool = false,
+    priv entering_lame_duck: bool = false,
+}
+
+priv fn info_fields(raw: str, previous: ServerInfo) -> ServerInfo fails { std.json.Bad } {
+    let j = std.json.Cursor.new(raw)
+    let urls: Vec<str> = []
+    let topology_changed = previous.topology_changed
+    if j.opt_field("connect_urls")? is .Some(field) {
+        let list = field
+        topology_changed = true
+        while list.next_elem()? is .Some(entry) {
+            let url = entry.as_str()?
+            // Userinfo in gossip is untrusted, including malformed escapes.
+            // Match and retain only the normalized host and port.
+            if (try url.rsplit_once("@")) is .Ok(parts) { url = parts.after.clone() }
+            if url.contains("/") || urls.len() >= 1024 { continue }
+            if (try parse_url(url)) is .Ok(ep) { urls.push(authority(ep)) }
+        }
+    } else {
+        urls = previous.connect_urls.clone()
+    }
+    let ldm = j.bool_or("ldm", previous.lame_duck)?
+    ServerInfo {
+        id: j.str_or("server_id", previous.id)?,
+        name: j.str_or("server_name", previous.name)?,
+        version: j.str_or("version", previous.version)?,
+        host: j.str_or("host", previous.host)?,
+        port: j.u64_or("port", previous.port)?,
+        client_id: j.u64_or("client_id", previous.client_id)?,
+        client_ip: j.str_or("client_ip", previous.client_ip)?,
+        cluster: j.str_or("cluster", previous.cluster)?,
+        domain: j.str_or("domain", previous.domain)?,
+        account: j.str_or("remote_account", previous.account)?,
+        system_account: j.bool_or("acc_is_sys", previous.system_account)?,
+        protocol: j.u64_or("proto", previous.protocol)?,
+        max_payload: j.u64_or("max_payload", previous.max_payload)?,
+        headers: j.bool_or("headers", previous.headers)?,
+        auth_required: j.bool_or("auth_required", previous.auth_required)?,
+        websocket: previous.websocket,
+        compression: previous.compression,
+        tls_version: previous.tls_version.clone(),
+        tls_required: j.bool_or("tls_required", previous.tls_required)?,
+        tls_available: j.bool_or("tls_available", previous.tls_available)?,
+        jetstream: j.bool_or("jetstream", previous.jetstream)?,
+        api_level: j.u64_or("api_lvl", previous.api_level)?,
+        lame_duck: ldm,
+        entering_lame_duck: ldm && (!previous.lame_duck || previous.entering_lame_duck),
+        connect_urls: urls, topology_changed,
+    }
+}
+
+priv fn parse_info(raw: str, previous: ServerInfo) -> ServerInfo fails { Error } {
+    // Field lookups can stop early. Reject trailing garbage and malformed
+    // unknown fields before considering any topology or TLS changes.
+    let doc = std.json.Cursor.new(raw)
+    if (try doc.skip_value()).is_err() || !doc.at_end() {
+        fail Error { reason: "invalid server INFO JSON" }
+    }
+    let .Ok(info) = try info_fields(raw, previous) else {
+        fail Error { reason: "invalid server INFO JSON" }
+    }
+    if info.max_payload == 0 { fail Error { reason: "missing max_payload in INFO" } }
+    info
+}
+
+priv fn auth_fields(ep: Endpoint, o: Options) -> str {
+    if !ep.token.is_empty() { return ",\"auth_token\":${std.json.encode(ep.token)}" }
+    if !ep.user.is_empty() {
+        return ",\"user\":${std.json.encode(ep.user)},\"pass\":${std.json.encode(ep.password)}"
+    }
+    if !o.token.is_empty() { return ",\"auth_token\":${std.json.encode(o.token)}" }
+    if !o.user.is_empty() {
+        return ",\"user\":${std.json.encode(o.user)},\"pass\":${std.json.encode(o.password)}"
+    }
+    ""
+}
+
+priv fn identity_fields(identity: Identity, raw: str) -> str needs { Signer, std.sys.Fs } fails { Error } {
+    let j = std.json.Cursor.new(raw)
+    let nonce = j.str_or("nonce", "") ?? ""
+    if nonce.is_empty() || nonce.len() > 1024 {
+        // Report a missing local credential even when a peer did not offer
+        // a challenge. Never ask a signer to sign an invalid nonce.
+        match identity {
+            .Credentials(path) | .SeedFile(path) => check_credentials_file(path)?,
+            .Files { seed, jwt } => { check_credentials_file(seed)?; check_credentials_file(jwt)? },
+            _ => {},
+        }
+        fail auth_error("missing or invalid server nonce")
+    }
+    let proof = Signer.sign(identity, nonce)?
+    if proof.signature.is_empty() || proof.public_key.is_empty() == proof.jwt.is_empty() {
+        fail auth_error("invalid identity proof")
+    }
+    let sig = std.json.encode(proof.signature)
+    if !proof.jwt.is_empty() { return ",\"jwt\":${std.json.encode(proof.jwt)},\"sig\":$sig" }
+    ",\"nkey\":${std.json.encode(proof.public_key)},\"sig\":$sig"
+}
+
+priv fn connect_command(o: Options, info: ServerInfo, auth: str) -> str fails { Error } {
+    if o.no_echo && info.protocol < 1 {
+        fail Error { kind: .Unsupported, reason: "server does not support no_echo" }
+    }
+    let cmd = "CONNECT {\"verbose\":${o.verbose},\"pedantic\":${o.pedantic},\"protocol\":1"
+    cmd.push(",\"name\":${std.json.encode(o.name)},\"lang\":\"blood\",\"version\":\"$VERSION\"")
+    cmd.push(",\"echo\":${!o.no_echo},\"headers\":${info.headers},\"no_responders\":${info.headers}")
+    if !info.tls_version.is_empty() { cmd.push(",\"tls_required\":true") }
+    cmd.push(auth)
+    cmd.push("}\r\n")
+    if cmd.len() > MAX_LINE { fail invalid("CONNECT command too long") }
+    cmd
+}
+
+priv fn server_pong(mut wire: Wire, deadline: u64) needs { Network } fails { Error } {
+    let pong = std.bytes.Bytes.new()
+    pong.push_str("PONG\r\n")
+    write_wire(mut wire, pong, deadline)?
+}
+
+// NATS Server 2.12 added an INFO after the first PONG. For TLS upgrades
+// this is the first authenticated source of discovery addresses.
+priv fn sends_connect_info(version: str) -> bool {
+    server_version_at_least(version, 2, 12, 0)
+}
+
+/// Compare the numeric release advertised in INFO. This only describes
+/// the connected server. A remote JetStream domain can run another version.
+pub fn ServerInfo.version_at_least(info: ServerInfo, major: u64, minor: u64, patch: u64) -> bool {
+    server_version_at_least(info.version, major, minor, patch)
+}
+
+priv fn server_version_at_least(version: str, major: u64, minor: u64, patch: u64) -> bool {
+    let parts = version.split(".")
+    if parts.len() < 2 { return false }
+    let .Ok(first) = try decimal(parts[0]) else { return false }
+    let .Ok(second) = try decimal(parts[1]) else { return false }
+    if first != major { return first > major }
+    if second != minor { return second > minor }
+    if parts.len() == 2 { return patch == 0 }
+    let suffix: [u8] = parts[2]
+    let n = std.bytes.find_byte2(suffix, 0, suffix.len(), '-', '+')
+    let .Ok(third) = try decimal(suffix[0..n]) else { return false }
+    third >= patch
+}
+
+priv fn handshake(mut wire: Wire, ep: Endpoint, o: Options, deadline: u64, mut initial: ServerInfo) -> ServerInfo
+    needs { Network } fails { Error } {
+    let ws = uses_websocket(ep)
+    let first = wire.stream.tls_state.is_some() || o.tls.handshake_first || ep.scheme == "wss" || ep.require_wss
+    let tls = if wire.stream.tls_state is .Some(state) { state.version.clone() }
+              else if first { enable_tls(mut wire, ep, o.tls, deadline)? } else { "" }
+    if ws { upgrade_ws(mut wire, ep, o.websocket, deadline)? }
+    let m = Message.empty()
+    let .Info { json } = frame_before(mut wire, deadline, o.max_payload, mut m)? else {
+        fail Error { reason: "expected initial server INFO" }
+    }
+    let info = parse_info(json, ServerInfo {})?
+    info.websocket = ws
+    info.compression = wire.ws.compress
+    let upgrade = !ws && tls.is_empty() && (info.tls_required || ep.scheme == "tls" || wants_tls(o.tls))
+    if upgrade {
+        info.connect_urls.clear()
+        info.topology_changed = false
+        if !info.tls_required && !info.tls_available {
+            let peer = if wire.stream.socket.in_process { "the in-process server" } else { authority(ep) }
+            let source = if ep.scheme == "tls" && !wants_tls(o.tls) { "the URL ${redacted(ep)}" }
+                         else if !o.tls.credentials.is_empty() { "the TLS credential provider" }
+                         else { "the TLS configuration" }
+            fail tls_error("$source asks for TLS and $peer does not offer it")
+        }
+        tls = enable_tls(mut wire, ep, o.tls, deadline)?
+    }
+    // Only a plaintext session can supply plaintext fallback addresses.
+    // Pre-upgrade INFO must never influence routing on a secure session.
+    if !upgrade && !first { initial = info.clone() }
+    info.tls_version = tls
+    let tx = std.bytes.Bytes.new()
+    defer tx.zeroize()
+    let auth = login_fields(ep, o, json)?
+    tx.push_str(connect_command(o, info, auth)?)
+    tx.push_str("PING\r\n")
+    write_wire(mut wire, tx, deadline)?
+    if ws {
+        wire.ws.ready = true
+        wire.ws.limit = std.num.max(4096, std.num.min(info.max_payload, MAX_DATA / 8) * 8)
+    }
+    let await_info = upgrade && !o.ignore_discovered && sends_connect_info(info.version)
+    let pong = false
+    loop {
+        if pong && std.sys.Clock.now() >= deadline { return info }
+        let _ = remaining(deadline)?
+        let incoming = frame_before(mut wire, deadline, o.max_payload, mut m) catch {
+            // Some 2.12 peers do not send the optional post-PONG INFO.
+            Error { kind: .Timeout, .. } if pong => return info,
+            e => fail e,
+        }
+        match incoming {
+            .Ok => {},
+            .Pong => {
+                if !await_info { return info }
+                pong = true
+            },
+            .Ping => server_pong(mut wire, deadline)?,
+            .Info { json: update } => {
+                info = parse_info(update, info)?
+                if pong { return info }
+            },
+            .Delivery => fail Error { reason: "unexpected message during handshake" },
+        }
+    }
+}

@@ -1,0 +1,227 @@
+namespace nats
+
+/// Flow-controlled, ephemeral push delivery. max_recoveries bounds the
+/// number of replacements in one next call. The same absolute deadline
+/// covers all attempts. A value of zero reports gaps without retrying.
+@derive(Copy)
+pub struct OrderedPushOptions {
+    heartbeat_ms: u64 = 500,
+    max_recoveries: u64 = 16,
+}
+
+priv struct PushOrder {
+    js: JetStream,
+    state: OrderedState,
+    opts: OrderedPushOptions,
+    reset: bool = false,
+    recoveries: u64 = 0,
+}
+
+priv fn push_order(js: JetStream, cfg: OrderedConfig, opts: OrderedPushOptions) -> PushOrder
+    needs { std.sys.Random } fails { Error } {
+    if opts.heartbeat_ms < 100 || opts.heartbeat_ms > 86400000 {
+        fail invalid("ordered push heartbeat must be between 100 ms and one day")
+    }
+    let state = ordered_state(cfg)?
+    if !state.owner.is_empty() { alternate_prefix(mut state) }
+    PushOrder { js: js.clone(), state, opts }
+}
+
+priv fn push_config(order: PushOrder) -> ConsumerConfig needs { std.sys.Random } fails { Error } {
+    let cfg = ordered_config(order.state)
+    if order.state.config.name_prefix.is_empty() {
+        let .Ok(id) = try std.sys.Random.bytes(6) else { fail invalid("system randomness unavailable") }
+        cfg.name = std.enc.base64_str(id, .UrlNoPad)
+    }
+    if order.state.stream_seq == 0 { cfg.replay_policy = order.state.config.replay_policy }
+    cfg.flow_control = true
+    cfg.idle_heartbeat = order.opts.heartbeat_ms * 1000000
+    cfg.max_deliver = 1
+    cfg
+}
+
+priv fn push_gap() -> Error {
+    Error { kind: .SequenceMismatch, reason: "ordered push delivery sequence mismatch" }
+}
+
+// The consumer sequence is contiguous even for a filtered stream. A
+// heartbeat may lag a delivery. Only a position ahead exposes a gap.
+priv fn check_push_position(expected: Option<u64>, headers: Headers) fails { Error } {
+    let .Some(seen) = expected else { return }
+    let last = headers.last("Nats-Last-Consumer")
+    if !last.is_empty() && number(last)? > seen { fail push_gap() }
+}
+
+priv fn accept_push(mut order: PushOrder, key: Consumer, m: Message) fails { Error } {
+    if !accept_ordered(mut order.state, key, m.metadata_view()?) { fail push_gap() }
+}
+
+priv fn push_failure(mut order: PushOrder, draining: bool, failures: u64, e: Error) fails { Error } {
+    if draining || (!recover_ordered(e) && e.kind != .SlowConsumer && e.kind != .Disconnected) {
+        fail e.clone()
+    }
+    // Keep reset set across failed recreation or expiry of the caller's
+    // deadline. Never accept another message from a generation with a gap.
+    order.reset = true
+    if failures >= order.opts.max_recoveries { fail e.clone() }
+}
+
+priv fn replacement_config(mut order: PushOrder) -> ConsumerConfig needs { std.sys.Random } fails { Error } {
+    advance_generation(mut order.state)?
+    push_config(order)?
+}
+
+priv fn recovery_context(order: PushOrder, until: u64) -> JetStream
+    needs { std.sys.Clock } fails { Error } {
+    let js = order.js.clone()
+    js.timeout_ms = std.num.min(js.timeout_ms, remaining_ms(until)?)
+    js
+}
+
+/// One push delivery sequence, owned by this connection. The inbox and
+/// consumer name change together on recovery. Always release_ordered_push.
+pub linear struct OrderedPush {
+    priv owner: u64,
+    priv channel: Option<MessageChannel> = .None,
+    priv capacity: u64 = 0,
+    priv sub: PushSubscription,
+    priv order: PushOrder,
+}
+
+pub fn JetStream.ordered_push(js: JetStream, mut c: Client, stream: str, cfg: OrderedConfig, opts: OrderedPushOptions)
+    -> OrderedPush needs { Network } fails { Error } {
+    let order = push_order(js, cfg, opts)?
+    let sub = js.subscribe_push(mut c, stream, push_config(order)?)?
+    pin_ordered_start(mut order.state, sub.start_sequence)
+    OrderedPush { owner: c.inbox_id, sub, order }
+}
+
+pub fn OrderedPush.key(p: OrderedPush) -> Consumer { p.sub.consumer.clone() }
+pub fn OrderedPush.sid(p: OrderedPush) -> u64 { p.sub.sid }
+pub fn OrderedPush.stream_sequence(p: OrderedPush) -> u64 { p.order.state.stream_seq }
+pub fn OrderedPush.recoveries(p: OrderedPush) -> u64 { p.order.recoveries }
+pub fn OrderedPush.is_closed(p: OrderedPush, c: Client) -> bool {
+    p.owner != c.inbox_id || p.sub.stopped || c.status == .Closed || !is_subscribed(c, p.sub.sid)
+}
+
+priv fn resume_push(mut p: OrderedPush, mut c: Client, deadline: u64) needs { Network } fails { Error } {
+    if c.status == .Disconnected {
+        if c.options.max_reconnect == 0 { fail Error { kind: .Disconnected, reason: "cannot resume push" } }
+        reconnect_before(mut c, deadline)?
+    }
+    let js = recovery_context(p.order, deadline)?
+    let old = p.sub.sid
+    let limit = push_remaining(subscription_stats(c, old)?, p.order.state.consumer_seq)?
+    let next = p.order.clone()
+    let cfg = replacement_config(mut next)?
+    cfg.deliver_subject = inbox(mut c)
+    validate_consumer_config(cfg)?
+    let sid = move_push_sid(mut c, old, cfg.deliver_subject, limit)?
+    if p.channel is .Some(ch) {
+        // Entries from the previous generation will be replayed from the
+        // last accepted position. Never mix two generations in the sink.
+        while ch.queue.try_recv().is_ok() {}
+    }
+    p.sub.sid = sid
+    p.sub.subject = cfg.deliver_subject.clone()
+    p.order = next
+    if !rewire_push(mut c, old, sid) { fail no_subscription() }
+    let key = p.key()
+    let info = js.create_consumer(mut c, key.stream, cfg)?
+    if info.config.deliver_subject != cfg.deliver_subject {
+        fail Error { kind: .Conflict, reason: "consumer uses a different delivery subject" }
+    }
+    p.sub.consumer = info.consumer()
+    track_consumer(mut c, sid, js, p.sub.consumer)
+    p.sub.start_sequence = initial_ordered_sequence(info)
+    p.sub.heartbeat_deadline = heartbeat_deadline(p.sub.heartbeat_ms)
+    p.order.reset = false
+    p.order.recoveries += 1
+    retire_ordered(js, mut c, key)
+}
+
+/// A filtered stream may legitimately skip stream sequences. The consumer
+/// sequence must be contiguous. A gap restarts at last accepted stream + 1.
+pub fn OrderedPush.next_into(mut p: OrderedPush, mut c: Client, mut msg: Message, timeout_ms: u64)
+    -> bool needs { Network } fails { Error } {
+    errdefer { msg = Message.empty() }
+    if p.owner != c.inbox_id { fail invalid("ordered push belongs to another connection") }
+    if p.channel.is_some() { set_receiving(mut c, p.sid(), true) }
+    defer { if p.channel.is_some() { set_receiving(mut c, p.sid(), false) } }
+    let until = deadline_ms(timeout_ms)
+    let failures: u64 = 0
+    loop {
+        if p.is_closed(c) { msg = Message.empty(); return false }
+        if p.order.reset {
+            if p.sub.draining || p.order.opts.max_recoveries == 0 { fail push_gap() }
+            resume_push(mut p, mut c, until)?
+            failures += 1
+        }
+        let outcome = try {
+            let more = if p.channel is .Some(ch) {
+                channel_push_until(mut p.sub, mut c, ch, mut msg, until, p.order.state.consumer_seq)?
+            } else {
+                push_until(mut p.sub, mut c, mut msg, until, .Some(p.order.state.consumer_seq))?
+            }
+            if more { accept_push(mut p.order, p.sub.consumer, msg)? }
+            more
+        }
+        match outcome {
+            .Ok(more) => {
+                if more && ordered_has_room(p, c) {
+                    // Resume while delivering the accepted message. A failed
+                    // attempt remains pending for the next read.
+                    p.order.reset = true
+                    if (try resume_push(mut p, mut c, until)) is .Err(e) {
+                        event(mut c, error_event(.ServerError, e))
+                    }
+                }
+                return more
+            },
+            .Err(e) => push_failure(mut p.order, p.sub.draining, failures, e)?,
+        }
+    }
+}
+
+pub fn OrderedPush.next(mut p: OrderedPush, mut c: Client, timeout_ms: u64)
+    -> Option<Message> needs { Network } fails { Error } {
+    let msg = Message.empty()
+    if !p.next_into(mut c, mut msg, timeout_ms)? { return .None }
+    .Some(msg)
+}
+
+pub fn OrderedPush.drain(mut p: OrderedPush, mut c: Client) needs { Network } fails { Error } {
+    p.sub.drain(mut c)?
+}
+
+pub fn OrderedPush.stop(mut p: OrderedPush, mut c: Client) { p.sub.stop(mut c) }
+
+pub fn OrderedPush.consume(mut p: OrderedPush, mut c: Client, idle_ms: u64,
+                           handle: (mut Client, mut Message) -> Flow fails E)
+    -> u64 needs { Network } fails { Error, E } {
+    let n: u64 = 0
+    let m = Message.empty()
+    while p.next_into(mut c, mut m, idle_ms)? {
+        n += 1
+        match handle(mut c, mut m)? {
+            .Continue => {},
+            .Drain => p.drain(mut c)?,
+            .Stop => { p.stop(mut c); break },
+        }
+    }
+    send_pending(mut c)?
+    n
+}
+
+pub fn release_ordered_push(mut c: Client, move p: OrderedPush) needs { Network } {
+    let OrderedPush { owner, sub, order, channel, .. } = p
+    if move channel is .Some(ch) { release_message_channel(move ch) }
+    let key = sub.consumer.clone()
+    release_push(mut c, move sub)
+    if c.inbox_id == owner { retire_ordered(order.js, mut c, key) }
+}
+
+pub fn Stream.ordered_push(s: Stream, mut c: Client, cfg: OrderedConfig, opts: OrderedPushOptions)
+    -> OrderedPush needs { Network } fails { Error } {
+    s.js.ordered_push(mut c, s.name(), cfg, opts)?
+}

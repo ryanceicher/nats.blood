@@ -1,0 +1,136 @@
+namespace nats
+
+priv struct WorkerState {
+    service: MicroService,
+    workers: u64 = 0,
+    draining: bool = false,
+    exhausted: bool = false,
+    stopped: bool = false,
+    failure: Option<Error> = .None,
+}
+
+/// One service instance with shared routes and concurrent workers.
+/// Fork one serve() call per worker. Each task can provide its own handler.
+/// The driver owns the only pending queue. Completions can be out of order.
+pub struct ServicePool {
+    priv anchor: DeliveryInbox,
+    priv state: std.sync.Mutex<WorkerState>,
+}
+
+/// Join every worker before calling release_service_pool. Additional
+/// endpoints may be installed concurrently until the first drain or stop.
+pub fn MicroService.into_pool(move service: MicroService) -> ServicePool {
+    let anchor = service_group(service) ?? service_inbox(service.owner, 0)
+    let state = WorkerState { stopped: service.stopped, draining: service.draining, service }
+    ServicePool { anchor, state: std.sync.Mutex.new(move state) }
+}
+
+/// Serialize registration with route lookups and shutdown. The connection
+/// driver only touches its own subscription table, so an incoming delivery
+/// cannot see a partial endpoint or the wrong statistics index.
+pub fn ServicePool.add_endpoint(pool: ServicePool, bus: SharedClient, cfg: EndpointConfig)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    check_pool_owner(pool, bus)?
+    let result = pool.state.with { mut state => try {
+        if state.stopped || state.draining || state.exhausted {
+            fail Error { kind: .Closed, reason: "service closed for registration" }
+        }
+        state.service.add_endpoint_shared(bus, cfg)?
+    } }
+    match result { .Ok(sid) => sid, .Err(e) => fail e }
+}
+
+pub fn ServicePool.info(pool: ServicePool) -> ServiceInfo { pool.state.with { mut state => state.service.info() } }
+
+pub fn ServicePool.stats(pool: ServicePool) -> ServiceStats {
+    pool.state.with { mut state => state.service.stats() }
+}
+
+pub fn ServicePool.stopped(pool: ServicePool) -> bool { pool.state.with { mut state => state.stopped } }
+
+pub fn ServicePool.workers(pool: ServicePool) -> u64 { pool.state.with { mut state => state.workers } }
+pub fn ServicePool.failure(pool: ServicePool) -> Option<Error> { pool.state.with { mut state => state.failure.clone() } }
+pub fn ServicePool.is_draining(pool: ServicePool) -> bool {
+    pool.state.with { mut state => state.draining && !state.stopped }
+}
+
+priv fn check_pool_owner(pool: ServicePool, bus: SharedClient) fails { Error } {
+    if bus.owner.load(.Acquire) != pool.anchor.owner { fail invalid("service belongs to another connection") }
+}
+
+/// Unsubscribe every route and wait for the server's barrier. Workers keep
+/// processing accepted requests, then exit when the delivery queue is empty.
+pub fn ServicePool.start_drain(pool: ServicePool, bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    check_pool_owner(pool, bus)?
+    let group = pool.anchor
+    let active = pool.state.with { mut state =>
+        state.draining = true
+        !state.stopped && !state.exhausted
+    }
+    if active { let _ = call_driver(bus, .DrainGroup(group), bus.timeout_ms)? }
+}
+
+/// After joining all the workers, confirm that their replies reached the
+/// server. Busy means another worker or more accepted deliveries remain.
+pub fn ServicePool.finish_drain(pool: ServicePool, bus: SharedClient) needs { std.sys.Clock, ServiceHooks } fails { Error } {
+    check_pool_owner(pool, bus)?
+    if pool.failure() is .Some(e) { fail e }
+    let ready = pool.state.with { mut state =>
+        state.draining && state.exhausted && state.workers == 0 && !state.stopped
+    }
+    if !ready { fail busy() }
+    bus.flush()?
+    finish_pool(pool)
+}
+
+/// Stop accepting requests and discard queued deliveries. Running handlers
+/// may finish. Use start_drain and finish_drain to preserve accepted work.
+pub fn ServicePool.stop(pool: ServicePool, bus: SharedClient) needs { ServiceHooks } fails { Error } {
+    check_pool_owner(pool, bus)?
+    halt_pool(pool, bus)
+    finish_pool(pool)
+}
+
+priv fn halt_pool(pool: ServicePool, bus: SharedClient) {
+    let first = pool.state.with { mut state =>
+        let was = state.stopped
+        state.stopped = true
+        !was
+    }
+    if first {
+        let routes = pool.state.with { mut state => state.service.routes.clone() }
+        stop_shared_routes(bus, pool.anchor.owner, routes)
+    }
+}
+
+pub fn release_service_pool(bus: SharedClient, move pool: ServicePool) needs { ServiceHooks } {
+    let ServicePool { state, .. } = pool
+    let WorkerState { service, draining, .. } = std.sync.Mutex.into_inner(move state)
+    service.draining = draining
+    release_shared_service(bus, move service)
+}
+
+// Hand hooks an immutable point-in-time view. No application function,
+// driver operation or blocking call may run under the counters mutex.
+priv fn service_snapshot(pool: ServicePool) -> MicroService {
+    pool.state.with { mut state =>
+        MicroService {
+            id: state.service.id.clone(), config: state.service.config.clone(),
+            started: state.service.started.clone(), endpoints: state.service.endpoints.clone(),
+            counters: state.service.counters.clone(), draining: state.draining, stopped: state.stopped,
+        }
+    }
+}
+
+priv fn discard_snapshot(move s: MicroService) { let MicroService { .. } = s }
+
+priv fn pooled_control(pool: ServicePool, verb: ServiceVerb) -> str needs { ServiceHooks } {
+    if verb == .Ping {
+        let identity = pool.state.with { mut state => state.service.identity() }
+        return std.json.encode(ServicePing { identity })
+    }
+    if verb == .Info { return std.json.encode(pool.info()) }
+    let snapshot = service_snapshot(pool)
+    defer discard_snapshot(move snapshot)
+    control_response(snapshot, verb)
+}

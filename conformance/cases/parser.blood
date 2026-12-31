@@ -1,0 +1,219 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go internal/parser/parse.TestParseNum
+priv fn parser_number() needs { std.sys.Stdio } fails { Error } {
+    let inputs = ["191817", "0", "00", "", "-123", "abc", "18446744073709551615", "18446744073709551617"]
+    let expected = [191817u64, 0, 0, 0, 0, 0, std.u64.MAX, 1]
+    let errors = ""
+    for i in 0..inputs.len() {
+        go_row(mut errors, i, try { check(parse_ack_number(inputs[i]) == expected[i], "decimal ${inputs[i]}")? })
+    }
+    check(errors.is_empty(), errors)?
+}
+
+// @go internal/parser/parse.TestGetMetadataFields
+priv fn parser_metadata() needs { std.sys.Stdio } fails { Error } {
+    let first = r"$JS.ACK.domain.hash-123.stream.cons.100.200.150.123456789.100"
+    let replies = [
+        "$first.token", first.clone(), "$first.token.extra",
+        r"$JS.ACK._.hash-123.stream.cons.100.200.150.123456789.100.token",
+        r"$JS.ACK.stream.cons.100.200.150.123456789.100",
+        r"$ABC.123.stream.cons.100.200.150.123456789.100",
+        r"$JS.ACK.stream.cons.100.200.150.123456789.100.ABC",
+        r"$JS.ACK.stream.cons.100", "",
+    ]
+    let errors = ""
+    for i in 0..replies.len() {
+        if i >= 5 {
+            go_row(mut errors, i, try want_error(try parse_metadata_view(replies[i]), .Invalid))
+        } else {
+            go_row(mut errors, i, try {
+                let m = parse_metadata_view(replies[i])?
+                let domain = if i < 3 { "domain" } else { "" }
+                let hash = if i < 4 { "hash-123" } else { "" }
+                check(m.domain == domain && m.account_hash == hash && m.stream == "stream" && m.consumer == "cons", "names")?
+                check(m.num_delivered == 100 && m.stream_seq == 200 && m.consumer_seq == 150 &&
+                      m.timestamp_ns == 123456789 && m.num_pending == 100, "ACK tokens")?
+            })
+        }
+    }
+    go_row(mut errors, 9, try {
+        let reply = "$first.token"
+        let _ = parse_metadata_view(reply)?
+        let before = std.perf.heap_allocs()
+        for _ in 0..100 { let _ = parse_metadata_view(reply)? }
+        let count = std.perf.heap_allocs() - before
+        check(count == 0, "expected no heap allocations, got $count over 100 parses")?
+    })
+    check(errors.is_empty(), errors)?
+}
+
+// The decoder leaves an incomplete frame in the receive buffer, instead of
+// storing a Go parser state enum. Check every split before the last byte.
+priv fn incomplete(raw: [u8]) fails { Error } {
+    let pos: u64 = 0
+    let msg = Message.empty()
+    for split in 1..raw.len() {
+        check(decode(raw[0..split], mut pos, mut msg)?.is_none() && pos == 0, "partial at $split")?
+    }
+}
+
+// @go nats.TestParserPing
+priv fn parser_ping() fails { Error } {
+    for raw in ["PING\r\n", "PING  \r  \n"] {
+        incomplete(raw)?
+        let pos: u64 = 0
+        let msg = Message.empty()
+        check(decode(raw, mut pos, mut msg)? is .Some(.Ping), "PING")?
+        check(pos == raw.len(), "consumed PING")?
+        check(decode("${raw}PING\r\n", mut pos, mut msg)? is .Some(.Ping) && pos == raw.len() + 6,
+              "second complete PING")?
+    }
+}
+
+// @go nats.TestParserErr
+priv fn parser_error() fails { Error } {
+    for raw in ["-ERR  'Any kind of error'\r\n", "-ERR 'Any error'\r\n"] {
+        incomplete(raw)?
+        let pos: u64 = 0
+        let msg = Message.empty()
+        let .Err(e) = try decode(raw, mut pos, mut msg) else { fail invalid("missing server error") }
+        check(pos == raw.len() && e.kind == .Server && e.reason == raw.trim(), "split error text")?
+    }
+}
+
+// @go nats.TestParserOK
+priv fn parser_ok() fails { Error } {
+    let raw = "+OKay\r\n"
+    incomplete(raw)?
+    let pos: u64 = 0
+    let msg = Message.empty()
+    check(decode(raw, mut pos, mut msg)? is .Some(.Ok), "accept +OKay")?
+    check(pos == raw.len(), "consumed +OKay")?
+}
+
+// @go nats.TestParserShouldFail
+priv fn parser_should_fail() fails { Error } {
+    let missed: Vec<str> = []
+    for raw in [
+        " PING", "POO", "Px", "PIx", "PINx", "POx", "PONx", "ZOO",
+        "Mx\r\n", "MSx\r\n", "MSGx\r\n", "MSG  foo\r\n", "MSG \r\n",
+        "MSG foo 1\r\n", "MSG foo bar 1\r\n", "MSG foo bar 1 baz\r\n",
+        "MSG foo 1 bar baz\r\n", "+x\r\n", "+Ox\r\n", "-x\r\n", "-Ex\r\n",
+        "-ERx\r\n", "-ERRx\r\n",
+    ] {
+        let pos: u64 = 0
+        let msg = Message.empty()
+        let parsed = try decode(raw, mut pos, mut msg)
+        if !(parsed is .Err(Error { kind: .Protocol, .. })) { missed.push(raw.trim()) }
+    }
+    check(missed.is_empty(), "wanted immediate parser errors for ${std.text.join(missed, ", ")}")?
+}
+
+priv fn patterned_body(n: u64) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyz"
+    let bytes: [u8] = alphabet
+    let tail = std.text.from_utf8_slice(bytes[0..(n % 26)]) ?? ""
+    "foo${repeated(alphabet, n / 26)}$tail"
+}
+
+// Small incomplete deliveries stay in the receive buffer. Test each
+// boundary from Go, including a whole body still awaiting its trailer.
+priv fn split_small(mut c: Client, mut msg: Message, body: str, reply: str, cuts: Vec<u64>)
+    needs { Network } fails { Error } {
+    let raw = "MSG a 1 $reply${body.len()}\r\n$body\r\n"
+    let bytes: [u8] = raw
+    let start = c.wire.pos
+    let count = c.stats.in_msgs
+    let size = c.stats.in_bytes
+    let offset = 0u64
+    for cut in cuts {
+        c.wire.rx.push_bytes(bytes[offset..cut])
+        check(decode_wire(mut c.wire, MAX_DATA, mut msg)?.is_none(), "incomplete delivery")?
+        check(c.wire.pos == start && std.bytes.eq(c.wire.rx.view_range(start, start + cut), bytes[0..cut]),
+              "partial envelope or payload lost at $cut")?
+        offset = cut
+    }
+    c.wire.rx.push_bytes(bytes[offset..raw.len()])
+    check(read_delivery(mut c, 1, deadline_ms(500), mut msg)?, "complete delivery")?
+    check(msg.sid == 1 && msg.subject == "a" && msg.reply == reply.trim(), "envelope")?
+    check(msg.text()? == body, "payload")?
+    check(c.stats.in_msgs == count + 1 && c.stats.in_bytes == size + body.len(), "parser totals")?
+    check(c.wire.pos == c.wire.rx.len() && c.wire.partial.total == 0, "parser reset")?
+}
+
+// Above 64 KiB the Blood wire moves the parsed fields and partial body
+// to a Fragment. Delay the CRLF so we can inspect that state before use.
+priv fn split_fragment(mut c: Client, mut msg: Message) needs { Network } fails { Error } {
+    let body = patterned_body(65536 + 100)
+    let size = c.stats.in_bytes
+    publish(mut c, "begin", "")?
+    send_pending(mut c)?
+    let end = deadline_ms(1000)
+    while c.wire.partial.total == 0 {
+        compact_input(mut c.wire)
+        read_wire(mut c.wire, end)?
+        check(decode_wire(mut c.wire, MAX_DATA, mut msg)?.is_none(), "early delivery")?
+    }
+    check(c.wire.partial.total == body.len() + 2 && c.wire.partial.message.sid == 1 &&
+          c.wire.partial.message.subject == "a" && c.wire.partial.message.reply == "b", "partial MSG fields")?
+    publish(mut c, "more", "")?
+    want_error(try read_delivery(mut c, 1, deadline_ms(250), mut msg), .Timeout)?
+    check(c.wire.partial.total == body.len() + 2 && c.wire.partial.message.text()? == body, "fragment contents")?
+    check(c.stats.in_msgs == 4 && c.stats.in_bytes == size, "counted message before trailer")?
+    publish(mut c, "trailer", "")?
+    check(read_delivery(mut c, 1, deadline_ms(1000), mut msg)? && msg.text()? == body, "fragment resume")?
+    check(c.wire.partial.total == 0 && c.wire.partial.message.data.is_empty(), "fragment not released")?
+    check(c.stats.in_msgs == 5 && c.stats.in_bytes == size + body.len(), "fragment totals")?
+}
+
+// @go nats.TestParserSplitMsg wire.split-body
+priv fn parser_split() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    flush(mut c)?
+    let msg = Message.empty()
+    for bad in ["MSG a\r\n", "MSG a b c\r\n"] {
+        let pos: u64 = 0
+        check((try decode(bad, mut pos, mut msg)).is_err(), "bad MSG")?
+    }
+    split_small(mut c, mut msg, "foo", "", [5, 12])?
+    split_small(mut c, mut msg, "foo", "", [13])?
+    split_small(mut c, mut msg, "foobar", "", [13, 15])?
+    let big = patterned_body(4096 + 100)
+    let line = "MSG a 1 b ${big.len()}\r\n"
+    split_small(mut c, mut msg, big, "b ", [line.len() + 3, line.len() + big.len()])?
+    split_fragment(mut c, mut msg)?
+}
+
+// @go nats.TestNormalizeError
+priv fn normalize_errors() fails { Error } {
+    for expected in ["Typical Error", "Trim Surrounding Spaces", "Trim Surrounding Spaces Without Quotes",
+                     "Error Without Quotes", "Error With Quote Only On Left", "Error With Quote Only On Right"] {
+        let line = match expected {
+            "Typical Error" => "-ERR '$expected'",
+            "Trim Surrounding Spaces" => "-ERR    '$expected'   ",
+            "Trim Surrounding Spaces Without Quotes" => "-ERR    $expected   ",
+            "Error With Quote Only On Left" => "-ERR '$expected",
+            "Error With Quote Only On Right" => "-ERR $expected'",
+            _ => "-ERR $expected",
+        }
+        check(server_error(line).normalized_reason() == expected, "strip -ERR prefix, whitespace and quotes")?
+    }
+}
+
+// @go nats.TestValidateSubject
+priv fn nats_subjects() needs { std.sys.Stdio } fails { Error } {
+    let subjects = [
+        "foo", "foo.bar.baz", "metrics.production.server01.cpu.usage.percent",
+        "", "foo bar", "foo\tbar", "foo\rbar", "foo\nbar", " foo", "foo ", "\tfoo", "foo\n",
+        "foo.*.bar.>", "foo-bar-baz", "foo_bar_baz",
+    ]
+    let errors = ""
+    for i in 0..subjects.len() {
+        let ok = (try validate_subject(subjects[i], true)).is_ok()
+        go_row(mut errors, i, try check(ok == (i < 3 || i >= 12), "subject ${subjects[i]}"))
+    }
+    check(errors.is_empty(), errors)?
+}

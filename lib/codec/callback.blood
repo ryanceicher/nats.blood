@@ -1,0 +1,64 @@
+namespace nats
+
+/// Function pointers for a registry of dynamically selected handlers.
+/// Notifications accept no data and cannot handle a NATS delivery. Use
+/// EncodedClient.listen for closures with captures, effects or failures.
+@derive(Copy)
+pub enum EncodedCallback<T> {
+    Notify(fn() -> Flow),
+    Raw(fn(Message) -> Flow),
+    Payload(fn(T) -> Flow),
+    Subject(fn(str, T) -> Flow),
+    Reply(fn(str, str, T) -> Flow),
+}
+
+/// A value or channel was supplied where a function was expected.
+/// This is a wiring error, separate from subscription failures.
+@derive(Copy)
+pub struct NotCallable {}
+
+pub fn Binding.callback<T: std.Portable>(cb: EncodedCallback<T>) -> Binding<T> {
+    Binding { data: .None, stream: .None, handler: .Some(cb) }
+}
+
+@derive(Copy)
+pub struct EncodedSubscription<T: std.Portable> {
+    priv client: EncodedClient,
+    priv handler: EncodedCallback<T>,
+    priv id: u64,
+}
+
+pub fn EncodedSubscription.sid<T: std.Portable>(sub: EncodedSubscription<T>) -> u64 { sub.id }
+
+/// Resolve the binding before touching the connection. A missing registry
+/// entry and a notification have distinct diagnostics. Supplying data in
+/// place of a function raises NotCallable even on a closed connection.
+pub fn EncodedClient.subscribe_callback<T: std.Portable + WireValue>(client: EncodedClient,
+        subject: str, target: Option<Binding<T>>, queue: str = "")
+    -> EncodedSubscription<T> from { client, target } needs { std.sys.Clock } fails { Error, NotCallable } {
+    let .Some(binding) = target else { fail invalid("message handler required") }
+    let .Some(cb) = binding.handler else { fail NotCallable {} }
+    if cb is .Notify(_) { fail invalid("message handler requires at least one argument") }
+    let id = client.queue_subscribe(subject, queue)?
+    EncodedSubscription { client, handler: cb, id }
+}
+
+pub fn EncodedSubscription.listen<T: std.Portable + WireValue + std.Storable>(sub: EncodedSubscription<T>, idle_ms: u64)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    if sub.handler is .Raw(run) {
+        return sub.client.listen_raw(sub.id, idle_ms) { mut m => run(m) }?
+    }
+    sub.client.listen<T>(sub.id, idle_ms) { m, move value =>
+        match sub.handler {
+            .Payload(run) => run(value),
+            .Subject(run) => run(m.subject, value),
+            .Reply(run) => run(m.subject, m.reply, value),
+            _ => fail handler_required(),
+        }
+    }?
+}
+
+pub fn EncodedSubscription.unsubscribe<T: std.Portable>(sub: EncodedSubscription<T>)
+    needs { std.sys.Clock } fails { Error } {
+    sub.client.connection.unsubscribe(sub.id)?
+}

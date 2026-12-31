@@ -1,0 +1,121 @@
+namespace nats
+
+test "bulk posts charge the whole vector including spare capacity" {
+    let bus = SharedClient.with_options(SharedOptions { capacity: 2, max_queued_bytes: 2048 })?
+    defer release_shared(move bus)
+    let items: Vec<Message> = Vec.with_capacity(100)
+    items.push(Message.new("item", "data"))
+    assert (try bus.post_batch(move items)) is .Err(Error { kind: .Busy, .. })
+    assert bus.queued_bytes() == 0 && bus.queued_commands() == 0
+}
+
+test "shared command queue applies backpressure and closes without a driver" {
+    let bus = SharedClient.new(2, 100)?
+    defer release_shared(move bus)
+    bus.post("a", "first")?
+    bus.post("a", "second")?
+    assert (try bus.post("a", "third")) is .Err(Error { kind: .Busy, .. })
+    bus.stop()
+    assert (try bus.post("a", "fourth")) is .Err(Error { kind: .Closed, .. })
+}
+
+test "shared queue charges reserved payload capacity and rolls back rejection" {
+    let bus = SharedClient.with_options(SharedOptions { capacity: 2, max_queued_bytes: 1024 })?
+    defer release_shared(move bus)
+    let m = Message { subject: "a", data: std.bytes.Bytes.with_capacity(1024) }
+    assert (try bus.post_msg(move m)) is .Err(Error { kind: .Busy, .. })
+    assert bus.queued_bytes() == 0 && bus.queued_commands() == 0
+    bus.post("a", "one")?
+    bus.post("a", "two")?
+    let used = bus.queued_bytes()
+    assert used >= 8 && bus.queued_commands() == 2
+    assert (try bus.post("a", "three")) is .Err(Error { kind: .Busy, .. })
+    assert bus.queued_bytes() == used
+    let pressure = bus.queue_stats()
+    assert pressure == CommandQueueStats {
+        queued_commands: 2, capacity: 2, reserved_bytes: used, max_queued_bytes: 1024,
+        full_rejections: 1, byte_rejections: 1, driver_busy: 0,
+    }
+    finish_driver(bus)
+    assert (try bus.post("a", "closed")) is .Err(Error { kind: .Closed, .. })
+    assert (try bus.post("a b", "invalid")) is .Err(Error { kind: .Invalid, .. })
+    pressure.queued_commands = 0
+    pressure.reserved_bytes = 0
+    assert bus.queue_stats() == pressure
+}
+
+test "expired shared pulls never enter the command queue" {
+    let bus = SharedClient.new(4, 20)?
+    defer release_shared(move bus)
+    provide { std.sys.Clock.Live } {
+        let js = JetStream {}
+        let key = Consumer { stream: "JOBS", name: "worker" }
+        let opts = FetchOptions { deadline_ns: 0, wait_ms: 10 }
+        let first = try bus.start_fetch(js, key, opts)
+        match move first {
+            .Err(e) => assert e.kind == .Timeout,
+            .Ok(f) => {
+                let SharedFetch { .. } = f
+                fail invalid("started an expired pull")
+            },
+        }
+        assert (try bus.fetch(js, key, opts)) is .Err(Error { kind: .Timeout, .. })
+        assert bus.queued_commands() == 0 && bus.queued_bytes() == 0
+    }
+}
+
+test "shared requests belong to one queue even before the driver starts" {
+    let a = SharedClient.new(2, 1000)?
+    defer release_shared(move a)
+    let b = SharedClient.new(2, 1000)?
+    defer release_shared(move b)
+    provide { std.sys.Clock.Live } {
+        let request = a.request_async("jobs", Headers {}, "queued", 5000)?
+        defer release_shared_request(a, move request)
+        assert (try request.wait_timeout(b, 0)) is .Err(Error { kind: .Invalid, .. })
+        assert (try request.cancel(b)) is .Err(Error { kind: .Invalid, .. })
+        assert !request.ready() && !request.finished()
+        assert request.wait_timeout(a, 0)?.is_none()
+        request.cancel(a)?
+        assert request.finished()
+        assert a.cancelled.load(.Acquire) && !b.cancelled.load(.Acquire)
+    }
+}
+
+test "releasing a shared request cannot wake an unrelated queue" {
+    let a = SharedClient.new(2, 1000)?
+    defer release_shared(move a)
+    let b = SharedClient.new(2, 1000)?
+    defer release_shared(move b)
+    provide { std.sys.Clock.Live } {
+        let request = a.request_async("jobs", Headers {}, "work", 5000)?
+        release_shared_request(b, move request)
+        assert !b.cancelled.load(.Acquire)
+        let .Ok(cmd) = a.commands.try_recv() else { fail invalid("missing request") }
+        defer drop_command(move cmd)
+        release_job(a, cmd.charge)
+        assert cmd.sender is .Some(p) && abandoned(p)
+    }
+}
+
+test "stop before startup releases admission and settles every queued request" {
+    let bus = SharedClient.new(4, 30000)?
+    defer release_shared(move bus)
+    provide { std.sys.Clock.Live } {
+        let first = bus.request_async("work", Headers {}, "one", 30000)?
+        defer release_shared_request(bus, move first)
+        bus.post("work", "queued")?
+        let other = bus.request_async("work", Headers {}, "two", 30000)?
+        defer release_shared_request(bus, move other)
+        assert bus.queued_commands() == 3 && bus.queued_bytes() > 0
+        bus.stop()
+        bus.stop()
+        assert first.ready() && other.ready()
+        assert (try first.wait_timeout(bus, 0)) is .Err(Error { kind: .Closed, .. })
+        assert (try other.wait(bus)) is .Err(Error { kind: .Closed, .. })
+        assert bus.queued_commands() == 0 && bus.queued_bytes() == 0
+        assert bus.next_event() is .Some(Event { kind: .Closed, .. })
+        assert bus.next_event().is_none()
+        assert bus.failure().is_none() && bus.is_closed()
+    }
+}

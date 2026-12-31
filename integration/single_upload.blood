@@ -1,0 +1,58 @@
+namespace verify
+
+// A single wildcard reply subscription must cover the metadata check,
+// chunk acknowledgment, optimistic commit and removal of old chunks.
+priv fn single_sizes(put: [u8] -> (nats.ObjectInfo, str, u64) fails E) fails { nats.Error, E } {
+    for size in [0u64, 1u64, 16384u64, 131072u64, 0u64] {
+        let data = std.bytes.Bytes.zeroed(size)
+        let (info, digest, count) = put(data.view_of())?
+        let n = if size == 0 { 0u64 } else { 1u64 }
+        expect(info.size == size && info.chunks == n, "wrong single upload size")?
+        expect(digest == info.digest, "wrong single upload digest")?
+        expect(count == 1 + n, "stale chunks after replacement")?
+    }
+}
+
+priv fn single_errors(put: () -> Result<nats.ObjectInfo, nats.Error>) fails { nats.Error } {
+    let kinds: Vec<nats.ErrorKind> = [.Protocol, .Protocol, .Protocol, .Timeout, .Conflict, .Protocol, .Timeout]
+    for kind in kinds {
+        let .Err(e) = put() else { fail invalid("accepted invalid single upload") }
+        expect(e.kind == kind, "wrong upload error (${e.kind} vs $kind)")?
+    }
+}
+
+priv fn single_chunk_limit(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let store = js.create_object_store(mut c, nats.ObjectStoreConfig { bucket: "ONE", storage: .Memory })?
+    single_sizes() { data =>
+        let info = store.put_bytes(mut c, "single", data)?
+        (info, store.info(mut c, "single")?.digest, store.status(mut c)?.info.state.messages)
+    }?
+    js.delete_object_store(mut c, "ONE")?
+}
+
+priv fn single_chunk_failures(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let js = nats.JetStream { timeout_ms: 350, ack_timeout_ms: .Some(250) }
+    let store = js.object_store(mut c, "ONE")?
+    single_errors() { try store.put_bytes(mut c, "k", "abc") }?
+    nats.flush(mut c)?
+}
+
+priv fn shared_single_chunk(bus: nats.SharedClient, failure: bool)
+    needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        if failure {
+            let js = nats.JetStream { timeout_ms: 350, ack_timeout_ms: .Some(250) }
+            let store = js.shared().object_store("ONE")?
+            single_errors() { try store.put_bytes("k", "abc") }?
+            bus.flush()?
+        } else {
+            let js = nats.SharedJetStream {}
+            let store = js.create_object_store(nats.ObjectStoreConfig { bucket: "ONE", storage: .Memory })?
+            single_sizes() { data =>
+                let info = store.put_bytes("single", data)?
+                (info, store.info("single")?.digest, store.status()?.info.state.messages)
+            }?
+            js.delete_object_store("ONE")?
+        }
+    }
+}

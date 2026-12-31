@@ -1,0 +1,113 @@
+namespace nats
+
+pub struct MsgMetadata {
+    stream: str,
+    consumer: str,
+    domain: str = "",
+    account_hash: str = "",
+    num_delivered: u64,
+    stream_seq: u64,
+    consumer_seq: u64,
+    timestamp_ns: u64,
+    num_pending: u64,
+}
+
+/// Parse both ACK subject versions. Newer servers insert a domain and
+/// account hash and may append an opaque token after the pending count.
+pub fn parse_metadata(reply: str) -> MsgMetadata fails { Error } {
+    let fields = parse_metadata_view(reply)?
+    MsgMetadata {
+        stream: fields.stream.to_owned(), consumer: fields.consumer.to_owned(),
+        domain: fields.domain.to_owned(), account_hash: fields.account_hash.to_owned(),
+        num_delivered: fields.num_delivered, stream_seq: fields.stream_seq, consumer_seq: fields.consumer_seq,
+        timestamp_ns: fields.timestamp_ns, num_pending: fields.num_pending,
+    }
+}
+
+pub fn Message.metadata(m: Message) -> MsgMetadata fails { Error } { parse_metadata(m.reply)? }
+pub fn Message.acknowledged(m: Message) -> bool { m.acked }
+
+priv fn check_ack(m: Message) fails { Error } {
+    if m.acked { fail Error { kind: .AlreadyAcked, reason: "message already acknowledged" } }
+    if m.ack_disabled { fail invalid("consumer does not require acknowledgments") }
+    if m.reply.is_empty() { fail invalid("message has no reply subject") }
+    if !m.reply.starts_with(r"$JS.ACK.") && m.sid == 0 { fail invalid("not a JetStream delivery") }
+}
+
+priv fn ack_reply(mut m: Message, mut c: Client, command: str, final_ack: bool, send: bool)
+    needs { Network } fails { Error } {
+    check_ack(m)?
+    check_open(c)?
+    let only_acks = c.tx.len() == c.buffered_acks
+    publish(mut c, m.reply, command)?
+    if send { send_pending(mut c)? }
+    else if only_acks { c.buffered_acks = c.tx.len() }
+    if final_ack { m.acked = true }
+}
+
+pub fn Message.ack(mut m: Message, mut c: Client) needs { Network } fails { Error } {
+    ack_reply(mut m, mut c, "+ACK", true, true)?
+}
+
+/// Batch acknowledgments until the next socket read, send_pending or flush.
+pub fn Message.ack_buffered(mut m: Message, mut c: Client) needs { Network } fails { Error } {
+    ack_reply(mut m, mut c, "+ACK", true, false)?
+}
+
+/// Ask the server to confirm receipt of the acknowledgment.
+pub fn Message.double_ack(mut m: Message, mut c: Client, timeout_ms: u64) needs { Network } fails { Error } {
+    check_ack(m)?
+    let response = control_request(mut c, m.reply, "+ACK", deadline_ms(timeout_ms))?
+    if response.headers.status >= 300 { fail failure_status(response.headers) }
+    m.acked = true
+}
+
+pub fn Message.in_progress(mut m: Message, mut c: Client) needs { Network } fails { Error } {
+    ack_reply(mut m, mut c, "+WPI", false, true)?
+}
+
+pub fn Message.nak(mut m: Message, mut c: Client) needs { Network } fails { Error } {
+    ack_reply(mut m, mut c, "-NAK", true, true)?
+}
+
+pub fn Message.nak_with_delay(mut m: Message, mut c: Client, delay_ms: u64)
+    needs { Network } fails { Error } {
+    if delay_ms > 9223372036854 { fail invalid("redelivery delay too large") }
+    m.nak_with_delay_ns(mut c, delay_ms * 1000000)?
+}
+
+priv fn nak_command(delay_ns: u64) -> str fails { Error } {
+    if delay_ns > 9223372036854775807 { fail invalid("redelivery delay too large") }
+    if delay_ns == 0 { return "-NAK" }
+    "-NAK {\"delay\": $delay_ns}"
+}
+
+/// Specify the exact nanosecond delay used by the JetStream protocol.
+pub fn Message.nak_with_delay_ns(mut m: Message, mut c: Client, delay_ns: u64)
+    needs { Network } fails { Error } {
+    ack_reply(mut m, mut c, nak_command(delay_ns)?, true, true)?
+}
+
+pub fn Message.term(mut m: Message, mut c: Client) needs { Network } fails { Error } {
+    ack_reply(mut m, mut c, "+TERM", true, true)?
+}
+
+pub fn Message.term_with_reason(mut m: Message, mut c: Client, reason: str) needs { Network } fails { Error } {
+    if reason.is_empty() { m.term(mut c)?; return }
+    ack_reply(mut m, mut c, "+TERM $reason", true, true)?
+}
+
+test "JetStream metadata accepts legacy and domain formats" {
+    let old = parse_metadata(r"$JS.ACK.ORDERS.worker.2.14.10.1700000000000000001.3")?
+    assert old.num_delivered == 2 && old.stream_seq == 14 && old.consumer_seq == 10
+    assert old.stream == "ORDERS" && old.consumer == "worker" && old.domain.is_empty()
+    assert old.timestamp_ns == 1700000000000000001
+    let recent = parse_metadata(r"$JS.ACK.eu.hash.ORDERS.worker.1.12.6.789.2.token")?
+    assert recent.domain == "eu" && recent.account_hash == "hash" && recent.num_pending == 2
+    let no_domain = parse_metadata(r"$JS.ACK._.h.S.C.1.1.1.100.0")?
+    assert no_domain.domain == "" && no_domain.stream == "S"
+    for bad in [r"$JS.ACK.1", r"$JS.ACK.S.C.1.x.3.4.5", "wrong.ACK.S.C.1.2.3.4.5", r"$JS.ACK.S.C.1.2.3.4.5.6"] {
+        let result = try parse_metadata(bad)
+        assert result.is_err()
+    }
+}

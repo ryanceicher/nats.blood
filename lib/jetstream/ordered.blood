@@ -1,0 +1,159 @@
+namespace nats
+
+/// Ordered consumers are ephemeral, single-replica and memory-backed. They
+/// detect gaps using consumer sequence, since filters may skip stream entries.
+@derive(std.Json)
+pub struct OrderedConfig {
+    filter_subjects: Vec<str> = [],
+    deliver_policy: DeliverPolicy = .All,
+    opt_start_seq: u64 = 0,
+    @std.Json(omit_empty) opt_start_time: Option<str> = .None,
+    /// Push delivery supports original timing. Ordered pull cursors use
+    /// immediate replay on both creation and recovery, matching nats.go.
+    replay_policy: ReplayPolicy = .Instant,
+    inactive_threshold: u64 = 300000000000,
+    headers_only: bool = false,
+    metadata: Map<str, str> = Map.new(),
+    @std.Json(omit_empty) name_prefix: str = "",
+}
+
+/// Read the numeric suffix of an ordered consumer name. Zero denotes
+/// a missing, invalid or overflowing serial. Ownership checks still use
+/// the entire consumer name and stream, including the generated prefix.
+pub fn ordered_serial(name: str) -> u64 {
+    let start = name.len()
+    while start > 0 && name.byte(start - 1) != '_' { start -= 1 }
+    if start == 0 || start == name.len() { return 0 }
+    let bytes: [u8] = name
+    decimal(bytes[start..bytes.len()]) ?? 0
+}
+
+priv struct OrderedState {
+    config: OrderedConfig,
+    prefix: str,
+    owner: str = "",
+    serial: u64 = 1,
+    stream_seq: u64 = 0,
+    consumer_seq: u64 = 0,
+}
+
+// New and Last are relative to creation. Before the first delivery a
+// replacement must use the original server-selected position, including
+// the valid zero position on a previously empty stream.
+priv fn initial_ordered_sequence(info: ConsumerInfo) -> u64 {
+    if info.delivered.consumer_seq != 0 || info.delivered.stream_seq == std.u64.MAX { return 0 }
+    info.delivered.stream_seq + 1
+}
+
+priv fn pin_ordered_start(mut state: OrderedState, seq: u64) {
+    if seq != 0 && (state.config.deliver_policy == .New || state.config.deliver_policy == .Last) {
+        state.config.deliver_policy = .ByStartSequence
+        state.config.opt_start_seq = seq
+    }
+}
+
+priv fn ordered_config(o: OrderedState) -> ConsumerConfig {
+    let cfg = ConsumerConfig {
+        name: "${o.prefix}_${o.serial}",
+        ack_policy: .None, num_replicas: 1, mem_storage: true,
+        inactive_threshold: o.config.inactive_threshold,
+        headers_only: o.config.headers_only,
+        metadata: o.config.metadata.clone(),
+        filter_subjects: o.config.filter_subjects.clone(),
+    }
+    // Creation is idempotent for equal configs. Keep independent cursors
+    // with the same user prefix from binding the same server consumer.
+    if !o.owner.is_empty() { cfg.description = "ordered-${o.owner}" }
+    if o.stream_seq == 0 {
+        cfg.deliver_policy = o.config.deliver_policy
+        if cfg.deliver_policy == .ByStartSequence { cfg.opt_start_seq = o.config.opt_start_seq }
+        if cfg.deliver_policy == .ByStartTime { cfg.opt_start_time = o.config.opt_start_time.clone() }
+        if cfg.deliver_policy == .LastPerSubject && cfg.filter_subjects.is_empty() {
+            cfg.filter_subject = ">"
+        }
+    } else {
+        cfg.deliver_policy = .ByStartSequence
+        cfg.opt_start_seq = o.stream_seq + 1
+    }
+    if cfg.filter_subjects.len() == 1 {
+        cfg.filter_subject = cfg.filter_subjects[0].clone()
+        cfg.filter_subjects.clear()
+    }
+    cfg
+}
+
+priv fn retire_ordered(js: JetStream, mut c: Client, key: Consumer) needs { Network } {
+    if c.status != .Connected { return }
+    let result = try js.delete_consumer(mut c, key)
+    if result is .Err(e) && !e.is_not_found() {
+        c.last_error = .Some(e.clone())
+        event(mut c, error_event(.ServerError, e))
+    }
+}
+
+priv fn reset_ordered(mut s: Messages, mut c: Client) needs { Network } fails { Error } {
+    let .Some(state) = s.ordered.take() else { fail invalid("not an ordered subscription") }
+    let config = try next_ordered_config(mut state)
+    s.ordered = .Some(state)
+    let cfg = match config { .Ok(value) => value, .Err(e) => fail e }
+    let next = s.js.create_consumer(mut c, s.consumer.stream, cfg)?
+    retire_ordered(s.js, mut c, s.consumer)
+    s.consumer = next.consumer()
+}
+
+priv fn advance_ordered(mut ordered: Option<OrderedState>, key: Consumer, m: Message) -> bool fails { Error } {
+    if ordered.is_none() { return true }
+    let md = m.metadata_view()?
+    let .Some(state) = ordered.take() else { return true }
+    let valid = accept_ordered(mut state, key, md)
+    ordered = .Some(state)
+    valid
+}
+
+priv fn accept_ordered(mut state: OrderedState, key: Consumer, md: MsgMetadataView) -> bool {
+    if state.consumer_seq == std.u64.MAX || md.consumer != key.name || md.stream != key.stream ||
+       md.consumer_seq != state.consumer_seq + 1 || md.stream_seq <= state.stream_seq { return false }
+    state.stream_seq = md.stream_seq
+    state.consumer_seq = md.consumer_seq
+    true
+}
+
+priv fn advance_cursor(mut s: Messages, m: Message) -> bool fails { Error } {
+    advance_ordered(mut s.ordered, s.consumer, m)?
+}
+
+priv fn ordered_state(cfg: OrderedConfig) -> OrderedState needs { std.sys.Random } fails { Error } {
+    let id = random_id()?
+    let prefix = if cfg.name_prefix.is_empty() { id.clone() } else { cfg.name_prefix.clone() }
+    valid_name(prefix)?
+    if prefix.len() > 234 { fail invalid("ordered consumer prefix too long") }
+    let owner = if cfg.name_prefix.is_empty() { "" } else { id }
+    OrderedState { config: cfg.clone(), prefix, owner }
+}
+
+priv fn alternate_prefix(mut state: OrderedState) {
+    state.prefix.push("_${state.owner}")
+    state.owner = ""
+}
+
+pub fn JetStream.ordered_messages(js: JetStream, mut c: Client, stream: str, cfg: OrderedConfig,
+                                  opts: ConsumeOptions) -> Messages needs { Network } fails { Error } {
+    validate_consume(opts)?
+    ordered_fetch_options(opts.fetch)?
+    let p = js.ordered_consumer(mut c, stream, cfg)?
+    p.into_messages(mut c, opts)?
+}
+
+
+// A deleted consumer can disappear between accepting a prefetched request
+// and sending the first data or status frame. Detect this silent loss while
+// there is still time to resume from the last delivered stream sequence.
+// Preserve explicit settings, including Some(0) for disabled heartbeats.
+priv fn ordered_feed_options(opts: ConsumeOptions) -> ConsumeOptions fails { Error } {
+    ordered_fetch_options(opts.fetch)?
+    let chosen = opts.clone()
+    if uses_prefetch(opts) && !opts.fetch.no_wait && opts.fetch.heartbeat_ms.is_none() && opts.fetch.wait_ms >= 200 {
+        chosen.fetch.heartbeat_ms = .Some(std.num.min(500u64, opts.fetch.wait_ms / 2))
+    }
+    chosen
+}

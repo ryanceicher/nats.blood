@@ -1,0 +1,236 @@
+namespace nats
+
+pub fn servers(c: Client) -> Vec<str> {
+    let urls: Vec<str> = []
+    for ep in c.servers { urls.push(redacted(ep)) }
+    urls
+}
+
+pub fn discovered_servers(c: Client) -> Vec<str> {
+    let urls: Vec<str> = []
+    for ep in c.servers { if ep.discovered { urls.push(redacted(ep)) } }
+    urls
+}
+
+priv fn discover(mut c: Client) { apply_discovery(mut c, false) }
+
+priv fn apply_discovery(mut c: Client, initial: bool) {
+    if c.restoring { return }
+    if c.info.entering_lame_duck {
+        c.info.entering_lame_duck = false
+        event(mut c, Event { kind: .LameDuck })
+    }
+    if !c.info.tls_version.is_empty() { c.options.tls.enabled = true }
+    if !c.info.topology_changed { return }
+    c.info.topology_changed = false
+    if c.options.ignore_discovered { return }
+    // An INFO list replaces the previous discovery set. Explicit seeds
+    // and the actual live endpoint survive a topology update.
+    let listed: Map<str, bool> = Map.new()
+    for raw in c.info.connect_urls { listed.insert(raw.clone(), true) }
+    let current = authority(c.current)
+    c.servers.retain { ep =>
+        !ep.discovered || authority(ep) == current || listed.contains(authority(ep))
+    }
+    let secure = c.options.tls.enabled
+    if c.current.scheme == "wss" {
+        for peer in mut c.servers {
+            if peer.discovered && listed.contains(authority(peer)) { peer.scheme = "wss" }
+        }
+    }
+    let added = add_peers(mut c.servers, c.current, c.info.connect_urls, secure)
+    if added.is_empty() { return }
+    if c.options.randomize {
+        // Keep the first seed fixed. Each client has a random inbox ID.
+        let rng = std.rand.seeded(c.inbox_id ^ c.stats.in_msgs ^ c.servers.len())
+        for i in 2..c.servers.len() { c.servers.swap(i, rng.below(i) + 1) }
+    }
+    for url in added {
+        let update = Event { kind: .Discovered, detail: url.clone() }
+        // Initial topology belongs in the snapshot, not in change callbacks.
+        if initial { remember_event(mut c, move update) }
+        else { event(mut c, move update) }
+    }
+}
+
+priv fn add_peers(mut targets: Vec<Endpoint>, parent: Endpoint, urls: Vec<str>, secure: bool) -> Vec<str> {
+    let added: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for ep in targets { seen.insert(authority(ep), true) }
+    for raw in urls {
+        if targets.len() >= 1024 { break }
+        let .Ok(ep) = try parse_url(raw) else { continue }
+        let ws = uses_websocket(parent)
+        ep.scheme = if secure && !ws { "tls" } else { parent.scheme.clone() }
+        ep.require_wss = ws && secure
+        ep.path = parent.path.clone()
+        let key = authority(ep)
+        if seen.contains(key) { continue }
+        seen.insert(key, true)
+        ep.discovered = true
+        ep.user = parent.user.clone()
+        ep.password = parent.password.clone()
+        ep.token = parent.token.clone()
+        if secure && (try std.sys.SocketAddr.parse_ip(ep.host, ep.port)).is_ok() {
+            if !parent.tls_name.is_empty() { ep.tls_name = parent.tls_name.clone() }
+            else if (try std.sys.SocketAddr.parse_ip(parent.host, parent.port)).is_err() {
+                ep.tls_name = parent.host.clone()
+            }
+        }
+        added.push(redacted(ep))
+        targets.push(ep)
+    }
+    added
+}
+
+priv fn uses_websocket(ep: Endpoint) -> bool { ep.scheme == "ws" || ep.scheme == "wss" }
+
+priv fn requires_tls(ep: Endpoint) -> bool { ep.scheme == "tls" || ep.scheme == "wss" || ep.require_wss }
+
+priv fn endpoints(options: Options) -> Vec<Endpoint> needs { std.sys.Clock } fails { Error } {
+    let targets: Vec<Endpoint> = []
+    if !options.primary.is_empty() { targets.push(parse_url(options.primary)?) }
+    let fixed = targets.len()
+    if targets.is_empty() && options.servers.is_empty() { targets.push(parse_url(DEFAULT_URL)?) }
+    for list in options.servers {
+        for raw in list.split(",") {
+            targets.push(parse_url(raw)?)
+        }
+    }
+    if targets.is_empty() { fail invalid("no NATS server addresses") }
+    let secure = wants_tls(options.tls)
+    let websocket = uses_websocket(targets[0])
+    for ep in targets {
+        if !(options.identity is .None) && (!ep.token.is_empty() || (!ep.user.is_empty() && !(options.identity is .Login(_)))) {
+            fail invalid("URL credentials conflict with configured identity")
+        }
+        if uses_websocket(ep) != websocket {
+            fail invalid("WebSocket and TCP servers cannot share a connection pool")
+        }
+        if requires_tls(ep) { secure = true }
+    }
+    if secure {
+        for ep in mut targets {
+            if websocket { ep.require_wss = true }
+            else { ep.scheme = "tls" }
+        }
+    }
+    if options.randomize {
+        let rng = std.rand.seeded(std.sys.Clock.now())
+        for i in (fixed + 1)..targets.len() { targets.swap(i, fixed + rng.below(i + 1 - fixed)) }
+    }
+    targets
+}
+
+pub struct Server {
+    url: str,
+    discovered: bool,
+    connected: bool,
+    did_connect: bool,
+    reconnects: u64,
+    last_error: Option<Error>,
+}
+
+/// Explicitly include the selected URL's userinfo. Treat this result as a
+/// secret. Snapshots, diagnostics and connected_url always omit userinfo.
+pub fn connected_url_with_userinfo(c: Client) -> str {
+    let ep = c.current
+    let url = "${ep.scheme}://"
+    if !ep.user.is_empty() {
+        std.enc.push_percent(mut url, ep.user, .Component)
+        url.push(":")
+        std.enc.push_percent(mut url, ep.password, .Component)
+        url.push("@")
+    } else if !ep.token.is_empty() {
+        std.enc.push_percent(mut url, ep.token, .Component)
+        url.push("@")
+    }
+    url.push(authority(ep))
+    url.push(ep.path)
+    url
+}
+
+priv fn session_scheme(ep: Endpoint) -> str {
+    if ep.require_wss { "wss" } else { ep.scheme.clone() }
+}
+
+priv fn connected_endpoint(ep: Endpoint) -> Endpoint {
+    Endpoint {
+        host: ep.host.clone(), port: ep.port, path: ep.path.clone(),
+        scheme: session_scheme(ep), tls_name: ep.tls_name.clone(),
+        user: ep.user.clone(), password: ep.password.clone(), token: ep.token.clone(),
+    }
+}
+
+priv fn same_endpoint(a: Endpoint, b: Endpoint) -> bool {
+    a.host == b.host && a.port == b.port && session_scheme(a) == session_scheme(b) && a.path == b.path
+}
+
+// The live server is kept separately. After a pool replacement the next
+// dial starts with the first new seed if the old endpoint is no longer listed.
+priv fn rotation_start(c: Client) -> u64 {
+    for i in 0..c.servers.len() {
+        if same_endpoint(c.servers[i], c.current) { return i }
+    }
+    c.servers.len() - 1
+}
+
+priv fn server_snapshot(ep: Endpoint, connected: bool) -> Server {
+    Server {
+        url: redacted(ep), discovered: ep.discovered, connected,
+        did_connect: ep.did_connect, reconnects: ep.reconnects, last_error: ep.error.clone(),
+    }
+}
+
+pub fn server_pool(c: Client) -> Vec<Server> {
+    let result: Vec<Server> = []
+    for ep in c.servers {
+        result.push(server_snapshot(ep, c.status == .Connected && same_endpoint(c.current, ep)))
+    }
+    result
+}
+
+pub fn connected_addr(c: Client) -> str {
+    if c.status == .Closed || c.status == .Disconnected { return "" }
+    let .Some(addr) = c.wire.stream.socket.remote else { return "" }
+    addr.text()
+}
+
+/// Numeric local host and port. Empty for a custom transport that does not
+/// expose an IP endpoint. No DNS lookup or broker-reported IP is involved.
+pub fn local_addr(c: Client) -> str {
+    if c.status == .Closed || c.status == .Disconnected { return "" }
+    c.wire.stream.socket.local.clone()
+}
+
+pub fn local_port(c: Client) -> u16 needs { std.sys.Net } fails { Error } {
+    check_open(c)?
+    let .Some(fd) = c.wire.stream.socket.fd else { fail driver_closed() }
+    std.sys.Net.local_port(fd) catch { e => fail network_error(e) }
+}
+
+/// Validate the complete replacement before changing anything. Updating
+/// the seed list leaves the live socket alone until the next reconnect.
+pub fn set_server_pool(mut c: Client, urls: Vec<str>) needs { std.sys.Clock } fails { Error } {
+    if c.status == .Closed || c.status == .Draining { fail Error { kind: .Closed, reason: "connection closing" } }
+    if urls.is_empty() { fail invalid("server pool cannot be empty") }
+    let opts = c.options.clone()
+    opts.primary = ""
+    opts.servers = urls.clone()
+    opts.randomize = false
+    let pool = endpoints(opts)?
+    if uses_websocket(pool[0]) != c.info.websocket { fail invalid("cannot change connection transport family") }
+    for ep in mut pool {
+        for old in c.servers {
+            if same_endpoint(old, ep) {
+                ep.did_connect = old.did_connect
+                ep.reconnects = old.reconnects
+                ep.error = old.error.clone()
+                break
+            }
+        }
+    }
+    if requires_tls(pool[0]) { c.options.tls.enabled = true }
+    c.servers = pool
+    c.pool_revision += 1
+}

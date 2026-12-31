@@ -1,0 +1,72 @@
+namespace nats
+
+// Both client types drive the same flow-control state machine. The normal
+// append path never reads, copies the payload or retains a retry record.
+priv fn fast_exchange(mut b: FastState, subject: str, headers: Headers, action: FastAction,
+                      io: (FastState, FastStep) -> Result<Option<Message>, Error>)
+    -> Option<PubAck> needs { std.sys.Clock } fails { Error } {
+    if b.status.closed { fail Error { kind: .Closed, reason: "fast batch closed" } }
+    if (action == .End || action == .Ping) && b.status.sent == 0 { fail invalid("empty fast batch") }
+    if b.status.sent >= std.u64.MAX - 2 { fail invalid("batch sequence exhausted") }
+    if action == .Append || action == .Commit { fast_subject(b, subject, headers)? }
+    errdefer { b.status.closed = true }
+    let sent = false
+    let commits = action == .Commit || action == .End
+    let until: u64 = 0
+    loop {
+        if !sent && (action == .Ping || action == .End || !fast_blocked(b)) {
+            if action == .Ping {
+                if io(b, .Ping(fast_ping(b))) is .Err(e) { fail e }
+                b.status.pings += 1
+            } else {
+                if io(b, .Send(fast_reply(b, action))) is .Err(e) { fail e }
+                if action != .End {
+                    b.status.sent += 1
+                    if b.last_subject != subject { b.last_subject = subject.clone() }
+                }
+            }
+            sent = true
+            // The first message must negotiate flow before any more data.
+            if action == .Append && b.status.sent > 1 { return .None }
+        }
+        if until == 0 { until = deadline_ms(b.timeout_ms) }
+        let _ = remaining(until)?
+        let committing = sent && commits
+        let wait = if committing || b.options.ping_ms == 0 {
+            until
+        } else { std.num.min(until, deadline_ms(b.options.ping_ms)) }
+        match io(b, .Read(wait)) {
+            .Ok(.Some(m)) => {
+                if fast_control(mut b, m, committing)? is .Some(ack) { return .Some(ack) }
+                if sent && action == .Append && b.status.flow > 0 { return .None }
+                if sent && action == .Ping && m.subject == fast_ping(b) {
+                    // A gap or error can arrive on the same reply as the
+                    // ping's ack. Wait for the ack itself.
+                    let .Ok(control) = try std.json.decode_bytes<BatchControl>(m.data.view_of()) else {
+                        fail Error { reason: "invalid fast batch ping response" }
+                    }
+                    if control.kind == "ack" { return .None }
+                }
+            },
+            .Err(e) => {
+                if wait == until || e.kind != .Timeout { fail e }
+                let _ = remaining(until)?
+                if io(b, .Ping(fast_ping(b))) is .Err(issue) { fail issue }
+                b.status.pings += 1
+            },
+            .Ok(.None) => fail Error { reason: "missing fast batch response" },
+        }
+    }
+}
+
+priv fn fast_finish(b: FastState, move result: Option<PubAck>) -> FastResult fails { Error } {
+    let .Some(ack) = result else { fail Error { reason: "missing final fast batch acknowledgment" } }
+    FastResult { ack, status: b.status.clone() }
+}
+
+priv fn fast_input(messages: [Message]) fails { Error } {
+    if messages.len() == 0 { fail invalid("cannot fast publish an empty batch") }
+    for m in messages {
+        if !m.reply.is_empty() { fail invalid("fast batch owns the reply subject") }
+    }
+}

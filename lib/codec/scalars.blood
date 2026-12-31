@@ -1,0 +1,114 @@
+namespace nats
+
+priv fn scalar_bytes<T: std.Json>(value: T, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+    if codec == .Json || codec == .Default { return json_bytes(value) }
+    fail unsupported_value(codec)
+}
+
+priv fn scalar_text(data: [u8], codec: Encoding) -> str fails { Error } {
+    if codec != .Default { fail unsupported_target(codec) }
+    std.text.from_utf8_slice(data) catch { _ => fail unsupported_target(codec) }
+}
+
+impl WireValue for bool {
+    fn encode(value: bool, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec == .Gob { return GobRecord { type_id: GOB_BOOL, value: .Bool(value) }.encode()? }
+        scalar_bytes(value, codec)?
+    }
+    fn decode(data: [u8], codec: Encoding) -> bool fails { Error } {
+        if codec == .Gob {
+            let .Bool(v) = GobRecord.decode(data)?.value else { fail unsupported_target(codec) }
+            return v
+        }
+        if codec == .Json { return decode_json<bool>(data)? }
+        let text = scalar_text(data, codec)?
+        match text {
+            "1" | "true" | "TRUE" | "True" | "T" | "t" => true,
+            "0" | "false" | "FALSE" | "False" | "F" | "f" => false,
+            _ => fail unsupported_target(codec),
+        }
+    }
+}
+
+impl WireValue for i32 {
+    fn encode(value: i32, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec == .Gob { return GobRecord { type_id: GOB_INT, value: .Int(value.to_i64()) }.encode()? }
+        scalar_bytes(value, codec)?
+    }
+    fn decode(data: [u8], codec: Encoding) -> i32 fails { Error } {
+        if codec == .Gob {
+            let .Int(v) = GobRecord.decode(data)?.value else { fail unsupported_target(codec) }
+            if v < -2147483648 || v > 2147483647 { fail unsupported_target(codec) }
+            return v.to_i32()
+        }
+        if codec == .Json { return decode_json<i32>(data)? }
+        let text = scalar_text(data, codec)?
+        std.num.parse_i32(text) catch { _ => fail unsupported_target(codec) }
+    }
+}
+
+impl WireValue for i64 {
+    fn encode(value: i64, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec == .Gob { return GobRecord { type_id: GOB_INT, value: .Int(value) }.encode()? }
+        scalar_bytes(value, codec)?
+    }
+    fn decode(data: [u8], codec: Encoding) -> i64 fails { Error } {
+        if codec == .Gob {
+            let .Int(v) = GobRecord.decode(data)?.value else { fail unsupported_target(codec) }
+            return v
+        }
+        if codec == .Json { return decode_json<i64>(data)? }
+        let text = scalar_text(data, codec)?
+        std.num.parse_i64(text) catch { _ => fail unsupported_target(codec) }
+    }
+}
+
+impl WireValue for u64 {
+    fn encode(value: u64, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec == .Gob { return GobRecord { type_id: GOB_UINT, value: .Uint(value) }.encode()? }
+        scalar_bytes(value, codec)?
+    }
+    fn decode(data: [u8], codec: Encoding) -> u64 fails { Error } {
+        if codec == .Gob {
+            let .Uint(v) = GobRecord.decode(data)?.value else { fail unsupported_target(codec) }
+            return v
+        }
+        if codec == .Json { return decode_json<u64>(data)? }
+        let text = scalar_text(data, codec)?
+        std.num.parse_u64(text) catch { _ => fail unsupported_target(codec) }
+    }
+}
+
+impl WireValue for f32 {
+    fn encode(value: f32, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec == .Gob { return GobRecord { type_id: GOB_FLOAT, value: .Float(value.to_f64()) }.encode()? }
+        if !value.is_finite() { fail unsupported_value(codec) }
+        scalar_bytes(value, codec)?
+    }
+    fn decode(data: [u8], codec: Encoding) -> f32 fails { Error } {
+        if codec == .Gob {
+            let .Float(v) = GobRecord.decode(data)?.value else { fail unsupported_target(codec) }
+            return v.to_f32()
+        }
+        if codec == .Json { return decode_json<f32>(data)? }
+        let text = scalar_text(data, codec)?
+        std.num.parse_f32(text) catch { _ => fail unsupported_target(codec) }
+    }
+}
+
+impl WireValue for f64 {
+    fn encode(value: f64, codec: Encoding) -> std.bytes.Bytes fails { Error } {
+        if codec == .Gob { return GobRecord { type_id: GOB_FLOAT, value: .Float(value) }.encode()? }
+        if !value.is_finite() { fail unsupported_value(codec) }
+        scalar_bytes(value, codec)?
+    }
+    fn decode(data: [u8], codec: Encoding) -> f64 fails { Error } {
+        if codec == .Gob {
+            let .Float(v) = GobRecord.decode(data)?.value else { fail unsupported_target(codec) }
+            return v
+        }
+        if codec == .Json { return decode_json<f64>(data)? }
+        let text = scalar_text(data, codec)?
+        std.num.parse_f64(text) catch { _ => fail unsupported_target(codec) }
+    }
+}

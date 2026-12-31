@@ -1,0 +1,221 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn consumer_delivered(mut c: Client, key: Consumer, count: u64) needs { Network } fails { Error } {
+    let js = JetStream {}
+    let until = deadline_ms(5000)
+    loop {
+        let n = js.consumer_info(mut c, key)?.delivered.consumer_seq
+        if n == count { return }
+        if std.sys.Clock.now() > until { fail invalid("consumer received $n of $count") }
+        wait_ms(10)?
+    }
+}
+
+priv fn wait_for_delivery(o: Options, key: Consumer, n: u64) needs { Network } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    consumer_delivered(mut c, key, n)?
+}
+
+priv fn delayed_reader_case(i: u64) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    let p = s.js.bind_pull(s.create_or_update_consumer(mut c, ConsumerConfig { max_ack_pending: -1 })?)?
+    for n in 0..3000 { let _ = s.js.publish(mut c, "FOO", "msg-$n")? }
+    let subscriptions = num_subscriptions(c)
+    let batch = match i {
+        0 => p.fetch_bytes(mut c, 524288, 1000)?,
+        1 => p.fetch(mut c, FetchOptions { batch: 3000, wait_ms: 2000 })?,
+        2 => p.fetch(mut c, FetchOptions { batch: 3000, max_bytes: 4194304, wait_ms: 2000 })?,
+        _ => p.fetch_no_wait(mut c, 3001)?,
+    }
+    consumer_delivered(mut c, p.key, 3000)?
+    check(num_subscriptions(c) == subscriptions, "subscription retained before reading")?
+    batch.check()?
+    let count = 0u64
+    for m in move batch.messages {
+        check(m.text()? == "msg-$count", "unexpected buffered delivery $count")?
+        m.ack(mut c)?
+        count += 1
+    }
+    check(count == 3000, "expected 3000 messages, got $count")?
+}
+
+// @go jetstream/test/pull.TestPullConsumerFetchDelayedReader js
+priv fn js_fetch_delayed_reader() needs { TestHost } fails { Error } {
+    let issues = ""
+    for i in 0..4 { go_row(mut issues, i, try delayed_reader_case(i)) }
+    check(issues.is_empty(), issues)?
+}
+
+// @go jetstream/test/pull.TestPullConsumerFetchBytesCancelBuffered js
+priv fn js_fetch_cancel_buffered() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO")?
+    let p = s.js.bind_pull(s.create_or_update_consumer(mut c, ConsumerConfig { ack_policy: .None })?)?
+    for n in 0..3000 { let _ = s.js.publish(mut c, "FOO", "msg-$n")? }
+    let subscriptions = num_subscriptions(c)
+    let o = opts()?
+    let key = p.key.clone()
+    scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork {
+            let seen = try wait_for_delivery(o, key, 3000)
+            token.cancel()
+            joined(move seen)?
+        }
+        let result = try p.fetch_bytes(mut c, 4194304, 10000)
+        let done = std.tasks.Task.join(move cancel)
+        joined(move done)?
+        let batch = joined(move result)?
+        want_error(try batch.check(), .Cancelled)?
+        check(!batch.messages.is_empty(), "cancellation discarded all buffered messages")?
+        for i in 0..batch.messages.len() { check(batch.messages[i].text()? == "msg-$i", "order at $i")? }
+    }
+    check(num_subscriptions(c) == subscriptions, "leaked fetch subscription after cancellation")?
+}
+
+priv fn poll_fetch_error(r: MessageReceiver) needs { std.sys.Clock } fails { Error } {
+    let end = deadline_ms(1000)
+    while std.sys.Clock.now() < end {
+        if r.failure() is .Some(e) {
+            check(e.kind == .Deleted, "expected consumer deleted, got ${e.kind}")?
+            return
+        }
+        wait_ms(1)?
+    }
+    fail invalid("no concurrent fetch error")
+}
+
+priv fn read_before_error(r: MessageReceiver) needs { std.sys.Clock } fails { Error } {
+    let deadline = deadline_ms(1000)
+    for i in 0..3 {
+        let .Some(msg) = r.next(remaining_ms(deadline)?)? else { fail invalid("partial fetch lost message $i") }
+        check(msg.text()? == "msg-$i", "partial order")?
+    }
+    want_error(try r.next(remaining_ms(deadline)?), .Deleted)?
+    check(r.wait_closed(1000) && r.pending() == 0, "wrong partial count or receiver still active")?
+}
+
+priv fn race_delete(r: MessageReceiver, key: Consumer, o: Options) needs { Network, std.tasks.Tasks } fails { Error } {
+    scope {
+        let poll = fork { poll_fetch_error(r)? }
+        let task = fork { late_delete(o, key, 100)? }
+        let read = try read_before_error(r)
+        let deleted = std.tasks.Task.join(move task)
+        let observed = std.tasks.Task.join(move poll)
+        joined(move deleted)?
+        joined(move observed)?
+        joined(move read)?
+    }
+}
+
+priv fn while_deleting(bus: SharedClient, key: Consumer, o: Options)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let f = SharedJetStream {}.start_fetch(key, FetchOptions { batch: 5 })?
+        with_receiver(f.receiver(5)) { r => race_delete(r, key, o)? }?
+    }
+}
+
+// @go jetstream/test/pull.TestPullConsumerFetchRace js
+// @go test/js.TestPullConsumerFetchRace js
+priv fn js_partial_fetch_error() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let legacy = legacy_test()
+    let cfg = ConsumerConfig { filter_subject: if legacy { "FOO.123" } else { "" } }
+    for i in 0..3 { let _ = s.js.publish(mut c, "FOO.123", "msg-$i")? }
+    let p = s.js.bind_pull(s.create_consumer(mut c, cfg)?)?
+    let o = opts()?
+    with_shared(o, SharedOptions {}) { bus => while_deleting(bus, p.key, o)? }?
+}
+
+priv fn stop_and_drain(bus: SharedClient) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let _ = js.create_stream(stream_spec("FOO", "FOO.>"))?
+        let _ = js.create_or_update_consumer("FOO", ConsumerConfig { durable_name: "race-consumer" })?
+        let consumer = js.pull_consumer(port_consumer("FOO", "race-consumer"))?
+        let feed = consumer.messages_shared(ConsumeOptions {})?
+        defer { let _ = release_shared_messages(move feed) }
+        let start = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move start)
+        scope {
+            let other = fork { let _ = start.wait_timeout(1000000000); bus.drain(2000)? }
+            let delay = try wait_ms(2)
+            start.notify_all()
+            feed.stop()
+            let drained = std.tasks.Task.join(move other)
+            joined(move delay)?
+            joined(move drained)?
+            check(feed.is_closed(), "iterator survived concurrent shutdown")?
+        }
+    }
+}
+
+// @go jetstream/test/pull.TestPullConsumerMessagesConcurrentStopAndDrain js
+priv fn js_concurrent_iter_stop() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus => stop_and_drain(bus)? }?
+}
+
+priv fn iterator_deadlines(ordered: bool, by_context: bool) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    let it = if ordered {
+        s.ordered_messages(mut c, OrderedConfig {}, ConsumeOptions {})?
+    } else {
+        let p = ephemeral_pull(mut c, s, "")?
+        p.messages(mut c, ConsumeOptions {})?
+    }
+    defer release_messages(mut c, move it)
+    let start = std.sys.Clock.now()
+    let wait = if by_context { NextOptions { context: .Some(RequestContext.after_ms(100)) } }
+               else { NextOptions { max_wait_ms: .Some(100) } }
+    want_error(try it.next_with(mut c, wait), if by_context { ErrorKind.DeadlineExceeded } else { ErrorKind.Timeout })?
+    let elapsed = std.sys.Clock.now() - start
+    check(elapsed >= 100000000 && elapsed <= 200000000, "100ms timeout took $elapsed ns")?
+    if by_context {
+        scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            want_error(try it.next_with(mut c, NextOptions { context: .Some(.Scoped) }), .Cancelled)?
+        }
+    }
+    let _ = s.js.publish(mut c, "FOO.A", "msg1")?
+    let later = if by_context { NextOptions { context: .Some(RequestContext.after_ms(1000)) } }
+                else { NextOptions { max_wait_ms: .Some(1000) } }
+    let .Some(msg) = it.next_with(mut c, later)? else { fail invalid("iterator closed after timeout") }
+    check(msg.text()? == "msg1", "wrong delivery after timeout")?
+}
+
+// @go jetstream/test/pull.TestPullConsumerMessagesNextWithTimeout reject-js
+// @go jetstream/test/ordered.TestOrderedConsumerMessagesNextWithTimeout reject-js
+priv fn js_iterator_timeout() needs { TestHost } fails { Error } {
+    let ordered = port_id().contains("ordered.")
+    let issues = ""
+    go_row(mut issues, 0, try iterator_deadlines(ordered, false))
+    if !ordered { go_row(mut issues, 1, try iterator_deadlines(false, true)) }
+    let last = if ordered { 1u64 } else { 2u64 }
+    go_row(mut issues, last, try {
+        type_rejected("two_next_deadlines", "argument_arity_mismatch")?
+        let c = open_test()?
+        defer close(move c)
+        let s = test_stream(mut c, "foo", "FOO.*")?
+        let it = if ordered { s.ordered_messages(mut c, OrderedConfig {}, ConsumeOptions {})? }
+                 else { ephemeral_pull(mut c, s, "")?.messages(mut c, ConsumeOptions {})? }
+        defer release_messages(mut c, move it)
+        let opts = NextOptions { context: .Some(RequestContext.after_ms(1000)), max_wait_ms: .Some(500) }
+        let .Err(e) = try it.next_with(mut c, opts) else { fail invalid("accepted a second next deadline") }
+        check(e.kind == .Invalid && e.reason.contains("cannot specify both NextMaxWait and NextContext"),
+              "unexpected deadline conflict")?
+    })
+    check(issues.is_empty(), issues)?
+}

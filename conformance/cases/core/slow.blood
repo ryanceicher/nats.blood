@@ -1,0 +1,202 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/sub.TestSlowSubscriber core
+priv fn slow_subscriber() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    set_pending_limits(mut c, sid, PendingLimits { messages: 100, bytes: 1024 })?
+    for _ in 0..200 { publish(mut c, "foo", "Hello")? }
+    let end = deadline_ms(5000)
+    flush_timeout(mut c, 5000)?
+    let _ = remaining(end)?
+    want_error(try next_for(mut c, sid, 200), .SlowConsumer)?
+}
+
+// @go test/sub.TestSlowChanSubscriber core
+priv fn slow_channel() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let ch = std.sync.Channel.new<Message>(64)
+    defer std.sync.Channel.release(move ch)
+    let sid = channel_subscribe(mut c, "foo", ch)?
+    if (try set_pending_limits(mut c, sid, PendingLimits { messages: 100, bytes: 1024 })) is .Err(e) {
+        check(e.kind == .Invalid, "unexpected channel limits error")?
+    }
+    for _ in 0..200 { publish(mut c, "foo", "Hello")? }
+    let end = deadline_ms(5000)
+    flush_timeout(mut c, 5000)?
+    let _ = remaining(end)?
+    check(ch.len() == 64 && subscription_stats(c, sid)?.dropped == 136, "channel backpressure")?
+}
+
+priv fn wait_started(flag: std.sync.WaitFlag) fails { Error } {
+    check(flag.wait_timeout(1500000000), "timed out entering callback")?
+}
+
+priv fn blocked_callback(bus: SharedClient, sid: u64, active: std.sync.WaitFlag, release: std.sync.WaitFlag,
+                         count: std.sync.Atomic<u64>) needs { std.sys.Clock } fails { Error } {
+    let _ = bus.listen(sid, 2000) { mut _m =>
+        let _ = count.fetch_add(1, .AcqRel)
+        active.notify_all()
+        check(release.wait_timeout(5000000000), "callback blocked")?
+        .Continue
+    }?
+}
+
+priv fn one_slow_event(events: EventListener, sid: u64) needs { std.sys.Clock } fails { Error } {
+    let event = await_kind(events, .SlowConsumer, 1000)?
+    check(event.sid == sid && event.error() is .Some(Error { kind: .SlowConsumer, .. }), "expected scoped slow consumer")?
+    check(events.pending() == 0, "repeated slow callback")?
+}
+
+priv fn after_unsubscribe(bus: SharedClient, sid: u64) needs { std.sys.Clock } fails { Error } {
+    want_error(try bus.subscription_stats(sid), .NoSubscription)?
+    want_error(try bus.clear_max_pending(sid), .NoSubscription)?
+    want_error(try bus.set_pending_limits(sid, PendingLimits {}), .NoSubscription)?
+}
+
+priv fn blocked_checks(bus: SharedClient, sid: u64, mode: str, events: EventListener)
+    needs { std.sys.Clock } fails { Error } {
+    if mode == "close" {
+        post_n(bus, "foo", "Hello World!", 9)?
+        bus.stop()
+        return
+    }
+    if mode == "next" {
+        want_error(try bus.next_for(sid, 1000), .Busy)?
+    } else if mode == "pending" {
+        post_n(bus, "foo", "0123456789", 99)?
+        let s = bus.subscription_stats(sid)?
+        check(s.queued >= 99 && s.queued <= 100 && s.bytes == s.queued * 10, "pending while blocked")?
+        check(s.max_queued >= 99 && s.max_queued <= 100 && s.max_bytes == s.max_queued * 10, "high water")?
+        bus.clear_max_pending(sid)?
+        let cleared = bus.subscription_stats(sid)?
+        check(cleared.max_queued == 0 && cleared.max_bytes == 0, "cleared maxima")?
+    } else if mode == "slow" {
+        let defaults = bus.subscription_stats(sid)?.limits
+        bus.set_pending_limits(sid, PendingLimits { messages: 100, bytes: 1048576 })?
+        let limits = bus.subscription_stats(sid)?.limits
+        check(limits.messages == 100 && limits.bytes == 1048576, "changed limits")?
+        let end = deadline_ms(5000)
+        post_n(bus, "foo", "Hello", 199)?
+        let _ = remaining(end)?
+        check(bus.snapshot()?.last_error is .Some(Error { kind: .SlowConsumer, .. }), "last error")?
+        check(defaults.messages == 500000 && defaults.bytes == 67108864, "Go defaults 500000 / 64MiB, got ${defaults.messages} / ${defaults.bytes}")?
+    } else if mode == "handler" {
+        bus.set_pending_limits(sid, PendingLimits { messages: 10, bytes: 1024 })?
+        post_n(bus, "foo", "Hello World!", 100)?
+        one_slow_event(events, sid)?
+        let dropped = bus.subscription_stats(sid)?.dropped
+        check(dropped == 91, "Go includes the blocked callback in pending, expected 91 drops, got $dropped")?
+    } else { fail invalid("unknown blocked callback test") }
+    bus.unsubscribe(sid)?
+    after_unsubscribe(bus, sid)?
+}
+
+priv fn block_listener(bus: SharedClient, mode: str) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    let events = bus.watch_events(EventFilter { kinds: [.SlowConsumer], sid })?
+    defer release_listener(move events)
+    let active = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move active)
+    let release = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move release)
+    let count = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move count) }
+    scope {
+        let worker = fork { blocked_callback(bus, sid, active, release, count)? }
+        let action = try {
+            bus.publish("foo", if mode == "pending" { "0123456789" } else { "Hello World!" })?
+            wait_started(active)?
+            blocked_checks(bus, sid, mode, events)?
+        }
+        if action.is_err() { bus.stop() }
+        release.notify_all()
+        let ended = std.tasks.Task.join(move worker)
+        joined(move action)?
+        if mode == "close" { want_error(ended, .Closed)? }
+        else { joined(move ended)? }
+        check(count.load(.Acquire) == 1, "only the active callback should run")?
+    }
+}
+
+// @go test/sub.TestSlowAsyncSubscriber core
+priv fn slow_async() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => block_listener(bus, "slow")? }?
+}
+
+// @go test/sub.TestAsyncErrHandler core
+priv fn async_err_handler() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => block_listener(bus, "handler")? }?
+}
+
+// @go test/sub.TestAsyncSubscriptionPending core
+priv fn async_sub_pending() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => block_listener(bus, "pending")? }?
+}
+
+// @go test/sub.TestAsyncSubscribersOnClose core
+priv fn close_queued_callbacks() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => block_listener(bus, "close")? }?
+}
+
+// @go test/sub.TestNextMsgCallOnAsyncSub core
+priv fn next_on_async() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => block_listener(bus, "next")? }?
+}
+
+// @go test/sub.TestAsyncErrHandlerChanSubscription core
+priv fn async_err_channel() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let ch = std.sync.Channel.new<Message>(10)
+    defer std.sync.Channel.release(move ch)
+    let sid = channel_subscribe(mut c, "chan_test", ch)?
+    let events = watch_events(c, EventFilter { kinds: [.SlowConsumer], sid })?
+    defer release_listener(move events)
+    send_n(mut c, "chan_test", "Hello World!", 100)?
+    one_slow_event(events, sid)?
+    check(subscription_stats(c, sid)?.dropped == 90, "channel drops")?
+    unsubscribe(mut c, sid)?
+    want_error(try subscription_stats(c, sid), .NoSubscription)?
+}
+
+priv fn nested_callbacks(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let start = bus.subscribe("start")?
+    let helper = bus.subscribe("helper")?
+    scope {
+        let worker = fork {
+            bus.listen(helper, 1500) { mut m =>
+                bus.respond(m, "Hello")?
+                .Stop
+            }?
+        }
+        let outcome = try {
+            bus.publish("start", "Begin")?
+            bus.flush()?
+            let _ = bus.listen(start, 1000) { mut _m =>
+                let response = bus.inbox()?
+                let sid = bus.subscribe(response)?
+                let req = Message.new("helper", "Help Me!")
+                req.reply = response.clone()
+                bus.publish_msg(move req)?
+                let n = bus.listen(sid, 1000) { mut msg =>
+                    check(msg.text()? == "Hello", "nested helper reply")?
+                    .Stop
+                }?
+                check(n == 1, "nested callback")?
+                .Stop
+            }?
+        }
+        let calls = std.tasks.Task.join(move worker)
+        joined(move outcome)?
+        check(joined(move calls)? == 1, "helper callback")?
+    }
+}
+
+// @go test/sub.TestAsyncSubscriberStarvation core
+priv fn async_sub_starvation() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => nested_callbacks(bus)? }?
+}

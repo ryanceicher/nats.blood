@@ -1,0 +1,95 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn blocked_then_stop(bus: SharedClient, sid: u64, seen: std.sync.WaitFlag, gate: std.sync.WaitFlag)
+    needs { std.sys.Clock } fails { Error } {
+    let n = bus.listen(sid, 2000) { mut _m =>
+        seen.notify_all()
+        check(gate.wait_timeout(3000000000), "callback release")?
+        .Stop
+    }?
+    check(n == 1, "expected one active callback")?
+}
+
+priv fn ordered_errors(bus: SharedClient, events: EventListener, mut publisher: Client)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    let limits = PendingLimits { messages: 1, bytes: 100000 }
+    let a = bus.subscribe_with(SubscriptionOptions { subject: "foo", limits: .Some(limits) })?
+    let b = bus.subscribe_with(SubscriptionOptions { subject: "bar", limits: .Some(limits) })?
+    bus.flush()?
+    let left = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move left)
+    let right = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move right)
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    scope {
+        let foo = fork { blocked_then_stop(bus, a, left, gate)? }
+        let bar = fork { blocked_then_stop(bus, b, right, gate)? }
+        let outcome = try {
+            for i in 0..3 {
+                publish(mut publisher, "foo", "test")?
+                publish(mut publisher, "bar", "test")?
+                flush(mut publisher)?
+                if i == 0 { wait_started(left)?; wait_started(right)? }
+            }
+            single_event(events, .SlowConsumer, a)?
+            wait_ms(20)?
+            single_event(events, .SlowConsumer, b)?
+        }
+        gate.notify_all()
+        let one = std.tasks.Task.join(move foo)
+        let two = std.tasks.Task.join(move bar)
+        joined(move outcome)?
+        joined(move one)?
+        joined(move two)?
+    }
+}
+
+priv fn check_event_order(o: Options) needs { TestHost } fails { Error } {
+    let bus = SharedClient.new(256, 2000)?
+    defer release_shared(move bus)
+    let events = bus.watch_events(EventFilter { kinds: [.Connected, .Disconnected, .Reconnected, .SlowConsumer, .Closed] })?
+    defer release_listener(move events)
+    scope {
+        let driver = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move driver) }
+        single_event(events, .Connected, 0)?
+        wait_ms(50)?
+        let sender = connect_url(o.servers[1])?
+        defer close(move sender)
+        control("restart 1")?
+        single_event(events, .Disconnected, 0)?
+        wait_ms(100)?
+        single_event(events, .Reconnected, 0)?
+        wait_ms(50)?
+        check((try flush(mut sender)).is_err(), "sender still connected to old server")?
+        reconnect(mut sender, 2000)?
+        ordered_errors(bus, events, mut sender)?
+        bus.stop()
+        let .Some(last) = events.next(1000)? else { fail invalid("no disconnect on manual close") }
+        check(last.kind == .Disconnected, "expected second disconnect before closed, got ${last.kind}")?
+        single_event(events, .Closed, 0)?
+    }
+}
+
+// @go test/conn.TestCallbacksOrder callback-pair
+priv fn callback_order() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.servers.push(setting("PORT_ADDR_1")?)
+    o.reconnect_wait_ms = 50
+    // Net.Live caches a per-thread cancellation eventfd on the first
+    // scoped connect. Warm it on the caller before counting descriptors,
+    // using only the fixture socket so every NATS handle is still counted.
+    let ep = parse_url(o.servers[1])?
+    let addr = std.sys.SocketAddr.parse_ip(ep.host, ep.port) catch { _ => fail invalid("bad fixture address") }
+    scope {
+        let timeout = std.os.Timespec { sec: 1, nsec: 0 }
+        let fd = std.sys.Net.connect(addr, .Some(timeout)) catch { e => fail network_error(e) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    let baseline = resource_baseline()?
+    let result = try check_event_order(o)
+    check_released(baseline, "leaked event driver")?
+    joined(move result)?
+}

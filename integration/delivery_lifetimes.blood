@@ -1,0 +1,114 @@
+namespace verify
+
+priv fn wait_buffered(mut c: nats.Client, sid: u64, count: u64)
+    needs { nats.Network } fails { nats.Error } {
+    let end = std.sys.Clock.now() + 1500000000
+    loop {
+        nats.flush(mut c)?
+        if nats.subscription_stats(c, sid)?.queued_data >= count { return }
+        if std.sys.Clock.now() >= end { fail invalid("missing buffered deliveries") }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn wildcard_consumer(js: nats.JetStream, mut c: nats.Client, name: str)
+    -> nats.PullConsumer needs { nats.Network } fails { nats.Error } {
+    js.managed_pull(mut c, "ROUTES", nats.ConsumerConfig { durable_name: name.clone(), filter_subject: "work" })?
+}
+
+priv fn active_pull_drain(js: nats.JetStream, mut c: nats.Client, mut other: nats.Client)
+    needs { nats.Network } fails { nats.Error } {
+    let pull = wildcard_consumer(js, mut c, "drain")?
+    let sub = pull.subscribe(mut c)?
+    defer nats.release_pull_subscription(mut c, move sub)
+    let opts = nats.FetchParameters {}
+    expect((try sub.reply_subject("multi.token")).is_err(), "accepted a multi-token suffix")?
+    expect((try sub.fetch(mut other, 1, opts)) is .Err(nats.Error { kind: .Invalid, .. }), "pull on another client")?
+    let other_js = nats.JetStream.domain("OTHER")?
+    expect((try other_js.subscription_consumer_info(mut c, sub.sid())) is .Err(nats.Error { kind: .Invalid, .. }),
+           "consumer info crossed JetStream domains")?
+    let f = sub.fetch_batch(mut c, 10, opts)?
+    defer nats.release_fetch(mut c, move f)
+    expect((try f.next(mut other)) is .Err(nats.Error { kind: .Invalid, .. }) && !f.finished(), "fetch crossed clients")?
+    expect((try sub.fetch(mut c, 1, opts)) is .Err(nats.Error { kind: .Busy, .. }), "overlapping wildcard reads")?
+    wait_buffered(mut c, sub.sid(), 3)?
+    // A status for an old pull can arrive last. It must neither end this
+    // fetch early nor turn a successful parent drain into NoSubscription.
+    nats.publish_headers(mut c, sub.reply_subject("old")?, "", nats.Headers { status: 408 }, "")?
+    sub.drain(mut c)?
+    sub.drain(mut c)?
+    let before = nats.stats(c).out_msgs
+    for i in 0..3 {
+        let .Some(m) = f.next(mut c)? else { fail invalid("lost a queued message") }
+        expect(m.text()? == "job-$i", "drain reordered messages")?
+    }
+    expect(f.next(mut c)?.is_none() && f.finished() && f.pending(c)? == 0, "drain kept a stale reply")?
+    expect(nats.stats(c).out_msgs == before, "drain published another NEXT")?
+    expect((try sub.fetch(mut c, 1, opts)) is .Err(nats.Error { kind: .Closed, .. }), "pull after drain")?
+}
+
+priv fn buffered_pull_pages(js: nats.JetStream, mut c: nats.Client, deleting: bool)
+    needs { nats.Network } fails { nats.Error } {
+    let name = if deleting { "deleted" } else { "pages" }
+    let p = wildcard_consumer(js, mut c, name)?
+    let sub = p.subscribe(mut c)?
+    defer nats.release_pull_subscription(mut c, move sub)
+    let next = "$$JS.API.CONSUMER.MSG.NEXT.ROUTES.$name"
+    nats.publish_request(mut c, next, sub.reply_subject("prime")?, r#"{"batch":3,"no_wait":true}"#)?
+    wait_buffered(mut c, sub.sid(), 3)?
+    // The small byte cap includes the delivered subject and ACK reply.
+    let before = nats.stats(c).out_msgs
+    let one = sub.fetch(mut c, 50, nats.FetchParameters { max_bytes: .Some(17) })?
+    expect(one.messages.len() == 1 && one.messages[0].text()? == "job-0" && one.bytes > 17, "wire size accounting")?
+    expect(nats.stats(c).out_msgs == before, "byte-limited read overfetched")?
+    if deleting {
+        js.delete_consumer(mut c, p.key)?
+        expect((try js.subscription_consumer_info(mut c, sub.sid())) is .Err(nats.Error { kind: .Deleted, .. }),
+               "stale lookup after delete")?
+    } else { sub.drain(mut c)? }
+    let start = nats.stats(c).out_msgs
+    let page = sub.fetch(mut c, 1, nats.FetchParameters {})?
+    page.check()?
+    expect(page.messages.len() == 1 && page.messages[0].text()? == "job-1", "wrong second page")?
+    let last = sub.fetch(mut c, 10, nats.FetchParameters {})?
+    expect(last.messages.len() == 1 && last.messages[0].text()? == "job-2", "lost tail page")?
+    if deleting {
+        expect(last.error is .Some(nats.Error { kind: .Deleted, .. }), "lost terminal deletion")?
+    } else { last.check()? }
+    expect(nats.stats(c).out_msgs == start, "pull after the subscription ended")?
+}
+
+priv fn reconnect_pull_route(js: nats.JetStream, mut c: nats.Client)
+    needs { nats.Network } fails { nats.Error } {
+    let p = wildcard_consumer(js, mut c, "handover")?
+    let sub = p.subscribe(mut c)?
+    defer nats.release_pull_subscription(mut c, move sub)
+    let f = sub.fetch_batch(mut c, 10, nats.FetchParameters {})?
+    wait_buffered(mut c, sub.sid(), 3) catch { e => { nats.release_fetch(mut c, move f); fail e } }
+    let switched = try nats.force_reconnect(mut c, 4000)
+    let next = try f.next(mut c)
+    nats.release_fetch(mut c, move f)
+    result_ok(switched)?
+    expect(next is .Err(nats.Error { kind: .Disconnected, .. }), "fetch crossed sessions")?
+    let pending = sub.fetch(mut c, 3, nats.FetchParameters {})?
+    pending.check()?
+    expect(pending.messages.len() == 3, "reconnect lost accepted deliveries")?
+    let _ = js.publish(mut c, "work", "after")?
+    let more = sub.fetch(mut c, 1, nats.FetchParameters {})?
+    more.check()?
+    expect(more.messages.len() == 1 && more.messages[0].text()? == "after", "wildcard did not resubscribe")?
+}
+
+priv fn delivery_lifetimes(js: nats.JetStream, mut c: nats.Client)
+    needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let other = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move other)
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "ROUTES", subjects: ["work"], storage: .Memory })?
+    for i in 0..3 { let _ = js.publish(mut c, "work", "job-$i")? }
+    let initial = nats.num_subscriptions(c)
+    active_pull_drain(js, mut c, mut other)?
+    buffered_pull_pages(js, mut c, false)?
+    buffered_pull_pages(js, mut c, true)?
+    reconnect_pull_route(js, mut c)?
+    expect(nats.num_subscriptions(c) == initial && nats.stats(c).pending_msgs == 0, "delivery inboxes leaked")?
+}

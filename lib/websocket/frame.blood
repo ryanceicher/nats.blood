@@ -1,0 +1,57 @@
+namespace nats
+
+priv struct WebSocket {
+    active: bool = false,
+    compress: bool = false,
+    ready: bool = false,
+    closing: bool = false,
+    controls_pending: bool = false,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pos: u64 = 0,
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    limit: u64 = MAX_LINE,
+    left: u64 = 0,
+    fragmented: bool = false,
+    compressed: bool = false,
+    total: u64 = 0,
+    encoded: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+@derive(Copy)
+priv struct WsFrame {
+    opcode: u8,
+    fin: bool,
+    deflate: bool,
+    start: u64,
+    size: u64,
+}
+
+priv fn ws_header(raw: [u8], pos: u64, limit: u64) -> Option<WsFrame> fails { Error } {
+    if raw.len() - pos < 2 { return .None }
+    let first = raw[pos]
+    let op = first & 15
+    let fin = (first & 128) != 0
+    let deflate = (first & 64) != 0
+    let len = raw[pos + 1]
+    if (len & 128) != 0 || (first & 48) != 0 { fail Error { reason: "invalid WebSocket frame flags" } }
+    if op != 0 && op != 2 && op != 8 && op != 9 && op != 10 {
+        fail Error { reason: "expected a binary WebSocket frame" }
+    }
+    if op >= 8 && (!fin || deflate || len > 125) { fail Error { reason: "invalid WebSocket control frame" } }
+    let start = pos + 2
+    let n = len.to_u64()
+    if n == 126 {
+        if raw.len() - start < 2 { return .None }
+        n = std.bytes.load_u16_be(raw, start).to_u64()
+        start += 2
+        if n < 126 { fail Error { reason: "invalid WebSocket length" } }
+    } else if n == 127 {
+        if raw.len() - start < 8 { return .None }
+        n = std.bytes.load_u64_be(raw, start)
+        start += 8
+        if n <= 65535 { fail Error { reason: "invalid WebSocket length" } }
+    }
+    if n > limit { fail Error { kind: .MaxPayload, reason: "WebSocket frame too large" } }
+    .Some(WsFrame { opcode: op, fin, deflate, start, size: n })
+}
+

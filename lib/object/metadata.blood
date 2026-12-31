@@ -1,0 +1,233 @@
+namespace nats
+
+priv struct ObjectRecord {
+    info: ObjectInfo,
+    revision: u64,
+}
+
+priv fn meta_subject(bucket: str, name: str) -> str fails { Error } {
+    if name.is_empty() || name.len() > 3060 { fail invalid("empty or too long object name") }
+    let subject = "$$O.$bucket.M.${std.enc.base64_str(name, .Url)}"
+    validate_subject(subject, false)?
+    subject
+}
+
+priv fn chunks_subject(bucket: str, id: str) -> str fails { Error } {
+    valid_name(id)?
+    "$$O.$bucket.C.$id"
+}
+
+priv fn decode_object(data: [u8], bucket: str, origin: str, subject: str) -> ObjectInfo fails { Error } {
+    let info: ObjectInfo = std.json.decode_bytes(data) catch { _ => fail bad_json() }
+    if !origin.is_empty() && info.bucket == origin { info.bucket = bucket.clone() }
+    if info.bucket != bucket || meta_subject(bucket, info.meta.name)? != subject {
+        fail Error { reason: "object metadata does not match its subject" }
+    }
+    // Object IDs from a broker are later used in chunk purge filters.
+    // They must be single, literal tokens.
+    valid_name(info.nuid)?
+    if info.chunks > 4294967295 || info.size < info.chunks || (info.chunks == 0 && info.size != 0) {
+        fail Error { reason: "invalid object size or chunk count" }
+    }
+    info
+}
+
+priv fn object_record(store: ObjectStore, mut c: Client, name: str) -> ObjectRecord
+    needs { Network } fails { Error } {
+    read_object_record(store, name) { opts =>
+        store.js.get_message(mut c, store.stream, opts, use_direct_object_reads(store)) catch {
+            // The direct endpoint disappears with the stream. The API
+            // can still identify a missing bucket or serve the leader's copy.
+            Error { kind: .NoResponders, .. } if use_direct_object_reads(store) =>
+                store.js.get_message(mut c, store.stream, opts, false)?,
+            e => fail e,
+        }
+    }?
+}
+
+priv fn read_object_record(store: ObjectStore, name: str, get: (GetOptions) -> StoredMessage fails E)
+    -> ObjectRecord fails { Error, E } {
+    let subject = meta_subject(store.bucket, name)?
+    let opts = GetOptions { last_by_subj: subject.clone() }
+    let raw = get(opts)?
+    if raw.subject != subject { fail Error { reason: "unexpected metadata reply" } }
+    let info = decode_object(raw.data.view_of(), store.bucket, store.mirror_origin, subject)?
+    info.mtime = raw.time
+    ObjectRecord { info, revision: raw.seq }
+}
+
+priv fn existing_object(store: ObjectStore, mut c: Client, name: str) -> Option<ObjectRecord>
+    needs { Network } fails { Error } {
+    let record = object_record(store, mut c, name) catch {
+        Error { kind: .NotFound, .. } => return .None,
+        e => fail e,
+    }
+    .Some(record)
+}
+
+pub fn ObjectStore.info_including_deleted(store: ObjectStore, mut c: Client, name: str)
+    -> ObjectInfo needs { Network } fails { Error } {
+    object_record(store, mut c, name)?.info
+}
+
+pub fn ObjectStore.info(store: ObjectStore, mut c: Client, name: str) -> ObjectInfo
+    needs { Network } fails { Error } {
+    visible_object(store.info_including_deleted(mut c, name)?)?
+}
+
+priv fn visible_object(move info: ObjectInfo) -> ObjectInfo fails { Error } {
+    if info.deleted { fail Error { kind: .Deleted, code: 404, reason: "object deleted" } }
+    info
+}
+
+priv fn publish_metadata(store: ObjectStore, mut c: Client, mut info: ObjectInfo, revision: u64)
+    -> u64 needs { Network } fails { Error } {
+    emit_metadata(store, mut info, revision) { subject, data, opts =>
+        store.js.publish_with(mut c, subject, data, opts)?
+    }?
+}
+
+priv fn emit_metadata(store: ObjectStore, mut info: ObjectInfo, revision: u64,
+                      publish: (str, str, PublishOptions) -> PubAck fails E)
+    -> u64 needs { std.sys.Clock } fails { Error, E } {
+    let subject = meta_subject(store.bucket, info.meta.name)?
+    let opts = PublishOptions { rollup: "sub", expected_last_subject_seq: .Some(revision) }
+    info.mtime = "0001-01-01T00:00:00Z"
+    let ack = publish(subject, std.json.encode(info), opts)?
+    if ack.stream != store.stream || ack.duplicate || ack.seq == 0 {
+        fail Error { reason: "invalid object metadata acknowledgment" }
+    }
+    info.mtime = std.time.format_rfc3339(std.sys.Clock.wall())
+    ack.seq
+}
+
+priv fn purge_chunks(store: ObjectStore, mut c: Client, id: str) needs { Network } fails { Error } {
+    let filter = chunks_subject(store.bucket, id)?
+    let _ = store.js.purge_stream(mut c, store.stream, PurgeOptions { filter })?
+}
+
+pub fn ObjectStore.delete(store: ObjectStore, mut c: Client, name: str) needs { Network } fails { Error } {
+    let current = object_record(store, mut c, name)?
+    mark_deleted(mut current.info)
+    let _ = publish_metadata(store, mut c, mut current.info, current.revision)?
+    purge_chunks(store, mut c, current.info.nuid)?
+}
+
+priv fn mark_deleted(mut info: ObjectInfo) {
+    info.deleted = true
+    info.size = 0
+    info.chunks = 0
+    info.digest = ""
+}
+
+priv fn object_exists() -> Error {
+    Error { kind: .Conflict, reason: "object already exists" }
+}
+
+/// A rename publishes a new name, then retires the previous revision.
+/// Readers can observe both names. A concurrent source replacement yields
+/// Conflict. Inspect both names after a transport error during a rename.
+pub fn ObjectStore.update_meta(store: ObjectStore, mut c: Client, name: str, meta: ObjectMeta)
+    -> ObjectInfo needs { Network } fails { Error } {
+    let current = object_record(store, mut c, name)?
+    let target = change_metadata(mut current, meta) { new_name => existing_object(store, mut c, new_name)? }?
+    let revision = publish_metadata(store, mut c, mut current.info, target)?
+    finish_rename(store, name, current.revision, meta.name, revision) { opts =>
+        store.js.purge_stream(mut c, store.stream, opts)?
+    }?
+    current.info
+}
+
+// Object Store rolls up each metadata subject to one revision. A purge
+// removing zero entries means another writer retired the source already.
+// That writer may have deleted the chunks referenced by our new name.
+// Roll back only our revision. If the purge outcome is unknown, propagate
+// its error and leave the destination intact, as it may be the only copy.
+priv fn finish_rename(store: ObjectStore, source: str, original: u64, target: str, revision: u64,
+                      purge: (PurgeOptions) -> u64 fails E) fails { Error, E } {
+    if source == target { return }
+    if purge(old_metadata(store, source, original)?)? != 0 { return }
+    let _ = purge(old_metadata(store, target, revision)?)?
+    fail Error { kind: .Conflict, reason: "object changed during rename" }
+}
+
+priv fn old_metadata(store: ObjectStore, name: str, revision: u64) -> PurgeOptions fails { Error } {
+    if revision == std.u64.MAX { fail invalid("revision limit exceeded") }
+    PurgeOptions { filter: meta_subject(store.bucket, name)?, seq: revision + 1 }
+}
+
+priv fn change_metadata(mut current: ObjectRecord, meta: ObjectMeta, lookup: (str) -> Option<ObjectRecord> fails E)
+    -> u64 fails { Error, E } {
+    if current.info.deleted { fail Error { kind: .Deleted, reason: "cannot update deleted object" } }
+    let target = current.revision
+    if meta.name != current.info.meta.name {
+        if current.revision == std.u64.MAX { fail invalid("revision limit exceeded") }
+        target = 0
+        if lookup(meta.name)? is .Some(other) {
+            if !other.info.deleted { fail object_exists() }
+            target = other.revision
+        }
+    }
+    current.info.meta.name = meta.name.clone()
+    current.info.meta.description = meta.description.clone()
+    current.info.meta.metadata = meta.metadata.clone()
+    current.info.meta.headers = meta.headers.clone()
+    target
+}
+
+priv fn write_link(store: ObjectStore, mut c: Client, name: str, move link: ObjectLink) -> ObjectInfo
+    needs { Network } fails { Error } {
+    let entry = new_link(store, name, move link, existing_object(store, mut c, name)?)?
+    let _ = publish_metadata(store, mut c, mut entry.info, entry.revision)?
+    entry.info
+}
+
+priv fn new_link(store: ObjectStore, name: str, move link: ObjectLink, old: Option<ObjectRecord>)
+    -> ObjectRecord needs { std.sys.Random } fails { Error } {
+    let revision: u64 = 0
+    if old is .Some(existing) {
+        if !existing.info.is_link() { fail object_exists() }
+        revision = existing.revision
+    }
+    let options = ObjectMetaOptions { link: .Some(link) }
+    let meta = ObjectMeta { name: name.clone(), options }
+    let info = ObjectInfo { meta, bucket: store.bucket.clone(), nuid: random_id()? }
+    ObjectRecord { info, revision }
+}
+
+pub fn ObjectStore.add_link(store: ObjectStore, mut c: Client, name: str, target: ObjectInfo) -> ObjectInfo
+    needs { Network } fails { Error } {
+    store.link<ObjectInfo>(mut c, name, .Some(target))?
+}
+
+priv fn object_link(target: ObjectInfo) -> ObjectLink fails { Error } {
+    if target.is_link() || target.deleted || target.meta.name.is_empty() { fail invalid("invalid link target") }
+    check_bucket(target.bucket)?
+    ObjectLink { bucket: target.bucket.clone(), name: target.meta.name.clone() }
+}
+
+pub fn ObjectStore.add_bucket_link(store: ObjectStore, mut c: Client, name: str, target: ObjectStore)
+    -> ObjectInfo needs { Network } fails { Error } {
+    store.link<ObjectStore>(mut c, name, .Some(target))?
+}
+
+priv fn resolve_object(store: ObjectStore, mut c: Client, name: str, include_deleted: bool = false) -> ObjectInfo
+    needs { Network } fails { Error } {
+    follow_links(store.info_including_deleted(mut c, name)?, include_deleted) { link =>
+        let other = store.js.object_store(mut c, link.bucket)?
+        other.leader_only = store.leader_only
+        other.info_including_deleted(mut c, link.name)?
+    }?
+}
+
+priv fn follow_links(move info: ObjectInfo, include_deleted: bool, lookup: (ObjectLink) -> ObjectInfo fails E)
+    -> ObjectInfo fails { Error, E } {
+    for _ in 0..16 {
+        if !include_deleted { info = visible_object(move info)? }
+        let .Some(link) = info.meta.options.link else { return info }
+        if link.name.is_empty() { fail invalid("cannot read an object store as an object") }
+        info = lookup(link)?
+    }
+    fail invalid("object link cycle or excessive depth")
+}
+

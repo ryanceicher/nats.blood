@@ -1,0 +1,97 @@
+namespace verify
+
+priv fn pinned(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let info = js.create_consumer(mut c, "WORK", nats.ConsumerConfig {
+        durable_name: "pinned", priority_policy: .Some(.PinnedClient),
+        priority_groups: ["A"], priority_timeout: 2000000000,
+    })?
+    let worker = js.bind_pull(move info)?
+    expect(worker.cached_info().config.priority_policy is .Some(.PinnedClient), "priority policy")?
+    let bad = try worker.fetch(mut c, nats.FetchOptions { group: "B", wait_ms: 200 })
+    expect(bad is .Err(nats.Error { kind: .Invalid, .. }), "unknown group accepted")?
+    let opts = nats.FetchOptions { group: "A", batch: 2, wait_ms: 500 }
+    let first = worker.fetch(mut c, opts)?
+    first.check()?
+    let pin = worker.pin_id()
+    expect(!pin.is_empty() && pin == first.pin_id && first.messages.len() == 2, "no server pin")?
+    for msg in mut first.messages {
+        expect(msg.headers.get("Nats-Pin-Id") == pin, "pin changed mid-batch")?
+        msg.ack_buffered(mut c)?
+    }
+    let second = worker.fetch(mut c, opts)?
+    expect(second.pin_id == pin && second.messages.len() == 2, "pin not sent on second fetch")?
+    for msg in mut second.messages { msg.ack_buffered(mut c)? }
+    worker.refresh(mut c)?
+    expect(worker.cached_info().priority_groups.len() == 1, "no priority group state")?
+    expect(worker.cached_info().priority_groups[0].pinned_client_id == pin, "server reports a different holder")?
+    let other = js.pull_consumer(mut c, worker.key)?
+    let rejected = try other.fetch(mut c, nats.FetchOptions { group: "A", wait_ms: 200, pin_id: "invalid" })
+    expect(rejected is .Err(nats.Error { code: 423, .. }) && other.pin_id().is_empty(), "pin mismatch")?
+    worker.unpin(mut c, "A")?
+    expect(worker.pin_id().is_empty(), "unpin left a stale pin")?
+    let third = other.fetch(mut c, opts)?
+    expect(!third.pin_id.is_empty() && third.pin_id != pin && third.messages.len() == 2, "new owner did not acquire pin")?
+    for msg in mut third.messages { msg.ack_buffered(mut c)? }
+    let feed = other.messages(mut c, nats.ConsumeOptions { fetch: opts, stop_after: 2 })?
+    defer nats.release_messages(mut c, move feed)
+    expect(feed.pin_id() == third.pin_id, "lost pin when opening continuous feed")?
+    let count = feed.consume(mut c, 1000) { conn, msg => msg.ack_buffered(mut conn)?; nats.Flow.Continue }?
+    expect(count == 2, "pinned feed stopped early")?
+}
+
+priv fn overflow(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let info = js.create_consumer(mut c, "WORK", nats.ConsumerConfig {
+        durable_name: "overflow", priority_policy: .Some(.Overflow), priority_groups: ["secondary"],
+    })?
+    let worker = js.bind_pull(move info)?
+    let opts = nats.FetchOptions { group: "secondary", min_pending: 100, wait_ms: 120 }
+    let empty = worker.fetch(mut c, opts)?
+    empty.check()?
+    expect(empty.messages.is_empty(), "overflow threshold ignored")?
+    opts.min_pending = 4
+    let active = worker.fetch(mut c, opts)?
+    expect(active.messages.len() == 1, "overflow not activated")?
+    opts.min_pending = 0
+    opts.min_ack_pending = 1
+    let fallback = worker.fetch(mut c, opts)?
+    expect(fallback.messages.len() == 1, "ack pending threshold ignored")?
+    active.messages[0].ack(mut c)?
+    fallback.messages[0].double_ack(mut c, 1000)?
+}
+
+priv fn prioritized(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let key = js.create_consumer(mut c, "WORK", nats.ConsumerConfig {
+        durable_name: "ranked", priority_policy: .Some(.Prioritized),
+        priority_groups: ["workers"], deliver_policy: .New,
+    })?.consumer()
+    let opts = nats.FetchOptions { batch: 4, group: "workers", priority: 8, wait_ms: 2000 }
+    let low = js.start_fetch(mut c, key, opts)?
+    defer nats.release_fetch(mut c, move low)
+    opts.batch = 2
+    opts.priority = 0
+    let high = js.start_fetch(mut c, key, opts)?
+    defer nats.release_fetch(mut c, move high)
+    let end = std.sys.Clock.now() + 1000000000
+    while js.consumer_info(mut c, key)?.num_waiting < 2 {
+        if std.sys.Clock.now() > end { fail invalid("pending requests not registered") }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    for i in 0..6 { let _ = js.publish(mut c, "work", "rank $i")? }
+    for i in 0..6 {
+        let m = if i < 2 { high.next(mut c)? } else { low.next(mut c)? }
+        let .Some(msg) = m else { fail invalid("lost priority delivery") }
+        expect(msg.text()? == "rank $i", "server did not apply priority")?
+        msg.ack_buffered(mut c)?
+    }
+}
+
+priv fn scenario_priority(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "WORK", subjects: ["work"], storage: .Memory })?
+    for i in 0..10 { let _ = js.publish(mut c, "work", "task $i")? }
+    pinned(js, mut c)?
+    overflow(js, mut c)?
+    prioritized(js, mut c)?
+    nats.flush(mut c)?
+    expect(nats.num_subscriptions(c) == 0, "priority inbox leak")?
+}
+

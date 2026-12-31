@@ -1,0 +1,174 @@
+namespace nats
+
+/// A stream name, context and last successful information response. No
+/// socket is held. Mutating the stream does not imply an extra info request.
+pub struct Stream {
+    priv js: JetStream,
+    priv cache: StreamInfo,
+}
+
+/// Reuse the response from create_stream, update_stream or a list page.
+pub fn JetStream.bind_stream(js: JetStream, move info: StreamInfo) -> Stream fails { Error } {
+    valid_name(info.config.name)?
+    Stream { js: js.clone(), cache: info }
+}
+
+pub fn JetStream.stream(js: JetStream, mut c: Client, name: str) -> Stream needs { Network } fails { Error } {
+    let info = js.stream_info(mut c, name)?
+    js.bind_stream(move info)?
+}
+
+pub fn Stream.name(s: Stream) -> view str from { s } { s.cache.config.name }
+pub fn Stream.cached_info(s: Stream) -> view StreamInfo from { s } { s.cache }
+
+priv fn verify_stream_name(info: StreamInfo, name: str) fails { Error } {
+    if info.config.name != name { fail Error { reason: "stream info returned a different name" } }
+}
+
+priv fn refresh_stream(mut s: Stream, move info: StreamInfo) fails { Error } {
+    verify_stream_name(info, s.cache.config.name)?
+    s.cache = info
+}
+
+pub fn Stream.refresh(mut s: Stream, mut c: Client) needs { Network } fails { Error } {
+    let info = s.js.stream_info(mut c, s.cache.config.name)?
+    refresh_stream(mut s, move info)?
+}
+
+// Keep the potentially very large subject histogram on the returned value
+// only. The cached scalar state is identical to the same INFO response.
+priv fn cache_summary(mut s: Stream, move info: StreamInfo) -> StreamInfo fails { Error } {
+    verify_stream_name(info, s.cache.config.name)?
+    let subjects = std.mem.replace(mut info.state.subjects, Map.new())
+    s.cache = info.clone()
+    info.state.subjects = subjects
+    info
+}
+
+/// Retrieve current details and refresh the handle without retaining the
+/// subject histogram. Use refresh_details to explicitly cache the full map.
+pub fn Stream.info(mut s: Stream, mut c: Client, filter: str, deleted: bool)
+    -> StreamInfo needs { Network } fails { Error } {
+    let info = s.js.stream_details(mut c, s.cache.config.name, filter, deleted)?
+    cache_summary(mut s, move info)?
+}
+
+pub fn Stream.refresh_details(mut s: Stream, mut c: Client, filter: str, deleted: bool)
+    needs { Network } fails { Error } {
+    let info = s.js.stream_details(mut c, s.cache.config.name, filter, deleted)?
+    refresh_stream(mut s, move info)?
+}
+
+/// Use direct reads only when the cached stream configuration allows them.
+pub fn Stream.get_message(s: Stream, mut c: Client, opts: GetOptions) -> StoredMessage needs { Network } fails { Error } {
+    s.js.get_message(mut c, s.cache.config.name, opts, s.cache.config.allow_direct)?
+}
+
+pub fn Stream.get_msg(s: Stream, mut c: Client, seq: u64) -> StoredMessage needs { Network } fails { Error } {
+    s.get_message(mut c, GetOptions { seq })?
+}
+
+pub fn Stream.get_last_msg(s: Stream, mut c: Client, subject: str) -> StoredMessage needs { Network } fails { Error } {
+    s.get_message(mut c, GetOptions { last_by_subj: subject.clone() })?
+}
+
+pub fn Stream.purge(s: Stream, mut c: Client, opts: PurgeOptions) -> u64 needs { Network } fails { Error } {
+    s.js.purge_stream(mut c, s.cache.config.name, opts)?
+}
+
+pub fn Stream.delete_msg(s: Stream, mut c: Client, seq: u64) needs { Network } fails { Error } {
+    s.js.delete_msg(mut c, s.cache.config.name, seq)?
+}
+
+pub fn Stream.secure_delete_msg(s: Stream, mut c: Client, seq: u64) needs { Network } fails { Error } {
+    s.js.secure_delete_msg(mut c, s.cache.config.name, seq)?
+}
+
+pub fn Stream.consumer_key(s: Stream, name: str) -> Consumer fails { Error } {
+    valid_name(name)?
+    Consumer { stream: s.cache.config.name.clone(), name: name.clone() }
+}
+
+pub fn Stream.create_consumer(s: Stream, mut c: Client, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    s.js.create_consumer(mut c, s.cache.config.name, cfg)?
+}
+
+pub fn Stream.update_consumer(s: Stream, mut c: Client, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    s.js.update_consumer(mut c, s.cache.config.name, cfg)?
+}
+
+pub fn Stream.create_or_update_consumer(s: Stream, mut c: Client, cfg: ConsumerConfig)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    s.js.create_or_update_consumer(mut c, s.cache.config.name, cfg)?
+}
+
+pub fn Stream.consumer_info(s: Stream, mut c: Client, name: str) -> ConsumerInfo needs { Network } fails { Error } {
+    s.js.consumer_info(mut c, s.consumer_key(name)?)?
+}
+
+/// Resolve a pull consumer. Use push_consumer for a consumer with a delivery subject.
+pub fn Stream.consumer(s: Stream, mut c: Client, name: str) -> PullConsumer needs { Network } fails { Error } {
+    s.js.pull_consumer(mut c, s.consumer_key(name)?)?
+}
+
+pub fn Stream.push_consumer(s: Stream, mut c: Client, name: str) -> PushConsumer needs { Network } fails { Error } {
+    s.js.push_consumer(mut c, s.consumer_key(name)?)?
+}
+
+pub fn Stream.ordered_messages(s: Stream, mut c: Client, cfg: OrderedConfig, opts: ConsumeOptions)
+    -> Messages needs { Network } fails { Error } {
+    s.js.ordered_messages(mut c, s.cache.config.name, cfg, opts)?
+}
+
+pub fn Stream.subscribe_push(s: Stream, mut c: Client, cfg: ConsumerConfig)
+    -> PushSubscription needs { Network } fails { Error } {
+    s.js.subscribe_push(mut c, s.cache.config.name, cfg)?
+}
+
+pub fn Stream.delete_consumer(s: Stream, mut c: Client, name: str) needs { Network } fails { Error } {
+    s.js.delete_consumer(mut c, s.consumer_key(name)?)?
+}
+
+pub fn Stream.list_consumers(s: Stream, mut c: Client) -> Vec<ConsumerInfo> needs { Network } fails { Error } {
+    s.js.list_consumers(mut c, s.cache.config.name)?
+}
+
+pub fn Stream.consumer_names(s: Stream, mut c: Client) -> Vec<str> needs { Network } fails { Error } {
+    s.js.consumer_names(mut c, s.cache.config.name)?
+}
+
+pub fn Stream.pause_consumer(s: Stream, mut c: Client, name: str, until: str)
+    -> ConsumerPause needs { Network } fails { Error } {
+    s.js.pause_consumer(mut c, s.consumer_key(name)?, until)?
+}
+
+pub fn Stream.resume_consumer(s: Stream, mut c: Client, name: str)
+    -> ConsumerPause needs { Network } fails { Error } {
+    s.js.resume_consumer(mut c, s.consumer_key(name)?)?
+}
+
+pub fn Stream.reset_consumer(s: Stream, mut c: Client, name: str, seq: u64)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    s.js.reset_consumer(mut c, s.consumer_key(name)?, seq)?
+}
+
+pub fn Stream.unpin_consumer(s: Stream, mut c: Client, name: str, group: str) needs { Network } fails { Error } {
+    s.js.unpin_consumer(mut c, s.consumer_key(name)?, group)?
+}
+
+pub fn Stream.create_push_consumer(s: Stream, mut c: Client, cfg: ConsumerConfig)
+    -> PushConsumer needs { Network } fails { Error } {
+    s.js.create_push_consumer(mut c, s.cache.config.name, cfg)?
+}
+
+pub fn Stream.update_push_consumer(s: Stream, mut c: Client, cfg: ConsumerConfig)
+    -> PushConsumer needs { Network } fails { Error } {
+    s.js.update_push_consumer(mut c, s.cache.config.name, cfg)?
+}
+
+pub fn Stream.create_or_update_push_consumer(s: Stream, mut c: Client, cfg: ConsumerConfig)
+    -> PushConsumer needs { Network } fails { Error } {
+    s.js.create_or_update_push_consumer(mut c, s.cache.config.name, cfg)?
+}

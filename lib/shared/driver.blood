@@ -1,0 +1,197 @@
+namespace nats
+
+priv fn forward_events(bus: SharedClient, mut c: Client) {
+    while next_event(mut c) is .Some(e) {
+        if bus.events.try_send(move e).is_err() { c.stats.lost_events += 1 }
+    }
+}
+
+priv fn finish_driver(bus: SharedClient, quiet_close: bool = false) {
+    let silent = quiet_close && bus.failure().is_none()
+    bus.commands.close()
+    broadcast(bus.listeners, Event { kind: .Closed }, silent)
+    if !silent { let _ = bus.events.try_send(Event { kind: .Closed }) }
+    bus.events.close()
+    loop {
+        let result = bus.commands.try_recv()
+        let .Ok(cmd) = move result else { break }
+        let Command { sender, charge, output, .. } = cmd
+        release_output(move output)
+        release_job(bus, charge)
+        if move sender is .Some(sink) { let _ = answer(move sink, .Err(stopped(bus))) }
+    }
+    let old = bus.wake.with { mut slot => std.mem.replace(mut slot, .None) }
+    release_waker(move old)
+}
+
+// Command notifications interrupt reads only. An explicit stop can
+// interrupt a blocked write by retiring the entire connection.
+priv fn drive_once(mut c: Client, mut waiting: PendingJobs, deadline: u64, no_wait: bool, batch: u64)
+    needs { Network } fails { Error } {
+    c.wire.stream.socket.interruptible = true
+    c.wire.stream.socket.no_wait = no_wait
+    defer {
+        c.wire.stream.socket.interruptible = false
+        c.wire.stream.socket.no_wait = false
+    }
+    drive_frame(mut c, mut waiting, deadline)?
+    // Deliver frames that arrived together before checking commands again.
+    // Never wait to fill a batch or read past the final drain barrier.
+    c.wire.stream.socket.no_wait = true
+    for _ in 1..batch {
+        if c.status != .Connected || c.wire.pos == c.wire.rx.len() { break }
+        drive_frame(mut c, mut waiting, deadline)?
+    }
+}
+
+// Plain TCP can deliver a small burst in a single read. For TLS and
+// WebSockets keep checking commands between smaller groups of frames.
+// No path waits to fill a group. The ordinary read ceiling is 16.
+@inline
+priv fn request_frames(pending: u64, plain: bool) -> u64 {
+    if pending == 0 { return 16 }
+    let floor = if plain { 4u64 } else { 1u64 }
+    std.num.min(pending, std.num.max(floor, std.num.min(pending / 2, 16u64)))
+}
+
+// Keep ordinary waits responsive. A sole bulk reader can collect several
+// deliveries in one pass. Its subscription is empty after settle, so we
+// can bound this pass even for a custom one-message pending limit.
+priv fn frames_per_turn(c: Client, waiting: PendingJobs) -> u64 {
+    if !waiting.pulls.is_empty() { return 1 }
+    if waiting.calls.is_empty() {
+        return request_frames(waiting.requests.len(), c.wire.stream.tls == 0 && !c.wire.ws.active)
+    }
+    if waiting.calls.len() != 1 { return 1 }
+    let (sid, limit) = match waiting.calls[0].condition {
+        .Message { sid, limit, .. } => (sid, limit),
+        .Inbox { box, limit } => (box.sid, limit),
+        _ => return 1,
+    }
+    if limit <= 1 { return 1 }
+    let .Some(sub) = c.subs.get_view(sid) else { return 1 }
+    let cap = sub.stats.limits
+    let n = std.num.min(limit, 16u64)
+    if cap.messages > 0 { n = std.num.min(n, cap.messages) }
+    let size = std.num.max(1u64, max_payload(c))
+    if cap.bytes > 0 { n = std.num.min(n, cap.bytes / size) }
+    // Limit read-ahead when the subscription has room but other
+    // subscribers have already used the connection's memory budget.
+    let memory = c.options.max_pending_memory
+    if memory != 0 {
+        if c.stats.pending_memory >= memory { return 1 }
+        let spare = memory - c.stats.pending_memory
+        // A retained slot costs metadata in addition to the payload.
+        // try_queue also accounts for subjects, headers and spare capacity.
+        n = std.num.min(n, spare / (size + std.mem.size_of<Pending>()))
+    }
+    std.num.max(n, 1u64)
+}
+
+priv fn run_driver(bus: SharedClient, mut c: Client, mut waiting: PendingJobs, cancel: std.tasks.CancelToken)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    let generation = if c.initial_connect { std.u64.MAX } else { c.stats.reconnects }
+    install_waker(bus, mut c)?
+    loop {
+        // Rearm before inspecting any of the queues. A submission racing
+        // this pass either prevents the next wait or wakes its poller.
+        let _ = bus.signal.swap(DRIVING, .AcqRel)
+        if c.status == .Closed {
+            let _ = settle(bus, mut c, mut waiting)
+            return
+        }
+        retire_inboxes(bus, mut c)
+        if cancel.is_cancelled() { fail Error { kind: .Cancelled, reason: "driver cancelled" } }
+        // A forced handover waits for previous writes without blocking
+        // ordinary commands. Switch before scheduling any new work.
+        if waiting.handover != 0 && c.status == .Connected && c.pong_received >= waiting.handover {
+            record_failure(mut c, Error { kind: .Disconnected, reason: "forced reconnect" })
+        }
+        if c.status == .Disconnected {
+            if bus.is_closed() { return }
+            // Invalidate old reply inboxes before a new dial can block.
+            bus.reply_epoch.store(std.u64.MAX, .Release)
+            recover_driver(bus, mut c, mut waiting, cancel)?
+            if c.status == .Disconnected { return }
+        }
+        if generation != c.stats.reconnects {
+            install_waker(bus, mut c)?
+            generation = c.stats.reconnects
+            bus.reply_epoch.store(generation, .Release)
+        }
+        // Bound a turn so continuous producers cannot starve socket reads.
+        let exhausted = false
+        let closed = false
+        for _ in 0..128 {
+            let result = bus.commands.try_recv()
+            match move result {
+                .Err(.Empty) => { exhausted = true; break },
+                .Err(.Closed) => { closed = true; break },
+                .Ok(cmd) => dispatch(bus, mut c, mut waiting, move cmd),
+            }
+            if c.status == .Closed { return }
+            if c.status == .Disconnected || generation != c.stats.reconnects { break }
+        }
+        if c.status == .Disconnected || generation != c.stats.reconnects { continue }
+        let until = settle(bus, mut c, mut waiting)
+        forward_events(bus, mut c)
+        if closed {
+            send_pending(mut c)?
+            return
+        }
+        if (try send_record(mut c, std.u64.MAX, "", true)) is .Err(e) {
+            if c.status == .Disconnected { continue }
+            fail e
+        }
+        if c.tx.len() != 0 { until = std.num.min(until, deadline_ms(10)) }
+        let batch = frames_per_turn(c, waiting)
+        let wait = exhausted && arm_driver(bus)
+        let outcome = try drive_once(mut c, mut waiting, until, !wait, batch)
+        if outcome is .Err(e) {
+            if c.status == .Disconnected || e.kind == .Timeout || e.kind == .Permission || e.kind == .MaxSubscriptions { continue }
+            fail e
+        }
+    }
+}
+
+/// Call once in a scoped task. This task exclusively owns the connection,
+/// services idle heartbeats, and rotates the wake handle on reconnect.
+pub fn SharedClient.run(bus: SharedClient, options: Options) needs { Network, std.tasks.Tasks } fails { Error } {
+    let previous = bus.startup.swap(DRIVER_CLAIMED, .AcqRel)
+    if previous == STOPPED_EARLY { return }
+    if previous != DRIVER_IDLE { fail invalid("a shared client can only run once") }
+    defer finish_driver(bus, options.no_callbacks_after_client_close)
+    if bus.is_closed() { return }
+    provide { SharedAttempt(bus) } { run_connection(bus, options)? }
+}
+
+priv fn run_connection(bus: SharedClient, options: Options) needs { Network, std.tasks.Tasks } fails { Error } {
+    let c = initial_connection(options, bus.listeners, bus.stop_connect, true) catch {
+        Error { kind: .Closed, .. } => return,
+        e => { remember_failure(bus, e); fail e },
+    }
+    defer close(move c)
+    bus.owner.store(c.inbox_id, .Release)
+    defer {
+        // A driver failure is not a user-initiated close.
+        if bus.failure().is_some() { c.options.no_callbacks_after_client_close = false }
+        disconnect_local(mut c)
+        forward_events(bus, mut c)
+    }
+    let waiting = PendingJobs {}
+    defer fail_waiters(bus, move waiting)
+    defer hand_over_barriers(bus, mut c, mut waiting.calls)
+    defer bus.commands.close()
+    scope {
+        run_driver(bus, mut c, mut waiting, std.tasks.scope_token()) catch {
+            e => {
+                // stop() can wake the final best-effort flush after the
+                // command queue has closed. No further writes are possible.
+                if e.kind == .Closed && bus.stop_connect.is_set() { return }
+                remember_failure(bus, e)
+                fail e
+            },
+        }
+    }
+}
+

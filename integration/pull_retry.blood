@@ -1,0 +1,101 @@
+namespace verify
+
+priv fn retry_key() -> nats.Consumer { nats.Consumer { stream: "ORDERS", name: "worker" } }
+
+priv fn retry_reader(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let reader = js.messages(mut c, retry_key(), nats.ConsumeOptions {})?
+    defer nats.release_messages(mut c, move reader)
+    let start = std.sys.Clock.now()
+    let first = try reader.next(mut c, 35)
+    expect(first is .Err(nats.Error { kind: .Timeout, .. }), "returned a transient 503 to the reader")?
+    expect(std.sys.Clock.now() - start >= 30000000, "premature timeout during recovery")?
+    let .Some(m) = reader.next(mut c, 5000)? else { fail invalid("retry reader closed") }
+    expect(m.text()? == "ok" && reader.recoveries == 5, "direct reader did not recover")?
+    reader.stop(mut c)
+    let bounded = js.messages(mut c, retry_key(), nats.ConsumeOptions { max_recoveries: 0 })?
+    defer nats.release_messages(mut c, move bounded)
+    let result = try bounded.next(mut c, 1000)
+    expect(result is .Err(nats.Error { kind: .NoResponders, .. }), "ignored explicit zero recoveries")?
+    bounded.stop(mut c)
+    nats.flush(mut c)?
+}
+
+priv fn shared_retry_reader(bus: nats.SharedClient, streaming: bool)
+    needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let opts = nats.ConsumeOptions {}
+        if streaming { opts.prefetch = 1 }
+        let reader = js.messages(retry_key(), opts)?
+        defer { let _ = nats.release_shared_messages(move reader) }
+        let start = std.sys.Clock.now()
+        let first = try reader.next(35)
+        expect(first is .Err(nats.Error { kind: .Timeout, .. }), "returned a transient 503 to the shared reader")?
+        expect(std.sys.Clock.now() - start >= 30000000, "premature timeout in shared backoff")?
+        let .Some(m) = reader.next(5000)? else { fail invalid("shared reader closed") }
+        expect(m.text()? == "ok" && reader.recoveries == 5, "shared reader did not recover")?
+        reader.stop()
+        let result = try js.fetch(retry_key(), nats.FetchOptions { batch: 10, wait_ms: 500 })
+        expect(result is .Err(nats.Error { kind: .NoResponders, .. }), "one-shot request was replayed")?
+        bus.flush()?
+        expect(bus.snapshot()?.subscriptions == 0, "retry leaked a delivery inbox")?
+    }
+}
+
+// Only a new managed subscription can race publication of the consumer's
+// NEXT interest. Keep ordinary requests and ambiguous responses one-shot.
+priv fn initial_pull(js: nats.JetStream, mut c: nats.Client, mode: str) needs { nats.Network } fails { nats.Error } {
+    let cfg = nats.ConsumerConfig { durable_name: "worker" }
+    let p = js.managed_pull(mut c, "ORDERS", cfg)?
+    let opts = nats.FetchOptions { batch: 2, wait_ms: 1000, no_wait: mode.ends_with("-nowait") }
+    if mode.ends_with("-short") { opts.deadline_ns = std.sys.Clock.now() + 5000000 }
+    let result = try p.fetch(mut c, opts)
+    if mode.ends_with("-limit") {
+        let .Err(e) = result else { fail invalid("expected batch limit") }
+        expect(e.code == 409 && e.reason.contains("MaxRequestBatch"), "lost server batch rejection")?
+    } else if mode.ends_with("-partial") {
+        let .Ok(page) = result else { fail invalid("lost partial batch") }
+        expect(page.messages.len() == 1 && page.messages[0].text()? == "one" &&
+               page.error is .Some(nats.Error { kind: .NoResponders, .. }), "replayed a partial batch")?
+    } else if mode.ends_with("-ok") {
+        let .Ok(page) = result else { fail invalid("first fetch did not recover") }
+        page.check()?
+        expect(page.messages.len() == 2 && page.messages[0].text()? == "one" &&
+               page.messages[1].text()? == "two", "invalid recovered deliveries")?
+        let second = try p.fetch(mut c, opts)
+        expect(second is .Err(nats.Error { kind: .NoResponders, .. }), "retried a later fetch")?
+    } else if mode.ends_with("-short") {
+        let .Err(e) = result else { fail invalid("short request succeeded") }
+        expect(e.kind == .NoResponders || e.kind == .Timeout, "unexpected short deadline error")?
+    } else {
+        expect(result is .Err(nats.Error { kind: .NoResponders, .. }), "lost a terminal 503")?
+    }
+    nats.flush(mut c)?
+}
+
+// The cluster fixture selects a server other than the single-replica
+// stream's host. Exercise both rejection and delivery on fresh consumers.
+priv fn fresh_pull_routes(js: nats.JetStream, mut c: nats.Client) needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let peer = nats.server_info(c).name.clone()
+    let stream = js.stream_info(mut c, "ROUTED")?
+    let .Some(group) = stream.cluster else { fail invalid("missing stream placement") }
+    expect(!group.leader.is_empty() && group.leader != peer, "pull should cross a cluster route")?
+    let count = setting("BLOOD_ROUTE_PULLS", "16", 10000)?
+    for i in 0..count {
+        let cfg = nats.ConsumerConfig { durable_name: "route-$peer-$i", max_batch: 1 }
+        let p = js.managed_pull(mut c, "ROUTED", cfg)?
+        defer { let _ = try js.delete_consumer(mut c, p.key) }
+        if i % 2 == 0 {
+            let invalid_batch = try p.fetch(mut c, nats.FetchOptions { batch: 2, wait_ms: 1000 })
+            let .Err(e) = invalid_batch else { fail invalid("unexpected batch acceptance") }
+            expect(e.code == 409 && e.reason.contains("MaxRequestBatch of 1"), "wrong initial rejection - ${e.reason}")?
+        }
+        let batch = p.fetch(mut c, nats.FetchOptions { wait_ms: 1000 })?
+        batch.check()?
+        expect(batch.messages.len() == 1 && batch.messages[0].text()? == "routed", "missing routed payload")?
+        batch.messages[0].double_ack(mut c, 1000)?
+        let info = js.consumer_info(mut c, p.key)?
+        expect(info.ack_floor.consumer_seq == 1 && info.ack_floor.stream_seq == 1 && info.num_ack_pending == 0 &&
+            info.num_waiting == 0 && info.num_redelivered == 0, "unexpected outstanding pull or redelivery")?
+    }
+}

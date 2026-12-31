@@ -1,0 +1,148 @@
+namespace nats
+
+priv fn gob_fields(mut r: std.bytes.Reader, mut fields_left: u64) -> Vec<GobField> fails { Error } {
+    let fields: Vec<GobField> = []
+    let n = gob_get(mut r)?
+    if n > fields_left || n > r.remaining() { fail gob_bad("invalid field count") }
+    fields_left -= n
+    for _ in 0..n {
+        gob_expect(mut r, 1)?
+        let name = gob_text(mut r)?
+        gob_expect(mut r, 1)?
+        let type_id = gob_id(mut r)?
+        gob_expect(mut r, 0)?
+        fields.push(GobField { name, type_id })
+    }
+    fields
+}
+
+priv fn gob_definition(mut r: std.bytes.Reader, id: u64, mut fields_left: u64) -> GobType fails { Error } {
+    let tag = gob_get(mut r)?
+    gob_expect(mut r, 1)?
+    let name = match gob_get(mut r)? {
+        1 => {
+            let text = gob_text(mut r)?
+            gob_expect(mut r, 1)?
+            text
+        },
+        2 => "",
+        _ => fail gob_bad("invalid type descriptor"),
+    }
+    if gob_id(mut r)? != id { fail gob_bad("conflicting type IDs") }
+    gob_expect(mut r, 0)?
+    let delta = gob_get(mut r)?
+    if delta == 0 && tag == 3 {
+        gob_expect(mut r, 0)?
+        return GobType { name, id, shape: .Struct([]) }
+    }
+    if delta != 1 { fail gob_bad("incomplete type descriptor") }
+    let shape: GobShape = match tag {
+        1 => {
+            let element = gob_id(mut r)?
+            let size = gob_get(mut r)?
+            if size == 0 {
+                gob_expect(mut r, 0)?
+                return GobType { name, id, shape: .Array { element, length: 0 } }
+            }
+            if size != 1 { fail gob_bad("invalid array descriptor") }
+            let n = zigzag_decode(gob_get(mut r)?)
+            if n < 0 || n > 65536 { fail gob_bad("invalid array length") }
+            .Array { element, length: n.to_u64() }
+        },
+        2 => .Slice(gob_id(mut r)?),
+        3 => .Struct(gob_fields(mut r, mut fields_left)?),
+        4 => {
+            let key = gob_id(mut r)?
+            gob_expect(mut r, 1)?
+            .Map { key, element: gob_id(mut r)? }
+        },
+        _ => fail gob_bad("unsupported type descriptor"),
+    }
+    gob_expect(mut r, 0)?
+    gob_expect(mut r, 0)?
+    GobType { id, name, shape }
+}
+
+priv fn gob_read(mut r: std.bytes.Reader, t: GobTable, id: u64, depth: u64, mut budget: u64)
+    -> GobValue fails { Error } {
+    if depth >= 64 || budget == 0 { fail gob_bad("value too complex") }
+    budget -= 1
+    if id == GOB_BOOL {
+        let x = gob_get(mut r)?
+        if x > 1 { fail gob_bad("invalid boolean") }
+        return .Bool(x == 1)
+    }
+    if id == GOB_INT { return .Int(zigzag_decode(gob_get(mut r)?)) }
+    if id == GOB_UINT { return .Uint(gob_get(mut r)?) }
+    if id == GOB_FLOAT { return .Float(std.f64.from_bits(gob_get(mut r)?.swap_bytes())) }
+    if id == GOB_STRING { return .String(gob_text(mut r)?) }
+    if id == GOB_BYTES {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(gob_take(mut r)?)
+        return .Bytes(data)
+    }
+    let shape = gob_shape(t, id)?
+    if shape is .Struct(fields) {
+        let members: Vec<GobMember> = []
+        let next = 0u64
+        loop {
+            let d = gob_get(mut r)?
+            if d == 0 { break }
+            if d > fields.len() - next { fail gob_bad("invalid struct field") }
+            next += d
+            let value = gob_read(mut r, t, fields[next - 1].type_id, depth + 1, mut budget)?
+            members.push(GobMember { index: next - 1, value })
+        }
+        return .Struct(members)
+    }
+    let n = gob_get(mut r)?
+    if n > budget || n > r.remaining() { fail gob_bad("invalid element count") }
+    if shape is .Map { key, element } {
+        if n > budget / 2 || n > r.remaining() / 2 { fail gob_bad("invalid pair count") }
+        let pairs: Vec<GobPair> = []
+        for _ in 0..n {
+            let k = gob_read(mut r, t, key, depth + 1, mut budget)?
+            let v = gob_read(mut r, t, element, depth + 1, mut budget)?
+            pairs.push(GobPair { key: k, value: v })
+        }
+        return .Map(pairs)
+    }
+    let item_id = match shape {
+        .Slice(element) => element,
+        .Array { element, length } => {
+            if n != length { fail gob_bad("array length mismatch") }
+            element
+        },
+        _ => fail gob_bad("invalid element type"),
+    }
+    let list: Vec<GobValue> = []
+    for _ in 0..n { list.push(gob_read(mut r, t, item_id, depth + 1, mut budget)?) }
+    .List(list)
+}
+
+/// Decode one complete stream. Schema and value counts are bounded
+/// independently. No allocation is sized from an unchecked peer length.
+pub fn GobRecord.decode(data: [u8]) -> GobRecord fails { Error } {
+    let stream = std.bytes.Reader.new(data)
+    let types: Vec<GobType> = []
+    let fields_left = 65536u64
+    while !stream.is_empty() {
+        let body = std.bytes.Reader.new(gob_take(mut stream)?)
+        let code = zigzag_decode(gob_get(mut body)?)
+        if code < -2147483647 || code == 0 || code > 2147483647 { fail gob_bad("type ID out of range") }
+        if code < 0 {
+            if types.len() >= 512 { fail gob_bad("too many types") }
+            types.push(gob_definition(mut body, (-code).to_u64(), mut fields_left)?)
+            if !body.is_empty() { fail gob_bad("trailing type data") }
+            continue
+        }
+        let type_id = code.to_u64()
+        let table = gob_table(types, type_id)?
+        if !gob_struct_type(table, type_id)? { gob_expect(mut body, 0)? }
+        let budget = 65536u64
+        let value = gob_read(mut body, table, type_id, 0, mut budget)?
+        if !body.is_empty() || !stream.is_empty() { fail gob_bad("trailing data") }
+        return GobRecord { types, type_id, value }
+    }
+    fail gob_bad("missing record")
+}

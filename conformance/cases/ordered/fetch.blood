@@ -1,0 +1,126 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn ordered_five(mut c: Client, mut p: OrderedConsumer, mode: str, after_delete: bool)
+    needs { Network } fails { Error } {
+    let page = if mode == "bytes" {
+        // The second call in Go's FetchBytes test switches to Fetch(500).
+        if after_delete { p.fetch(mut c, FetchOptions { batch: 500, wait_ms: 100 })? }
+        else { p.fetch_bytes(mut c, 500, 100)? }
+    } else if mode == "nowait" { p.fetch_no_wait(mut c, 5)? }
+    else { p.fetch(mut c, FetchOptions { batch: 5 })? }
+    check_pull_data(page, 5)?
+}
+
+priv fn ordered_delete_fetch(mut c: Client, s: Stream, mode: str) needs { Network } fails { Error } {
+    let p = s.ordered_consumer(mut c, OrderedConfig {})?
+    defer release_ordered(mut c, move p)
+    push_five(mut c, s.js)?
+    if mode == "next" { check(p.next_msg(mut c, 5000)?.text()? == "m1", "first delivery")? }
+    else { ordered_five(mut c, mut p, mode, false)? }
+    s.js.delete_consumer(mut c, p.key())?
+    if mode == "next" { check(p.next_msg(mut c, 5000)?.text()? == "m2", "second delivery")? }
+    else {
+        push_five(mut c, s.js)?
+        ordered_five(mut c, mut p, mode, true)?
+    }
+}
+
+priv fn ordered_fetch_row(mut c: Client, mode: str, row: str) needs { Network } fails { Error } {
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    if row == "deletion" { ordered_delete_fetch(mut c, s, mode)?; return }
+    if row == "policy" {
+        for subject in ["FOO.A", "FOO.B"] {
+            for _ in 0..5 { let _ = s.js.publish(mut c, subject, "msg")? }
+        }
+        let p = s.ordered_consumer(mut c, OrderedConfig { deliver_policy: .LastPerSubject })?
+        defer release_ordered(mut c, move p)
+        let n = p.cached_info().num_pending
+        let page = p.fetch(mut c, FetchOptions { batch: n, wait_ms: 1000 })?
+        page.check()?
+        check(page.messages.len() == 2 && page.messages[0].subject == "FOO.A" &&
+              page.messages[1].subject == "FOO.B", "wanted last item for each subject")?
+        return
+    }
+    let p = s.ordered_consumer(mut c, OrderedConfig {})?
+    defer release_ordered(mut c, move p)
+    if row == "max bytes" {
+        for _ in 0..5 { let _ = s.js.publish(mut c, "FOO.123", repeated("\0", 1000))? }
+        let page = p.fetch(mut c, FetchOptions { batch: 5, max_bytes: 2500, wait_ms: 1000 })?
+        page.check()?
+        check(page.messages.len() == 2, "expected 2 within 2500 bytes, got ${page.messages.len()}")?
+    } else if row == "alternating" {
+        for _ in 0..3 { push_five(mut c, s.js)? }
+        let seq = 0u64
+        for i in 0..3 {
+            let page = if i == 1 { p.fetch(mut c, FetchOptions { batch: 5 })? } else { p.fetch_no_wait(mut c, 5)? }
+            page.check()?
+            for msg in page.messages {
+                seq += 1
+                check(msg.metadata()?.stream_seq == seq, "gap on delivery $seq")?
+            }
+        }
+        check(seq == 15, "read $seq of 15")?
+    } else if row == "timeout" {
+        let _ = s.js.publish(mut c, "FOO.A", "msg")?
+        check(p.next_msg(mut c, 5000)?.metadata()?.stream_seq == 1, "first sequence")?
+        want_error(try p.next_msg(mut c, 100), .Timeout)?
+        let _ = s.js.publish(mut c, "FOO.A", "msg")?
+        check(p.next_msg(mut c, 5000)?.metadata()?.stream_seq == 2, "sequence after timeout")?
+    } else if row == "retry" {
+        if mode != "nowait" { push_five(mut c, s.js)? }
+        let first = if mode == "bytes" { p.fetch_bytes(mut c, 500, 100)? }
+                    else { p.fetch(mut c, FetchOptions { wait_ms: 100 })? }
+        first.check()?
+        for m in mut first.messages { m.ack(mut c)? }
+        let second = if mode == "bytes" { p.fetch_bytes(mut c, 500, 100)? }
+                     else if mode == "nowait" { p.fetch_no_wait(mut c, 1)? }
+                     else { p.fetch(mut c, FetchOptions { wait_ms: 100 })? }
+        second.check()?
+    } else { fail invalid("unknown fetch case $row") }
+}
+
+// @go jetstream/test/ordered.TestOrderedConsumerFetch reject-js
+// @go jetstream/test/ordered.TestOrderedConsumerFetchBytes reject-js
+// @go jetstream/test/ordered.TestOrderedConsumerFetchNoWait reject-js
+// @go jetstream/test/ordered.TestOrderedConsumerNext reject-js
+priv fn js_ordered_fetch() needs { TestHost } fails { Error } {
+    let id = port_id()
+    let mode = if id.ends_with("Next") { "next" } else if id.ends_with("Bytes") { "bytes" }
+               else if id.ends_with("NoWait") { "nowait" } else { "fetch" }
+    let c = open_test()?
+    defer close(move c)
+    let errors = ""
+    go_row(mut errors, 0, try ordered_fetch_row(mut c, mode, "deletion"))
+    let reuse = if mode == "fetch" { "ordered_reuse" } else { "ordered_reuse_$mode" }
+    let reuse_index = if mode == "fetch" { 2u64 } else if mode == "nowait" { 3u64 } else { 1u64 }
+    go_row(mut errors, reuse_index, try {
+        type_rejected(reuse, "use_after_move")?
+        verify_ordered_handle(mode, "reuse")?
+    })
+    if mode == "next" {
+        go_row(mut errors, 2, try ordered_fetch_row(mut c, mode, "timeout"))
+        go_row(mut errors, 3, try {
+            type_rejected("ordered_max_bytes", "argument_arity_mismatch")?
+            verify_ordered_handle(mode, "limit")?
+        })
+    } else {
+        let overlap = if mode == "fetch" { "ordered_concurrent" } else { "ordered_concurrent_$mode" }
+        go_row(mut errors, if mode == "fetch" { 3 } else { 2 }, try {
+            type_rejected(overlap, "worker_violation")?
+            ordered_fetch_row(mut c, mode, "retry")?
+            verify_ordered_handle(mode, "overlap")?
+        })
+    }
+    if mode == "fetch" {
+        go_row(mut errors, 1, try ordered_fetch_row(mut c, mode, "policy"))
+        go_row(mut errors, 4, try {
+            type_rejected("ordered_parallel", "worker_violation")?
+            verify_ordered_handle(mode, "parallel")?
+        })
+        go_row(mut errors, 5, try ordered_fetch_row(mut c, mode, "max bytes"))
+    }
+    if mode == "nowait" { go_row(mut errors, 1, try ordered_fetch_row(mut c, mode, "alternating")) }
+    check(errors.is_empty(), errors)?
+}

@@ -1,0 +1,93 @@
+namespace verify
+
+priv fn wait_until_full(r: nats.MessageReceiver) needs { std.sys.Clock } fails { nats.Error } {
+    let until = std.sys.Clock.now() + 1000000000
+    while r.pending() == 0 {
+        if std.sys.Clock.now() >= until { fail invalid("receiver did not fill") }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    expect(!r.wait_closed(10), "receiver bypassed its one-slot queue")?
+}
+
+priv fn receiver_stop(js: nats.SharedJetStream, key: nats.Consumer, cancel: bool)
+    needs { nats.Messaging, nats.Pulls, nats.Inboxes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    let f = js.start_fetch(key, nats.FetchOptions { batch: 8, wait_ms: 3000 })?
+    let r = f.receiver(1)
+    defer nats.release_message_receiver(move r)
+    expect((try r.next(0)) is .Err(nats.Error { kind: .Timeout, .. }), "open empty receiver poll")?
+    scope {
+        let worker = fork { r.run()? }
+        let full = try wait_until_full(r)
+        if cancel {
+            std.tasks.Task.cancel(move worker)
+        } else {
+            r.stop()
+            result_ok(std.tasks.Task.join(move worker))?
+        }
+        result_ok(full)?
+    }
+    expect(r.wait_closed(200), "receiver worker still running")?
+    if cancel { r.stop() }
+    expect(r.is_closed() && r.pending() == 0 && r.next(0)?.is_none(), "stopped receiver retained output")?
+}
+
+priv fn receiver_batch(js: nats.SharedJetStream, key: nats.Consumer, count: u64)
+    needs { nats.Messaging, nats.Pulls, nats.Inboxes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    let f = js.start_fetch(key, nats.FetchOptions { batch: count, wait_ms: 5000 })?
+    nats.with_receiver(f.receiver(1)) { r =>
+        for i in 0..count {
+            let .Some(m) = r.next(1000)? else { fail invalid("receiver ended early") }
+            expect(m.text()? == "item-$i", "receiver reordered or lost a message")?
+        }
+        expect(r.next(1000)?.is_none() && r.wait_closed(1000), "receiver never finished")?
+    }?
+}
+
+priv fn receiver_poll(js: nats.SharedJetStream, key: nats.Consumer)
+    needs { nats.Messaging, nats.Pulls, nats.Inboxes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    let f = js.start_fetch(key, nats.FetchOptions { batch: 2, wait_ms: 3000 })?
+    nats.with_receiver(f.receiver(2)) { r =>
+        expect(r.wait_closed(1000) && r.pending() == 2, "receiver did not buffer the batch")?
+        for i in 0..2 {
+            let .Some(m) = r.next(0)? else { fail invalid("poll dropped buffered message") }
+            expect(m.text()? == "item-$i", "poll order")?
+        }
+        expect(r.next(0)?.is_none() && r.is_closed(), "poll missed closed channel")?
+    }?
+}
+
+priv fn shared_receiver(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    let count: u64 = 256
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let _ = js.create_stream(nats.StreamConfig { name: "RECV", subjects: ["recv.item"], storage: .Memory })?
+        for i in 0..count { bus.publish("recv.item", "item-$i")? }
+        bus.flush()?
+        for name in ["batch", "stopper", "cancel", "poll"] {
+            let cfg = nats.ConsumerConfig { durable_name: name.clone(), ack_policy: .None }
+            let key = js.create_consumer("RECV", cfg)?.consumer()
+            if name == "batch" { receiver_batch(js, key, count)? }
+            else if name == "poll" { receiver_poll(js, key)? }
+            else { receiver_stop(js, key, name == "cancel")? }
+        }
+        js.delete_stream("RECV")?
+    }
+    expect(bus.snapshot()?.subscriptions == 0, "receiver leaked its pull inbox")?
+}
+
+priv fn receiver_heartbeat(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let key = nats.Consumer { stream: "TASKS", name: "worker" }
+        let opts = nats.FetchOptions { batch: 3, wait_ms: 500, heartbeat_ms: .Some(35) }
+        let f = nats.SharedJetStream {}.start_fetch(key, opts)?
+        nats.with_receiver(f.receiver(1)) { r =>
+            expect(r.wait_closed(1000), "receiver ignored missed heartbeats")?
+            let .Some(m) = r.next(0)? else { fail invalid("lost delivery before missed heartbeat") }
+            expect(m.text()? == "one", "bad delivery before missed heartbeat")?
+            expect((try r.next(0)) is .Err(nats.Error { kind: .MissedHeartbeat, .. }), "lost terminal error")?
+        }?
+    }
+    expect(bus.snapshot()?.subscriptions == 0, "missed heartbeat leaked the receiver inbox")?
+}

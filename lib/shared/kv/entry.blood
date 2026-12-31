@@ -1,0 +1,75 @@
+namespace nats
+
+pub fn SharedKeyValue.entry(kv: SharedKeyValue, key: str, revision: u64)
+    -> KeyValueEntry needs { Messaging } fails { Error } {
+    read_entry(kv.store, key, revision) { opts =>
+        kv.store.js.shared().get_message(kv.store.stream, opts, kv.store.direct)?
+    }?
+}
+
+pub fn SharedKeyValue.get_revision(kv: SharedKeyValue, key: str, revision: u64)
+    -> KeyValueEntry needs { Messaging } fails { Error } {
+    require_value(kv.entry(key, revision)?)?
+}
+
+pub fn SharedKeyValue.get(kv: SharedKeyValue, key: str) -> KeyValueEntry needs { Messaging } fails { Error } {
+    kv.get_revision(key, 0)?
+}
+
+priv fn shared_write_entry(kv: SharedKeyValue, key: str, data: [u8], opts: PublishOptions)
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    check_key(key)?
+    check_key_ttl(kv.store, opts)?
+    let subject = "${kv.store.write_prefix}$key"
+    kv.store.js.shared().publish_with(subject, data, opts)?.seq
+}
+
+pub fn SharedKeyValue.put(kv: SharedKeyValue, key: str, value: [u8])
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    shared_write_entry(kv, key, value, PublishOptions {})?
+}
+
+pub fn SharedKeyValue.put_with_ttl(kv: SharedKeyValue, key: str, value: [u8], ttl: str)
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    shared_write_entry(kv, key, value, PublishOptions { ttl: ttl.clone() })?
+}
+
+pub fn SharedKeyValue.update(kv: SharedKeyValue, key: str, value: [u8], revision: u64)
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    shared_write_entry(kv, key, value, PublishOptions { expected_last_subject_seq: .Some(revision) })?
+}
+
+pub fn SharedKeyValue.create_with_ttl(kv: SharedKeyValue, key: str, value: [u8], ttl: str)
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    let opts = create_options(ttl)
+    let result = try shared_write_entry(kv, key, value, opts)
+    match result {
+        .Ok(seq) => seq,
+        .Err(e) => {
+            if !can_recreate(e) { fail e }
+            let prior = kv.entry(key, 0)?
+            if prior.operation == .Put { e.reason.push(": key exists"); fail e }
+            opts.expected_last_subject_seq = .Some(prior.revision)
+            shared_write_entry(kv, key, value, opts)?
+        },
+    }
+}
+
+pub fn SharedKeyValue.create(kv: SharedKeyValue, key: str, value: [u8])
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    kv.create_with_ttl(key, value, "")?
+}
+
+pub fn SharedKeyValue.delete_with(kv: SharedKeyValue, key: str, opts: DeleteOptions)
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    shared_write_entry(kv, key, "", delete_options(opts)?)?
+}
+
+pub fn SharedKeyValue.delete(kv: SharedKeyValue, key: str) -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    kv.delete_with(key, DeleteOptions {})?
+}
+
+pub fn SharedKeyValue.purge(kv: SharedKeyValue, key: str) -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    kv.delete_with(key, DeleteOptions { purge: true })?
+}
+

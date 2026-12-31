@@ -1,0 +1,216 @@
+namespace nats
+
+/// A JetStream context is inexpensive, reusable and independent of the socket.
+/// All duration fields in JetStream wire types use integer nanoseconds.
+pub struct JetStream {
+    prefix: str = "$$JS.API",
+    /// How to represent the resolved prefix when taking an options snapshot.
+    route: ApiRoute = .Default,
+    trace: TraceOptions = TraceOptions {},
+    timeout_ms: u64 = 5000,
+    /// None follows timeout_ms. Zero disables expiry for individual async tickets.
+    ack_timeout_ms: Option<u64> = .None,
+    publish_retries: u64 = 2,
+    retry_wait_ms: u64 = 250,
+    max_pending: u64 = 4000,
+    /// Per-publisher budget for retained subjects, data and headers. Charge
+    /// the larger of the encoded headers and their in-memory representation.
+    max_retry_bytes: u64 = 67108864,
+    /// Keep an owned message until its async result is collected. The same
+    /// max_retry_bytes budget covers this and retry retention together.
+    retain_published: bool = false,
+    /// Hard limit for direct batch results, including the response headers.
+    max_direct_bytes: u64 = 67108864,
+}
+
+/// Defaults used by the original nats.go JetStream async publisher.
+/// Retain the original message for futures and error callbacks. Individual
+/// PublishOptions can still opt into retry on no responders.
+pub fn JetStream.legacy() -> JetStream { JetStream { publish_retries: 0, retain_published: true } }
+
+pub fn JetStream.domain(name: str) -> JetStream fails { Error } {
+    if name.is_empty() { fail invalid("domain cannot be empty") }
+    valid_name(name)?
+    JetStream { prefix: "$$JS.$name.API", route: .Domain }
+}
+
+pub fn JetStream.with_prefix(prefix: str) -> JetStream fails { Error } {
+    if prefix.is_empty() { fail invalid("API prefix cannot be empty") }
+    validate_subject(prefix, false)?
+    JetStream { prefix: prefix.clone(), route: .Prefix }
+}
+
+priv fn valid_name(name: str) fails { Error } {
+    if name.is_empty() || name.len() > 255 { fail invalid("empty or too long JetStream name") }
+    let name_bytes: [u8] = name
+    for b in name_bytes {
+        if b <= 32 || b == 127 || b == '.' || b == '*' || b == '>' || b == '/' || b == '\\' {
+            fail invalid("invalid JetStream name")
+        }
+    }
+}
+
+priv fn js_subject(js: JetStream, suffix: str) -> str fails { Error } {
+    validate_subject(js.prefix, false)?
+    if js.timeout_ms == 0 { fail invalid("JetStream timeout must be positive") }
+    "${js.prefix}.$suffix"
+}
+
+priv fn js_error_kind(code: u64, err_code: u64) -> ErrorKind {
+    if code == 404 || err_code == 10149 { return .NotFound }
+    if code == 409 || code == 423 || err_code == 10130 { return .Conflict }
+    if code == 408 { return .Timeout }
+    if code == 403 { return .Permission }
+    if err_code == 10054 { return .MaxPayload }
+    if err_code == 10039 || err_code == 10076 { return .Unsupported }
+    if err_code == 10013 || err_code == 10058 || err_code == 10071 || err_code == 10164 ||
+       err_code == 10105 || err_code == 10148 || err_code == 10070 || err_code == 10060 {
+        return .Conflict
+    }
+    .JetStream
+}
+
+priv fn failure_status(h: Headers) -> Error {
+    let code = h.status.to_u64()
+    let reason = if h.description.is_empty() { "NATS status $code" } else { h.description.clone() }
+    Error { code, reason, kind: js_error_kind(code, 0) }
+}
+
+priv fn bad_json() -> Error {
+    Error { kind: .Protocol, reason: "invalid JetStream JSON response" }
+}
+
+/// The concrete API error envelope returned by JetStream.
+@derive(std.Json, Eq)
+pub struct ApiFailure {
+    code: u64,
+    err_code: u64 = 0,
+    description: str = "JetStream API error",
+}
+
+priv fn convert_failure(move err: ApiFailure) -> Error {
+    if err.err_code == 10039 { err.description = "jetstream not enabled for account" }
+    Error {
+        kind: js_error_kind(err.code, err.err_code),
+        reason: err.description, code: err.code, err_code: err.err_code,
+    }
+}
+
+priv fn inspect_api(data: [u8]) fails { Error } {
+    let json = std.json.Cursor.new(data)
+    // Check the full envelope even for the raw API. A first-match lookup
+    // would accept a second response or a contradictory error field.
+    let seen = false
+    let outcome: Option<ApiFailure> = .None
+    loop {
+        let .Ok(member) = try json.next_field() else { fail bad_json() }
+        let .Some(field) = member else { break }
+        if !field.key_eq("error") { continue }
+        if seen { fail bad_json() }
+        seen = true
+        outcome = field.value.decode<Option<ApiFailure>>() catch { _ => fail bad_json() }
+    }
+    if !json.at_end() { fail bad_json() }
+    if move outcome is .Some(err) { fail convert_failure(move err) }
+}
+
+priv fn api_unavailable(js: JetStream) -> Error {
+    Error { kind: .Unsupported, code: 503, reason: "JetStream API unavailable on ${js.prefix}" }
+}
+
+priv fn verify_api(msg: Message) fails { Error } {
+    if msg.headers.status >= 300 { fail failure_status(msg.headers) }
+    inspect_api(msg.data.view_of())?
+}
+
+priv fn api_message(js: JetStream, mut c: Client, suffix: str, data: [u8]) -> Message
+    needs { Network } fails { Error } {
+    api_message_before(js, mut c, suffix, data, deadline_ms(js.timeout_ms))?
+}
+
+priv fn request_before(mut c: Client, subject: str, data: [u8], deadline: u64) -> Message
+    needs { Network } fails { Error } {
+    let _ = remaining(deadline)?
+    let req = start_request(mut c, subject, Headers {}, data, deadline, .Client)?
+    finish_request(mut c, req)?
+}
+
+priv fn api_message_before(js: JetStream, mut c: Client, suffix: str, data: [u8], deadline: u64) -> Message
+    needs { Network } fails { Error } {
+    let subject = js_subject(js, suffix)?
+    let msg = traced_request(js.trace, subject, data, { => try request_before(mut c, subject, data, deadline) }) catch {
+        Error { kind: .NoResponders, .. } => fail api_unavailable(js),
+        e => fail e,
+    }
+    verify_api(msg)?
+    msg
+}
+
+/// Low-level JSON entry point for extension APIs. The suffix excludes the
+/// context prefix. Server errors carry both code and err_code.
+pub fn JetStream.api(js: JetStream, mut c: Client, suffix: str, json: str) -> str
+    needs { Network } fails { Error } {
+    api_message(js, mut c, suffix, json)?.text()?
+}
+
+pub fn JetStream.call<T: std.Json>(js: JetStream, mut c: Client, suffix: str, json: str) -> T
+    needs { Network } fails { Error } {
+    let msg = api_message(js, mut c, suffix, json)?
+    std.json.decode_bytes<T>(msg.data.view_of()) catch { _ => fail bad_json() }
+}
+
+@derive(Copy, std.Json)
+priv struct Success {
+    success: bool,
+}
+
+priv fn check_success(js: JetStream, mut c: Client, suffix: str, json: str)
+    needs { Network } fails { Error } {
+    let result: Success = js.call(mut c, suffix, json)?
+    if !result.success { fail Error { kind: .JetStream, reason: "unsuccessful JetStream operation" } }
+}
+
+@derive(Copy, std.Json)
+pub struct ApiStats {
+    level: u64 = 0,
+    total: u64 = 0,
+    errors: u64 = 0,
+    inflight: u64 = 0,
+}
+
+@derive(Copy, std.Json)
+pub struct AccountLimits {
+    max_memory: i64 = 0,
+    max_storage: i64 = 0,
+    max_streams: i64 = 0,
+    max_consumers: i64 = 0,
+    max_ack_pending: i64 = 0,
+    memory_max_stream_bytes: i64 = 0,
+    storage_max_stream_bytes: i64 = 0,
+    max_bytes_required: bool = false,
+}
+
+@derive(std.Json)
+pub struct Tier {
+    memory: u64 = 0,
+    storage: u64 = 0,
+    reserved_memory: u64 = 0,
+    reserved_storage: u64 = 0,
+    streams: u64 = 0,
+    consumers: u64 = 0,
+    limits: AccountLimits = AccountLimits {},
+}
+
+@derive(std.Json)
+pub struct AccountInfo {
+    @std.Json(flatten) usage: Tier,
+    api: ApiStats,
+    domain: str = "",
+    tiers: Map<str, Tier> = Map.new(),
+}
+
+pub fn JetStream.account_info(js: JetStream, mut c: Client) -> AccountInfo
+    needs { Network } fails { Error } {
+    js.call(mut c, "INFO", "")?
+}
+

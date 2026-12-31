@@ -1,0 +1,109 @@
+namespace nats
+
+// Assign revisions before sending INFO. A delayed reply must not
+// overwrite a newer successful refresh. No network I/O under the mutex.
+@derive(Copy)
+priv struct InfoCache<T> {
+    value: T,
+    requested: u64 = 0,
+    installed: u64 = 0,
+}
+
+priv fn InfoCache.request<T>(mut cache: InfoCache<T>) -> u64 {
+    cache.requested += 1
+    cache.requested
+}
+
+priv fn InfoCache.update<T>(mut cache: InfoCache<T>, revision: u64, move value: T) {
+    if revision > cache.installed {
+        cache.value = value
+        cache.installed = revision
+    }
+}
+
+/// Share a stream cache across tasks. Snapshots are independent values.
+pub struct SharedStream {
+    priv js: SharedJetStream,
+    priv name: str,
+    priv cache: std.sync.Mutex<InfoCache<StreamInfo>>,
+}
+
+pub fn Stream.share(move s: Stream) -> SharedStream {
+    let name = s.cache.config.name.clone()
+    SharedStream { js: s.js.shared(), name, cache: std.sync.Mutex.new(InfoCache { value: s.cache }) }
+}
+
+pub fn SharedStream.info(s: SharedStream) -> StreamInfo needs { Messaging } fails { Error } {
+    let revision = s.cache.with { mut c => c.request() }
+    let info = s.js.stream_info(s.name)?
+    verify_stream_name(info, s.name)?
+    s.cache.with { mut c => c.update(revision, info.clone()) }
+    info
+}
+
+pub fn SharedStream.cached_info(s: SharedStream) -> StreamInfo {
+    s.cache.with { mut c => c.value.clone() }
+}
+
+pub fn SharedStream.get_msg(s: SharedStream, seq: u64) -> StoredMessage needs { Messaging } fails { Error } {
+    let direct = s.cache.with { mut c => c.value.config.allow_direct }
+    s.js.get_message(s.name, GetOptions { seq }, direct)?
+}
+
+pub fn release_shared_stream(move s: SharedStream) {
+    let SharedStream { cache, .. } = s
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+/// Share a consumer's information across readers without sharing any
+/// individual worker's pin or cursor.
+pub struct SharedPullConsumer {
+    priv js: SharedJetStream,
+    priv key: Consumer,
+    priv cache: std.sync.Mutex<InfoCache<ConsumerInfo>>,
+}
+
+pub fn PullConsumer.share(move p: PullConsumer) -> SharedPullConsumer fails { Error } {
+    if p.subscription || p.ended.is_some() { fail invalid("cannot share an active or closed subscription") }
+    SharedPullConsumer { js: p.js.shared(), key: p.key, cache: std.sync.Mutex.new(InfoCache { value: p.cache }) }
+}
+
+pub fn SharedPullConsumer.info(p: SharedPullConsumer) -> ConsumerInfo needs { Messaging } fails { Error } {
+    let revision = p.cache.with { mut c => c.request() }
+    let info = p.js.consumer_info(p.key)?
+    if !info.config.deliver_subject.is_empty() { fail invalid("consumer was replaced by a push consumer") }
+    if info.name != p.key.name || info.stream_name != p.key.stream { fail invalid("consumer identity changed") }
+    p.cache.with { mut c => c.update(revision, info.clone()) }
+    info
+}
+
+pub fn SharedPullConsumer.cached_info(p: SharedPullConsumer) -> ConsumerInfo {
+    p.cache.with { mut c => c.value.clone() }
+}
+
+pub fn SharedPullConsumer.messages(p: SharedPullConsumer, opts: ConsumeOptions) -> SharedMessages fails { Error } {
+    let worker = p.js.context.bind_pull(p.cached_info())?
+    worker.messages_shared(opts)?
+}
+
+pub fn SharedPullConsumer.consume(p: SharedPullConsumer, opts: ConsumeOptions, idle_ms: u64,
+                                  handle: (mut Message) -> Flow fails E)
+    -> u64 needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error, E } {
+    let feed = p.messages(opts)?
+    defer { let _ = release_shared_messages(move feed) }
+    feed.consume(idle_ms, handle)?
+}
+
+pub fn release_shared_consumer(move p: SharedPullConsumer) {
+    let SharedPullConsumer { cache, .. } = p
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+test "late INFO cannot replace a newer successful refresh" {
+    let cache = InfoCache { value: 1u64 }
+    let first = cache.request()
+    let second = cache.request()
+    cache.update(second, 3)
+    cache.update(first, 2)
+    assert cache.value == 3
+}

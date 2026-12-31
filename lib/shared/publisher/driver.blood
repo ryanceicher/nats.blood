@@ -1,0 +1,115 @@
+namespace nats
+
+/// Run once on a separate task inside the application's connection scope.
+pub fn PublishQueue.run(q: PublishQueue, bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    q.run_with(bus) { _ => () }?
+}
+
+/// The observer runs on this task once per accepted submission, before
+/// its future is signalled. It must not block waiting for the same queue.
+pub fn PublishQueue.run_with(q: PublishQueue, bus: SharedClient, observe: PublishResult -> ())
+    needs { std.sys.Clock } fails { Error } {
+    let (_, started) = q.started.compare_exchange(false, true, .AcqRel, .Acquire)
+    if !started { fail invalid("publish queue already started") }
+    let result = try start_publisher(q, bus) { item => observe(item) }
+    match move result {
+        .Ok(_) => finish_publications(q) { item => observe(item) },
+        .Err(e) => {
+            q.state.with { mut g => g.failure = .Some(e.clone()) }
+            finish_publications(q) { item => observe(item) }
+            fail e
+        },
+    }
+}
+
+priv fn start_publisher(q: PublishQueue, bus: SharedClient, observe: PublishResult -> ())
+    needs { std.sys.Clock } fails { Error } {
+    if q.abort.is_set() { return }
+    check_publish_connection(q, bus)?
+    provide { Messaging.Shared(bus) } { publish_on_driver(q, bus, observe)? }
+}
+
+priv fn publish_on_driver(q: PublishQueue, bus: SharedClient, observe: PublishResult -> ())
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    let limit = bus.snapshot()?.max_payload
+    let publisher = q.context.shared().publisher()?
+    defer release_shared_publisher(move publisher)
+    let slots = PublicationTargets {}
+    let result = try drive_publisher(q, bus, limit, mut publisher, mut slots) { item => observe(item) }
+    q.close()
+    let failure = match result { .Ok(_) => caller_cancelled(), .Err(e) => e.clone() }
+    // Retain completed receipts even if the transport subsequently failed.
+    for receipt in move publisher.cancel_pending() {
+        let port = take_target(mut slots, receipt.ticket)
+        let .Some(target) = move port else { continue }
+        if receipt.result is .Err(Error { kind: .Cancelled, .. }) { receipt.result = .Err(failure.clone()) }
+        resolve_publication(q, move target, move receipt) { item => observe(item) }
+    }
+    let PublicationTargets { ports, .. } = slots
+    let remaining = ports.len()
+    std.Vec.drain_with(move ports) { move item =>
+        let PublicationTarget { port, bytes, .. } = item
+        release_publication(q, bytes)
+        let _ = answer(move port, .Err(failure.clone()))
+    }
+    if result is .Err(e) { fail e }
+    if remaining != 0 { fail invalid("unmatched publication receipts") }
+}
+
+priv fn send_queued(q: PublishQueue, mut publisher: SharedAsyncPublisher, mut slots: PublicationTargets,
+                    move entry: QueuedPublication, observe: PublishResult -> ()) needs { Inboxes, std.sys.Clock } {
+    let result = try enqueue_shared_publish(mut publisher, entry.message, entry.retry)
+    match result {
+        .Ok(ticket) => {
+            let QueuedPublication { target, .. } = entry
+            add_publication(mut slots, ticket, move target)
+        },
+        .Err(e) => {
+            check_publication_error(mut slots, e)
+            failed_submission(q, move entry, e, observe)
+        },
+    }
+}
+
+// Do not spin on idle queues. A short receive deadline while acknowledgments
+// are pending lets another producer make progress past a missing reply.
+priv fn drive_publisher(q: PublishQueue, bus: SharedClient, limit: u64, mut publisher: SharedAsyncPublisher,
+                        mut slots: PublicationTargets, observe: PublishResult -> ())
+    needs { Inboxes, std.sys.Clock } fails { Error } {
+    loop {
+        if q.abort.is_set() { return }
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        if bus.is_closed() { fail stopped(bus) }
+        check_publish_connection(q, bus)?
+        let active = slots.ports.len()
+        if active == 0 {
+            let received = q.commands.recv_timeout(10000000)
+            match move received {
+                .Ok(entry) => send_group(q, limit, mut publisher, mut slots, move entry) { item => observe(item) },
+                .Err(.Closed) => return,
+                .Err(.Timeout) => continue,
+            }
+        }
+        // Keep several groups in flight for larger payloads. Bound turns
+        // so acknowledgments and cancellation always get serviced.
+        for _ in 0..8 {
+            if slots.terminal.is_some() || slots.ports.len() >= active + 128 ||
+               q.abort.is_set() || std.tasks.scope_cancelled() { break }
+            let command = q.commands.try_recv()
+            let .Ok(entry) = move command else { break }
+            send_group(q, limit, mut publisher, mut slots, move entry) { item => observe(item) }
+        }
+        if slots.terminal.take() is .Some(e) { fail e }
+        if slots.ports.is_empty() || q.abort.is_set() { continue }
+        for _ in 0..128 {
+            let receipt = publisher.next_ack_timeout(2) catch {
+                Error { kind: .Timeout, .. } => break,
+                e => fail e,
+            }
+            let port = take_target(mut slots, receipt.ticket)
+            let .Some(target) = move port else { fail invalid("unmatched publication receipt") }
+            resolve_publication(q, move target, move receipt) { item => observe(item) }
+            if publisher.window.ready.is_empty() { break }
+        }
+    }
+}

@@ -1,0 +1,26 @@
+namespace nats
+
+priv fn collect_subjects(filter: str, deleted: bool, read: StreamInfoOptions -> StreamInfo fails E)
+    -> StreamInfo fails E {
+    let opts = StreamInfoOptions { subjects_filter: filter.clone(), deleted_details: deleted }
+    let info = read(opts)?
+    while info.state.subjects.len() < info.total && !info.state.subjects.is_empty() {
+        opts.offset = info.state.subjects.len()
+        let more = read(opts)?
+        let entries = more.state.subjects.into_entries()
+        for pair in move entries {
+            let (key, value) = pair
+            info.state.subjects.insert(move key, value)
+        }
+        if opts.offset == info.state.subjects.len() { break }
+        info.total = more.total
+    }
+    info
+}
+
+priv fn one_stream(move names: Vec<str>) -> str fails { Error } {
+    if names.is_empty() {
+        fail Error { kind: .NotFound, reason: "no stream matches the subject", code: 404, err_code: 10059 }
+    }
+    names[0].clone()
+}

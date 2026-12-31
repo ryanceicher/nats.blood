@@ -1,0 +1,217 @@
+namespace nats
+
+/// TLS always verifies the peer. Providing any of these settings requires
+/// encryption, even when the server URL uses the nats:// scheme.
+pub struct TlsOptions {
+    /// Require TLS on connections to the entire server pool.
+    enabled: bool = false,
+    /// Begin TLS before waiting for the initial NATS INFO frame.
+    handshake_first: bool = false,
+    /// Require TLS 1.3 or later.
+    require_tls13: bool = false,
+    /// PEM trust roots, read at every handshake.
+    ca_file: str = "",
+    /// Additional PEM trust root files. The default layer loads all configured files.
+    ca_files: Vec<str> = [],
+    /// Identity name for a TlsCredentials layer. Mutually exclusive with file options.
+    credentials: str = "",
+    /// PEM client certificate chain for mutual TLS. Set with key_file.
+    cert_file: str = "",
+    /// PEM private key matching cert_file.
+    key_file: str = "",
+    /// One DNS name or IP literal to verify. Empty uses the endpoint's TLS identity.
+    server_name: str = "",
+}
+
+/// The server_name is the hostname or IP verified during the handshake.
+/// peer_sha256 is lowercase hex over the DER-encoded leaf certificate.
+pub struct TlsState {
+    version: str,
+    server_name: str,
+    cipher: str,
+    peer_sha256: str,
+}
+
+pub fn tls_state(c: Client) -> Option<TlsState> {
+    if c.status != .Connected && c.status != .Draining { return .None }
+    c.wire.stream.tls_state.clone()
+}
+
+priv fn wants_tls(t: TlsOptions) -> bool {
+    t.enabled || t.handshake_first || t.require_tls13 || !t.credentials.is_empty() ||
+        !t.ca_files.is_empty() || !t.ca_file.is_empty() || !t.cert_file.is_empty() ||
+        !t.key_file.is_empty() || !t.server_name.is_empty()
+}
+
+// A leading dot can request suffix matching in a TLS library. Only a
+// concrete reference identity is valid here. Wildcards belong on the peer's
+// certificate, never on the name the application asks us to authenticate.
+priv fn tls_reference_name(raw: str) -> str fails { Error } {
+    if raw.is_empty() || raw.len() > 254 { fail invalid("invalid TLS server name") }
+    if (try std.sys.SocketAddr.parse_ip(raw, 1)).is_ok() { return raw.clone() }
+    let end = if raw.ends_with(".") { raw.len() - 1 } else { raw.len() }
+    if end == 0 || end > 253 { fail invalid("invalid TLS server name") }
+    let bytes: [u8] = raw
+    let length = 0u64
+    for i in 0..end {
+        let b = bytes[i]
+        if b == '.' {
+            if length == 0 || bytes[i - 1] == '-' { fail invalid("invalid TLS server name") }
+            length = 0
+            continue
+        }
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !alnum && (b != '-' || length == 0) { fail invalid("invalid TLS server name") }
+        length += 1
+        if length > 63 { fail invalid("invalid TLS server name") }
+    }
+    if length == 0 || bytes[end - 1] == '-' { fail invalid("invalid TLS server name") }
+    raw[0..end].clone()
+}
+
+priv fn tls_error(reason: str) -> Error { Error { kind: .Tls, reason: reason.clone() } }
+
+priv fn tls_failure(handle: u64) -> Error needs { Native } {
+    let msg = [0u8; 256]
+    let n = Native.tls_verify_error(handle, mut msg)
+    if n > 0 {
+        let reason = std.text.from_utf8_slice(msg[0..n.to_u64()]) ?? "unknown certificate error"
+        return tls_error("TLS peer verification failed: $reason")
+    }
+    tls_error("TLS protocol error")
+}
+
+// AWS-LC uses two memory BIOs. Feed at most one block at a time,
+// with room for a small prefix or trailer in the same socket write.
+priv const TLS_BLOCK: u64 = 65536
+
+priv fn drain_tls(mut s: StreamSocket, deadline: u64) needs { Network } fails { Error } {
+    loop {
+        // Most reads produce no output. Leave the buffer untouched in
+        // that case. Make room for record headers and authentication tags
+        // so a full plaintext block does not cause a second tiny write.
+        let size = std.num.min(Native.tls_pending_output(s.tls), TLS_BLOCK + 1024)
+        if size == 0 { return }
+        s.ciphertext.resize(size, 0)
+        let n = Native.tls_drain(s.tls, mut s.ciphertext.slice_mut(0, size))
+        if n <= 0 { fail tls_failure(s.tls) }
+        s.ciphertext.truncate(n.to_u64())
+        write_socket(mut s.socket, s.ciphertext, deadline)?
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TlsStep { Handshake, Write, Read, BufferedRead }
+
+// Even reads may need to send handshake records.
+priv fn tls_step(mut s: StreamSocket, rc: i32, deadline: u64, step: TlsStep)
+    needs { Network } fails { Error } {
+    if rc == -1 { fail tls_failure(s.tls) }
+    if rc == 0 { fail Error { kind: .Disconnected, reason: "TLS peer closed the connection" } }
+    drain_tls(mut s, deadline) catch {
+        // A read timeout normally leaves the session usable. Once a TLS
+        // record has left the output BIO it cannot be regenerated on retry.
+        Error { kind: .Timeout | .Cancelled, .. } if step == .Read || step == .BufferedRead =>
+            fail Error { kind: .Disconnected, reason: "interrupted TLS control write" },
+        e => fail e,
+    }
+    if rc == -2 && step != .BufferedRead {
+        s.ciphertext.clear()
+        read_socket(mut s.socket, mut s.ciphertext, TLS_BLOCK, deadline)?
+        let n = Native.tls_feed(s.tls, s.ciphertext.view_of())
+        if n < 0 || n.to_u64() != s.ciphertext.len() { fail tls_error("short TLS input") }
+    }
+}
+
+priv fn enable_tls(mut w: Wire, ep: Endpoint, t: TlsOptions, deadline: u64) -> str
+    needs { Network } fails { Error } {
+    if w.pos != w.rx.len() { fail tls_error("unexpected data before TLS upgrade") }
+    let host = if !t.server_name.is_empty() { tls_reference_name(t.server_name)? }
+               else if !ep.tls_name.is_empty() { tls_reference_name(ep.tls_name)? }
+               else { tls_reference_name(ep.host)? }
+    let is_ip = (try std.sys.SocketAddr.parse_ip(host, ep.port)).is_ok()
+    let h = new_tls(host, is_ip, t)?
+    w.stream.tls = h
+    loop {
+        let _ = remaining(deadline)?
+        let rc = Native.tls_handshake(h)
+        tls_step(mut w.stream, rc, deadline, .Handshake)?
+        if rc == 1 { break }
+    }
+    let version = [0u8; 32]
+    let n = Native.tls_version(h, mut version)
+    if n <= 0 { fail tls_error("missing negotiated TLS version") }
+    let protocol = std.text.from_utf8_slice(version[0..n.to_u64()]) ?? "TLS"
+    let cipher = [0u8; 128]
+    let fingerprint = [0u8; 32]
+    let count = Native.tls_details(h, mut cipher, mut fingerprint)
+    if count <= 0 { fail tls_error("missing negotiated TLS details") }
+    w.stream.tls_state = .Some(TlsState {
+        version: protocol.clone(), server_name: host,
+        cipher: std.text.from_utf8_slice(cipher[0..count.to_u64()]) ?? "",
+        peer_sha256: std.enc.hex_32(fingerprint),
+    })
+    protocol
+}
+
+priv fn close_tls(mut s: StreamSocket) needs { Network } {
+    if s.tls == 0 { return }
+    let h = s.tls
+    defer Native.tls_free(h)
+    defer { s.tls = 0 }
+    Native.tls_shutdown(h)
+    // The socket may already be gone. A failed close_notify cannot be retried.
+    if (try drain_tls(mut s, deadline_ms(10))) is .Err(_) { return }
+}
+
+priv fn write_stream(mut s: StreamSocket, data: std.bytes.Bytes, deadline: u64)
+    needs { Network } fails { Error } {
+    if s.tls == 0 { return write_socket(mut s.socket, data, deadline)? }
+    write_tls(mut s, data.view_of(), deadline)?
+}
+
+priv fn write_tls(mut s: StreamSocket, data: [u8], deadline: u64, more: bool = false)
+    needs { Network } fails { Error } {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let _ = remaining(deadline)?
+        let end = std.num.min(data.len(), pos + TLS_BLOCK)
+        let n = Native.tls_write(s.tls, data[pos..end])
+        // A direct record has more plaintext ready immediately. Only a
+        // successful final write may share the next drain. Reads, retries
+        // and the trailer always drive the output through to the socket.
+        if n > 0 {
+            pos += n.to_u64()
+            if more && pos == data.len() { return }
+        }
+        tls_step(mut s, n, deadline, .Write)?
+    }
+}
+
+priv fn read_stream(mut s: StreamSocket, mut dst: std.bytes.Bytes, size: u64, deadline: u64)
+    needs { Network } fails { Error } {
+    if s.tls == 0 { return read_socket(mut s.socket, mut dst, size, deadline)? }
+    let _ = read_tls(mut s, mut dst, size, deadline, .Read)?
+}
+
+// In buffered mode WANT_READ is a boundary, not a timeout. Control
+// records are still drained and the normal read will resume at this BIO.
+priv fn read_tls(mut s: StreamSocket, mut dst: std.bytes.Bytes, size: u64, deadline: u64, step: TlsStep)
+    -> bool needs { Network } fails { Error } {
+    let start = dst.len()
+    let end = start + std.num.min(size, 16384)
+    // WANT_READ can repeat for fragments of the same record. Reserve
+    // one destination, exposing only the authenticated bytes on return.
+    let received: u64 = 0
+    dst.resize(end, 0)
+    defer { dst.truncate(start + received) }
+    loop {
+        let _ = remaining(deadline)?
+        let n = Native.tls_read(s.tls, mut dst.slice_mut(start, end))
+        if n > 0 { received = n.to_u64() }
+        tls_step(mut s, n, deadline, step)?
+        if n > 0 { return true }
+        if n == -2 && step == .BufferedRead { return false }
+    }
+}
+

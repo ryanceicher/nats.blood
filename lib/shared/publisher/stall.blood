@@ -1,0 +1,82 @@
+namespace nats
+
+// Producers reserve both limits in one critical section. No producer
+// sleeps holding that mutex or a handle to the connection driver.
+priv fn reserve_slot(mut gauge: PublishGauge, js: JetStream, bytes: u64) -> u64 {
+    if gauge.count >= js.max_pending || gauge.seq == std.u64.MAX ||
+       full(js.max_retry_bytes, gauge.bytes, bytes) { return 0 }
+    gauge.seq += 1
+    gauge.count += 1
+    gauge.bytes += bytes
+    gauge.seq
+}
+
+priv fn signal_space(mut gauge: PublishGauge) {
+    if !gauge.waiting { return }
+    gauge.waiting = false
+    gauge.space.with { flag => flag.notify_all() }
+}
+
+priv enum Admission {
+    Reserved(u64),
+    Closed,
+    Wait(std.sync.Shared<std.sync.WaitFlag>),
+}
+
+// A generation remains alive until every waiter has observed the wakeup.
+// A late waiter cannot consume another producer's signal.
+priv fn admission(q: PublishQueue, bytes: u64) -> Admission {
+    q.state.with { mut g =>
+        if q.is_closed() || g.seq == std.u64.MAX { Admission.Closed }
+        else {
+            let id = reserve_slot(mut g, q.context, bytes)
+            if id != 0 { Admission.Reserved(id) }
+            else {
+                if !g.waiting {
+                    if (g.space.with { flag => flag.is_set() }) {
+                        release_signal(std.mem.replace(mut g.space, std.sync.Shared.new(std.sync.WaitFlag.new())))
+                    }
+                    g.waiting = true
+                }
+                Admission.Wait(g.space.share())
+            }
+        }
+    }
+}
+
+priv fn await_slot(q: PublishQueue, bytes: u64, stall_ms: u64)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    if stall_ms == 0 { fail invalid("stall wait must be positive") }
+    if bytes > q.context.max_retry_bytes {
+        fail Error { kind: .SlowConsumer, reason: "message exceeds publish queue byte limit" }
+    }
+    let end = deadline_ms(stall_ms)
+    loop {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let ns = remaining(end)?
+        let next = admission(q, bytes)
+        match move next {
+            .Reserved(id) => return id,
+            .Closed => fail Error { kind: .Closed, reason: "publish queue closed" },
+            .Wait(signal) => {
+                defer release_signal(move signal)
+                if !(signal.with { flag => flag.wait_cancel(.Some(ns)) }) {
+                    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+                    fail timed_out()
+                }
+            },
+        }
+    }
+}
+
+/// Wait for queue capacity without consuming another task's results.
+/// A stall timeout does not submit a message or cancel existing tickets.
+pub fn PublishQueue.publish_wait(q: PublishQueue, subject: str, data: [u8], opts: PublishOptions, stall_ms: u64)
+    -> PubAckFuture needs { std.sys.Clock } fails { Error } {
+    let msg = Message.new(subject, data)
+    msg.headers = publication_headers(opts)?
+    let retry = publication_retry(q.context, opts)?
+    let bytes = queue_charge(q, mut msg)?
+    let id = await_slot(q, bytes, stall_ms)?
+    submit_publication(q, move msg, retry, bytes, id)?
+}

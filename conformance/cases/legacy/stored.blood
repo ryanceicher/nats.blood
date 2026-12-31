@@ -1,0 +1,124 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_direct_read(mut c: Client, js: JetStream, seq: u64, last: bool, subject: str, expected: u64, data: str)
+    needs { Network } fails { Error } {
+    let m = if last { js.direct_last(mut c, "DGM", subject)? }
+            else { js.get_message(mut c, "DGM", GetOptions { seq, next_by_subj: subject.clone() }, true)? }
+    check(m.subject == subject && m.seq == expected && !m.time.is_empty() && m.text()? == data,
+          "direct read $subject expected $expected")?
+}
+
+// @go test/js.TestJetStreamDirectGetMsg js
+priv fn legacy_direct_get() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let si = js.create_stream(mut c, StreamConfig { name: "DGM", storage: .Memory, subjects: ["foo", "bar"] })?
+    for data in ["a", "b", "c", "d", "e"] {
+        let _ = js.publish(mut c, if data == "d" { "bar" } else { "foo" }, data)?
+    }
+    want_error(try js.direct_get(mut c, "DGM", 1), .NoResponders)?
+    si.config.allow_direct = true
+    check(js.update_stream(mut c, si.config)?.config.allow_direct, "direct get disabled after update")?
+    legacy_direct_read(mut c, js, 0, false, "bar", 4, "d")?
+    legacy_direct_read(mut c, js, 0, true, "foo", 5, "e")?
+    legacy_direct_read(mut c, js, 0, false, "foo", 1, "a")?
+    legacy_direct_read(mut c, js, 4, false, "foo", 5, "e")?
+    legacy_direct_read(mut c, js, 2, false, "foo", 2, "b")?
+    let msg = Message.new("foo", "")
+    msg.headers.set("MyHeader", "MyValue")?
+    let _ = js.publish_msg(mut c, msg)?
+    check(js.direct_get(mut c, "DGM", 6)?.headers.get("MyHeader") == "MyValue", "direct get header")?
+    expect_missing(try js.direct_get(mut c, "DGM", 100))?
+    let empty = try js.direct_get(mut c, "DGM", 0)
+    legacy_direct_read(mut c, js, 0, true, "bar", 4, "d")?
+    let .Err(e) = empty else { fail invalid("empty direct get accepted") }
+    check(e.reason.contains("Empty Request"), "expected Empty Request, got ${e.reason}")?
+}
+
+priv fn legacy_series(mut c: Client, js: JetStream, numbered: bool) needs { Network } fails { Error } {
+    let _ = js.create_stream(mut c, StreamConfig { name: "foo", subjects: ["foo.A", "foo.B", "foo.C"] })?
+    for i in 0..5 {
+        for letter in ["A", "B", "C"] {
+            let data = if numbered { "$letter:$i" } else { letter.clone() }
+            let m = Message.new("foo.$letter", data)
+            if numbered && letter == "A" {
+                m.headers.add("X-NATS-Key", "123")?
+                m.headers.add("X-Nats-Test-Data", data)?
+            }
+            let _ = js.publish_msg(mut c, m)?
+        }
+    }
+}
+
+priv fn legacy_read_sequence(mut c: Client, js: JetStream, expected: u64, index: u64)
+    -> u64 needs { Network } fails { Error } {
+    let sub = js.subscribe_push(mut c, "foo", ConsumerConfig { filter_subject: "foo.C" })?
+    defer release_push(mut c, move sub)
+    let seq = 0u64
+    let got = 0u64
+    let n = sub.consume(mut c, 2000) { conn, m =>
+        if got == index { seq = m.metadata()?.stream_seq }
+        got += 1
+        m.ack(mut conn)?
+        if got == expected { .Stop } else { .Continue }
+    }?
+    check(n == expected && seq != 0, "expected $expected messages, got $n")?
+    seq
+}
+
+priv fn legacy_headers(h: Headers) fails { Error } {
+    check(h.fields.len() == 2 && h.get("X-Nats-Test-Data") == "A:1" && h.get("X-NATS-Key") == "123", "stored headers")?
+}
+
+priv fn legacy_get_row(addr: str, base: u64) needs { Network, std.sys.Stdio } fails { Error } {
+    let c = connect_with(Options { servers: [addr.clone()] })?
+    defer close(move c)
+    if base != 0 { await_cluster_api(mut c)? }
+    let js = JetStream { timeout_ms: 10000 }
+    legacy_series(mut c, js, true)?
+    let seq = legacy_read_sequence(mut c, js, 5, 3)?
+    check(js.get_msg(mut c, "foo", seq)?.text()? == "C:3", "get by stream sequence")?
+    row_ok(base)
+    js.delete_msg(mut c, "foo", seq)?
+    check(js.stream_info(mut c, "foo")?.state.messages == 14, "stream count after delete")?
+    check(legacy_read_sequence(mut c, js, 4, 3)? > seq, "last delivery after delete")?
+    expect_missing(try js.get_msg(mut c, "foo", seq))?
+    row_ok(base + 1)
+    let got = js.get_msg(mut c, "foo", 4)?
+    check(got.seq == 4, "stored sequence")?
+    legacy_headers(got.headers)?
+    let sub = js.subscribe_push(mut c, "foo", ConsumerConfig {
+        filter_subject: "foo.A", deliver_policy: .ByStartSequence, opt_start_seq: 4,
+    })?
+    defer release_push(mut c, move sub)
+    legacy_headers(sub.next(mut c, 2000)?.headers)?
+    row_ok(base + 2)
+}
+
+// @go test/js.TestJetStreamManagement_GetMsg js-one-cluster
+priv fn legacy_get_message() needs { TestHost } fails { Error } {
+    let errors = ""
+    go_row(mut errors, 3, try legacy_get_row(setting("PORT_SINGLE")?, 0))
+    go_row(mut errors, 7, try legacy_get_row(setting("NATS_ADDR")?, 4))
+    check(errors.is_empty(), errors)?
+}
+
+// @go test/js.TestJetStreamManagement_DeleteMsg js
+// @go test/js.TestJetStreamManagement_SecureDeleteMsg js
+priv fn legacy_delete_message() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    legacy_series(mut c, js, false)?
+    check(js.stream_info(mut c, "foo")?.state.messages == 15, "initial stream count")?
+    let seq = legacy_read_sequence(mut c, js, 5, 0)?
+    let sid = subscribe(mut c, r"$JS.API.STREAM.MSG.DELETE.foo")?
+    let secure = port_id().ends_with("SecureDeleteMsg")
+    if secure { js.secure_delete_msg(mut c, "foo", seq)? } else { js.delete_msg(mut c, "foo", seq)? }
+    let wire = next_for(mut c, sid, 1000)?.text()?
+    check(wire.contains("\"no_erase\":true") != secure, "no_erase flag in $wire")?
+    check(js.stream_info(mut c, "foo")?.state.messages == 14, "stream count after delete")?
+    check(legacy_read_sequence(mut c, js, 4, 0)? > seq, "first delivery after delete")?
+}

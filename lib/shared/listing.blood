@@ -1,0 +1,31 @@
+namespace nats
+
+pub fn SharedJetStream.iter_streams(s: SharedJetStream, filter: str) -> Listing<StreamInfo> fails { Error } {
+    s.context.iter_streams(filter)?
+}
+
+pub fn SharedJetStream.iter_stream_names(s: SharedJetStream, filter: str) -> Listing<str> fails { Error } {
+    s.context.iter_stream_names(filter)?
+}
+
+pub fn SharedJetStream.iter_consumers(s: SharedJetStream, stream: str) -> Listing<ConsumerInfo> fails { Error } {
+    s.context.iter_consumers(stream)?
+}
+
+pub fn SharedJetStream.iter_consumer_names(s: SharedJetStream, stream: str) -> Listing<str> fails { Error } {
+    s.context.iter_consumer_names(stream)?
+}
+
+pub fn Listing.next_shared<T: std.Json>(mut list: Listing<T>) -> Option<T> needs { Messaging } fails { Error } {
+    while list.buffered.is_empty() && !list.done {
+        let page: ListReply<T> = list.js.shared().call(list.suffix, list_query(list))?
+        load_page(mut list, move page)?
+    }
+    list.buffered.try_pop()
+}
+
+pub fn Listing.collect_shared<T: std.Json>(mut list: Listing<T>) -> Vec<T> needs { Messaging } fails { Error } {
+    let out: Vec<T> = []
+    while list.next_shared()? is .Some(item) { out.push(move item) }
+    out
+}

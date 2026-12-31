@@ -1,0 +1,50 @@
+namespace nats
+
+// Keep handling queued publications, shutdown and read deadlines during
+// backoff. The bounded reconnect buffer belongs to the same linear client.
+priv fn wait_reconnect(bus: SharedClient, mut c: Client, mut waiting: PendingJobs, cancel: std.tasks.CancelToken, delay_ms: u64)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    let end = deadline_ms(delay_ms)
+    let revision = c.pool_revision
+    while !bus.is_closed() && c.status == .Disconnected && revision == c.pool_revision && !c.retry_now {
+        if cancel.is_cancelled() { fail Error { kind: .Cancelled, reason: "driver cancelled" } }
+        retire_inboxes(bus, mut c)
+        let until = std.num.min(end, settle(bus, mut c, mut waiting))
+        let now = std.sys.Clock.now()
+        if end <= now { return }
+        if until <= now { continue }
+        let value = bus.commands.recv_timeout(std.num.min(until - now, 50000000))
+        if move value is .Ok(cmd) { dispatch(bus, mut c, mut waiting, move cmd) }
+    }
+}
+
+priv fn recover_driver(bus: SharedClient, mut c: Client, mut waiting: PendingJobs, cancel: std.tasks.CancelToken)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    // Once we've switched away from the old session the recovery belongs
+    // to the driver, even if the initiating caller has since cancelled.
+    let manual = waiting.handover != 0
+    waiting.handover = 0
+    let _ = settle(bus, mut c, mut waiting)
+    forward_events(bus, mut c)
+    let failure = c.last_error.clone() ?? Error { kind: .Disconnected, reason: "connection lost" }
+    if !retryable(failure) || (!manual && c.options.max_reconnect == 0) {
+        if failure.kind == .Server { failure.reason = failure.normalized_reason() }
+        fail failure
+    }
+    let cursor = begin_recovery(mut c)
+    if c.initial_connect { cursor.since_wait = c.servers.len() }
+    while choose_reconnect(mut c, mut cursor)? is .Some(choice) {
+        if choice.delay_ms > 0 { wait_reconnect(bus, mut c, mut waiting, cancel, choice.delay_ms)? }
+        c.retry_now = false
+        if bus.is_closed() || c.status == .Connected { return }
+        if cancel.is_cancelled() { fail Error { kind: .Cancelled, reason: "driver cancelled" } }
+        // The driver can process a pool replacement while sleeping. Rebuild
+        // the candidate list instead of using an index into the old pool.
+        if cursor.revision != c.pool_revision { continue }
+        let .Some(e) = try_reconnect(mut c, mut cursor, choice.index, std.u64.MAX) else { return }
+        if bus.is_closed() { return }
+        forward_events(bus, mut c)
+        failure = e
+    }
+    fail failure
+}

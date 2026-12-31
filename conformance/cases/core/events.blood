@@ -1,0 +1,151 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn single_event(events: EventListener, kind: EventKind, sid: u64)
+    needs { std.sys.Clock } fails { Error } {
+    let .Some(e) = events.next(1000)? else { fail invalid("missing $kind") }
+    check(e.kind == kind && e.sid == sid, "expected $kind on $sid, got ${e.kind} on ${e.sid}")?
+}
+
+// @go test/sub.TestSubscribe_ClosedHandler core
+priv fn subscription_closed_handler() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    for name in ["foo", "bar"] {
+        let sid = subscribe(mut c, name)?
+        let watched = subscription_info(c, sid)?
+        let events = watch_events(c, EventFilter { sid, kinds: [.SubscriptionClosed] })?
+        defer release_listener(move events)
+        if name == "foo" { unsubscribe(mut c, sid)? }
+        else { drain_subscription(mut c, sid)? }
+        single_event(events, .SubscriptionClosed, watched.sid)?
+        check(watched.subject == name && events.is_closed(), "closure for $name")?
+    }
+}
+
+priv fn read_closed_sid(c: Client, sid: u64, filtered: bool) -> bool needs { std.sys.Clock } fails { Error } {
+    let f = EventFilter { sid, include_current: true }
+    if filtered { f.kinds = [.SlowConsumer] }
+    let result = try watch_events(c, f)
+    match move result {
+        .Err(_) => false,
+        .Ok(ch) => {
+            defer release_listener(move ch)
+            if !filtered { single_event(ch, .SubscriptionClosed, sid)? }
+            ch.is_closed() && ch.pending() == 0
+        },
+    }
+}
+
+// @go test/sub.TestSubscriptionEvents core
+priv fn subscription_events() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let events = watch_events(c, EventFilter {})?
+    defer release_listener(move events)
+    let sid = subscribe(mut c, "foo")?
+    let limits = PendingLimits { messages: 10, bytes: 1024 }
+    set_pending_limits(mut c, sid, limits)?
+    single_event(events, .SubscriptionActive, sid)?
+    send_n(mut c, "foo", "Hello", 11)?
+    single_event(events, .SlowConsumer, sid)?
+    drain_subscription(mut c, sid)?
+    single_event(events, .SubscriptionDraining, sid)?
+    for _ in 0..10 { let _ = next_for(mut c, sid, 100)? }
+    single_event(events, .SubscriptionClosed, sid)?
+    row_ok(0)
+    for callback in [false, true] {
+        let current = subscribe(mut c, "foo")?
+        let slow = watch_events(c, EventFilter { sid: current, kinds: [.SlowConsumer] })?
+        defer release_listener(move slow)
+        set_pending_limits(mut c, current, limits)?
+        send_n(mut c, "foo", "Hello", 20)?
+        single_event(slow, .SlowConsumer, current)?
+        if callback { let _ = listen(mut c, current, 100) { mut _client, mut _m => .Stop }? }
+        else { unsubscribe(mut c, current)? }
+        check(slow.is_closed() && slow.pending() == 0, "filtered events")?
+    }
+    row_ok(1)
+    let stalled = subscribe(mut c, "foo")?
+    set_pending_limits(mut c, stalled, limits)?
+    let unread = watch_events(c, EventFilter { sid: stalled, capacity: 10 })?
+    defer release_listener(move unread)
+    for _ in 0..20 {
+        send_n(mut c, "foo", "Hello", 11)?
+        want_error(try next_for(mut c, stalled, 100), .SlowConsumer)?
+        for _ in 0..10 { let _ = next_for(mut c, stalled, 100)? }
+    }
+    check(unread.dropped() > 0, "event listener did not saturate")?
+    unsubscribe(mut c, stalled)?
+    row_ok(4)
+    let errors = ""
+    go_row(mut errors, 2, try check(read_closed_sid(c, stalled, false)?, "missing final status for closed SID"))
+    go_row(mut errors, 3, try check(read_closed_sid(c, stalled, true)?, "missing closed filtered listener"))
+    check(errors.is_empty(), errors)?
+}
+
+// @go test/sub.TestMaxSubscriptionsExceeded sub-limit
+priv fn max_subscriptions_exceeded() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let events = watch_events(c, EventFilter { kinds: [.ServerError] })?
+    defer release_listener(move events)
+    for _ in 0..6 { let _ = subscribe(mut c, "foo")? }
+    want_error(try flush(mut c), .MaxSubscriptions)?
+    let e = await_kind(events, .ServerError, 500)?
+    check(e.error() is .Some(Error { kind: .MaxSubscriptions, .. }), "server subscription limit notification")?
+}
+
+priv fn handler_on_close(bus: SharedClient, mode: SubscriptionType) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let ch = std.sync.Channel.new<Message>(64)
+    defer std.sync.Channel.release(move ch)
+    let sid = if mode == .Channel { bus.channel_subscribe("test.subject", ch)? }
+              else { bus.subscribe("test.subject")? }
+    let events = bus.watch_events(EventFilter { sid })?
+    defer release_listener(move events)
+    if mode == .Callback {
+        scope {
+            let worker = fork { bus.listen(sid, 2000) { mut _m => .Continue }? }
+            let end = deadline_ms(1000)
+            let started = try {
+                while bus.subscription_info(sid)?.kind != .Callback { let _ = remaining(end)?; wait_ms(1)? }
+            }
+            bus.stop()
+            let _ = std.tasks.Task.join(move worker)
+            joined(move started)?
+        }
+    } else { bus.stop() }
+    single_event(events, .SubscriptionClosed, sid)?
+}
+
+// @go test/sub.TestClosedHandlerOnConnectionClose core
+priv fn close_handles_subscriptions() needs { TestHost } fails { Error } {
+    let modes = [SubscriptionType.Callback, SubscriptionType.Channel, SubscriptionType.Sync]
+    for i in 0..modes.len() {
+        with_shared(opts()?, SharedOptions {}) { bus => handler_on_close(bus, modes[i])? }?
+        row_ok(i)
+    }
+}
+
+priv fn denied_options(report: bool) -> Options needs { std.sys.Env } fails { Error } {
+    Options { servers: [setting("PORT_DENIED")?], user: "test", password: "test", permission_err_on_subscribe: report }
+}
+
+// @go test/sub.TestSubscribeSyncPermissionError sub-permissions
+priv fn synchronous_permission_error() needs { TestHost } fails { Error } {
+    let c = connect_with(denied_options(true)?)?
+    defer close(move c)
+    let subs: Vec<u64> = []
+    for i in 0..10 { subs.push(subscribe(mut c, if i % 2 == 0 { "foo" } else { "bar" })?) }
+    for i in 0..subs.len() {
+        if i % 2 == 0 {
+            for _ in 0..2 { want_error(try next_for(mut c, subs[i], 100), .Permission)? }
+        } else { want_error(try next_for(mut c, subs[i], 100), .Timeout)? }
+    }
+    row_ok(0)
+    let other = connect_with(denied_options(false)?)?
+    defer close(move other)
+    let sid = subscribe(mut other, "foo")?
+    want_error(try next_for(mut other, sid, 100), .Timeout)?
+    row_ok(1)
+}

@@ -1,0 +1,45 @@
+namespace verify
+
+// Exercise gates against the real server binary instead of mocking version
+// numbers. Domain forwarding is intentionally disabled for these fixtures.
+priv fn scenario_compat(js: nats.JetStream, mut c: nats.Client)
+    needs { nats.Network } fails { nats.Error } {
+    let server = nats.server_info(c)
+    expect(server.version_at_least(2, 10, 0), "expected NATS Server 2.10+")?
+    let kv = js.create_key_value(mut c, snapshot_bucket())?
+    let no_ttl = try kv.put_with_ttl(mut c, "short", "not permanent", "10s")
+    expect(no_ttl is .Err(nats.Error { kind: .Unsupported, .. }), "accepted TTL without bucket support")?
+    expect(kv.status(mut c)?.values == 0, "TTL validation stored a value")?
+    let _ = kv.put(mut c, "a", "payload")?
+    let values = try kv.snapshot(mut c, nats.KeySnapshotOptions {})
+    if server.version_at_least(2, 11, 0) {
+        let .Ok(view) = values else { fail invalid("missing multi_last support") }
+        expect(view.entries.len() == 1 && view.entries[0].text()? == "payload", "invalid direct snapshot")?
+    } else {
+        expect(values is .Err(nats.Error { kind: .Unsupported, .. }), "legacy multi_last rejection")?
+        let opts = nats.StreamConfig { name: "OLD", subjects: ["old"], storage: .Memory, allow_msg_ttl: true }
+        let ignored = try js.create_stream(mut c, opts)
+        expect(ignored is .Err(nats.Error { kind: .Unsupported, .. }), "legacy stream silently ignored TTL")?
+        expect(!js.stream_info(mut c, "OLD")?.config.allow_msg_ttl, "unexpected stream config")?
+    }
+    let _ = js.create_stream(mut c, direct_config())?
+    let _ = js.publish(mut c, "item.x", "data")?
+    let key = js.create_consumer(mut c, "DIRECT", nats.ConsumerConfig { durable_name: "worker" })?.consumer()
+    if server.version_at_least(2, 11, 0) {
+        expect(js.pause_consumer(mut c, key, "2099-01-01T00:00:00Z")?.paused, "pause")?
+        expect(!js.resume_consumer(mut c, key)?.paused, "resume")?
+    }
+    let item = js.next_msg(mut c, key, 1000)?
+    item.double_ack(mut c, 1000)?
+    if server.version_at_least(2, 12, 0) {
+        let cfg = nats.StreamConfig { name: "ATOMIC", subjects: ["part"], storage: .Memory, allow_atomic: true }
+        let _ = js.create_stream(mut c, cfg)?
+        let parts = [nats.Message.new("part", "first"), nats.Message.new("part", "last")]
+        let ack = js.publish_atomic(mut c, "ATOMIC", parts)?
+        expect(ack.count == 2 && ack.seq == 2, "atomic commit on final message")?
+    }
+    if server.version_at_least(2, 14, 0) {
+        expect(js.reset_consumer(mut c, key, 1)?.reset_seq == 1, "reset")?
+    }
+    expect(nats.num_subscriptions(c) == 0, "compatibility check leaked state")?
+}

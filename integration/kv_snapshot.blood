@@ -1,0 +1,55 @@
+namespace verify
+
+priv fn snapshot_bucket() -> nats.KeyValueConfig {
+    nats.KeyValueConfig { bucket: "point", storage: .Memory, history: 5 }
+}
+
+priv fn check_point(snapshot: nats.KeySnapshot) fails { nats.Error } {
+    expect(snapshot.revision == 3 && snapshot.entries.len() == 2, "snapshot high water mark")?
+    let first = snapshot.entries[0]
+    let last = snapshot.entries[1]
+    expect(first.key == "east.one" && first.text()? == "old" && first.delta == 1, "historic first value")?
+    expect(last.key == "east.two" && last.text()? == "other" && last.delta == 0, "historic second value")?
+}
+
+priv fn point_options() -> nats.KeySnapshotOptions {
+    nats.KeySnapshotOptions { page_size: 1, filters: ["east.*"], up_to_revision: 3 }
+}
+
+priv fn scenario_snapshot(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let kv = js.create_key_value(mut c, snapshot_bucket())?
+    let _ = kv.put(mut c, "east.one", "old")?
+    let _ = kv.put(mut c, "west.one", "west")?
+    let _ = kv.put(mut c, "east.two", "other")?
+    let _ = kv.put(mut c, "east.one", "current")?
+    let _ = kv.delete(mut c, "east.two")?
+    check_point(kv.snapshot(mut c, point_options())?)?
+    let current = kv.snapshot(mut c, nats.KeySnapshotOptions { page_size: 2 })?
+    expect(current.revision == 5 && current.entries.len() == 2 && current.entries[1].text()? == "current", "current state")?
+    let all = kv.snapshot(mut c, nats.KeySnapshotOptions { page_size: 1, include_deleted: true })?
+    expect(all.entries.len() == 3 && all.entries[2].operation == .Delete, "snapshot marker")?
+    let none = kv.snapshot(mut c, nats.KeySnapshotOptions { filters: ["missing"] })?
+    expect(none.entries.is_empty(), "missing key found")?
+    let disabled = try kv.leader_reads().snapshot(mut c, point_options())
+    expect(disabled is .Err(nats.Error { kind: .Unsupported, .. }), "overrode leader reads")?
+    let small = nats.JetStream { max_direct_bytes: 255 }
+    let limited = try small.key_value(mut c, "point")?.snapshot(mut c, point_options())
+    expect(limited is .Err(nats.Error { kind: .MaxPayload, .. }), "snapshot byte budget reset on page two")?
+    expect(nats.num_subscriptions(c) == 0, "snapshot leaked a subscription")?
+}
+
+priv fn shared_snapshot(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let kv = js.create_key_value(snapshot_bucket())?
+        let _ = kv.put("east.one", "old")?
+        let _ = kv.put("west.one", "west")?
+        let _ = kv.put("east.two", "other")?
+        let _ = kv.put("east.one", "current")?
+        let _ = kv.delete("east.two")?
+        check_point(kv.snapshot(point_options())?)?
+        let full = kv.snapshot(nats.KeySnapshotOptions { page_size: 1 })?
+        expect(full.revision == 5 && full.entries.len() == 2, "shared latest revisions")?
+    }
+    expect(bus.snapshot()?.subscriptions == 0, "shared snapshot leaked a subscription")?
+}

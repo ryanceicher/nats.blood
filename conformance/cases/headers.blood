@@ -1,0 +1,108 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn check_status(text: str, status: u64, description: str) fails { Error } {
+    let h = decode_headers("$text\r\n\r\n")?
+    check(h.get("Status") == "$status" && h.get("Description") == description, text)?
+}
+
+// @go headers.TestHeaderParser
+priv fn header_parser() fails { Error } {
+    for raw in [
+        "NATS/1.0", "NATS/1.0\r\n", "NATS/1.0\r\nk1:v1", "NATS/1.0\r\nk1:v1\r\n",
+        "NATS/1.0 5\r\n\r\n", "NATS/1.0 41\r\n\r\n", "NATS/1.0 \r\n\r\n",
+        "NATS/1.0418\r\nExample: test\r\n\r\n", "NATS/1.0418 I'm a teapot\r\n\r\n",
+    ] { check((try decode_headers(raw)).is_err(), raw)? }
+    check_status("NATS/1.0 503", 503, "")?
+    check_status("NATS/1.0 503 No Responders", 503, "No Responders")?
+    check_status("NATS/1.0  404   No Messages", 404, "No Messages")?
+    check_status("NATS/1.0\t418", 418, "")?
+    check_status("NATS/1.0 \t418 I'm a teapot\r\nExample: test", 418, "I'm a teapot")?
+}
+
+// @go headers.TestHeaderMultiLine
+priv fn header_multi_line() fails { Error } {
+    let h = Headers {}
+    h.set("CorrelationID", "123")?
+    h.set("Msg-ID", "456")?
+    for s in ["A", "B", "C"] { h.add("X-NATS-Keys", s)? }
+    for s in ["D", "E", "F"] { h.add("X-Test-Keys", s)? }
+    // Go callers can pass through http.Header to canonicalize these keys.
+    h.set("Accept-Encoding", "json")?
+    h.add("Authorization", "s3cr3t")?
+    h.set("X-Test", "First")?
+    h.add("X-Test", "Second")?
+    h.add("X-Test", "Third")?
+    let raw = h.encode()?.to_str() ?? ""
+    check(raw.starts_with("NATS/1.0\r\n") && raw.ends_with("\r\n\r\n"), "header framing")?
+    for line in [
+        "Accept-Encoding: json", "Authorization: s3cr3t", "CorrelationID: 123", "Msg-ID: 456",
+        "X-NATS-Keys: A", "X-NATS-Keys: B", "X-NATS-Keys: C", "X-Test: First",
+        "X-Test: Second", "X-Test: Third", "X-Test-Keys: D", "X-Test-Keys: E", "X-Test-Keys: F",
+    ] { check(raw.contains("\r\n$line\r\n"), line)? }
+}
+
+priv fn raw_header(name: str, value: str) -> Headers {
+    Headers { fields: [Header { name: name.clone(), value: value.clone() }] }
+}
+
+// @go headers.TestHeaderValidKeys
+priv fn header_valid_keys() fails { Error } {
+    let chars = r"!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~"
+    let _ = raw_header(chars, "value").encode()?
+}
+
+// @go headers.TestHeaderInvalidKeys
+priv fn header_invalid_keys() fails { Error } {
+    for key in ["", ":", "\r", "\n", "\t", "\x00", "→", "​"] {
+        check((try raw_header(key, "value").encode()).is_err(), "invalid key")?
+    }
+}
+
+// @go headers.TestHeaderValidValues
+priv fn header_valid_values() fails { Error } {
+    let printable = "!\"#$%&'()*+,-./0123456789;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    let invisible = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1c\x1d\x1e\x1f"
+    for value in [printable, "→", "​", invisible] {
+        let _ = raw_header("key", value).encode()?
+    }
+}
+
+// @go headers.TestHeaderNewlineValue
+priv fn header_newline_value() fails { Error } {
+    let raw = raw_header("X-Test", "line1\nline2\rline3").encode()?.to_str() ?? ""
+    check(raw.contains("X-Test: line1 line2 line3"), "newlines replaced with spaces")?
+}
+
+// @go headers.TestPublishMsgHeaderBufferOwnership core
+priv fn header_buffer_ownership() needs { TestHost } fails { Error } {
+    for pending in [false, true] {
+        let o = opts()?
+        o.write_buffer = 1048576
+        let c = connect_with(o)?
+        defer close(move c)
+        if pending { mark_offline(mut c) }
+        let expected = ""
+        let cases: Vec<Vec<str>> = [[repeated("a", 4096)], ["short", "second"], [],
+                                     [repeated("b", 71680)], ["after large"], [], ["last"]]
+        for i in 0..cases.len() {
+            let values = cases[i]
+            let msg = Message.new("foo", "data")
+            if i == 2 { expected.push("PUB foo 4\r\n") }
+            else {
+                let block = "NATS/1.0\r\n"
+                for v in values { msg.headers.add("X-Test", v)?; block.push("X-Test: $v\r\n") }
+                block.push("\r\n")
+                expected.push("HPUB foo ${block.len()} ${block.len() + 4}\r\n$block")
+            }
+            expected.push("data\r\n")
+            if i == 5 { msg.headers.explicit = true }
+            publish_msg(mut c, msg)?
+            msg.headers = raw_header(":", "invalid")
+            check((try publish_msg(mut c, msg)).is_err(), "invalid key between sends")?
+            let actual = if pending { c.offline.to_str() ?? "" } else { c.tx.to_str() ?? "" }
+            check(actual == expected, "queued message bytes changed")?
+        }
+        row_ok(if pending { 1 } else { 0 })
+    }
+}

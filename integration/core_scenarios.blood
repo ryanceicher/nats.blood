@@ -1,0 +1,191 @@
+namespace verify
+
+// Real-server scenarios. Built as a separate executable so the compiler's
+// incremental unit-test cache can never mask broken external behavior.
+priv fn expect(ok: bool, reason: str) fails { nats.Error } {
+    if !ok { fail nats.Error { reason: reason.clone() } }
+}
+
+priv fn scenario_routing(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let a = nats.subscribe(mut c, "route.a")?
+    let b = nats.subscribe(mut c, "route.b")?
+    let d = nats.subscribe(mut c, "route.d")?
+    nats.publish(mut c, "route.a", "a1")?
+    nats.publish(mut c, "route.b", "b1")?
+    nats.publish(mut c, "route.a", "a2")?
+    nats.publish(mut c, "route.d", "d1")?
+    expect(nats.next_for(mut c, d, 500)?.text()? == "d1", "selective receive")?
+    expect(nats.stats(c).pending_msgs == 3, "selective receive queued messages")?
+    expect(nats.next(mut c)?.text()? == "a1", "global first")?
+    expect(nats.next(mut c)?.text()? == "b1", "global second")?
+    expect(nats.next(mut c)?.text()? == "a2", "global third")?
+    expect(nats.stats(c).pending_bytes == 0, "bytes released")?
+    let timed = try nats.next_for(mut c, a, 20)
+    let .Err(e) = timed else { fail invalid("missing read timeout") }
+    expect(e.is_timeout(), "typed timeout")?
+    nats.publish(mut c, "route.b", "b2")?
+    expect(nats.next_for(mut c, b, 500)?.text()? == "b2", "read timeout left socket unusable")?
+    nats.unsubscribe(mut c, a)?
+    nats.unsubscribe(mut c, b)?
+    nats.unsubscribe(mut c, d)?
+}
+
+priv fn scenario_limits(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let sid = nats.subscribe(mut c, "limited")?
+    nats.set_pending_limits(mut c, sid, nats.PendingLimits { messages: 2, bytes: 3 })?
+    for payload_text in ["ab", "c", "d", "ef"] { nats.publish(mut c, "limited", payload_text)? }
+    nats.flush(mut c)?
+    let s = nats.subscription_stats(c, sid)?
+    expect(s.queued == 2 && s.dropped == 2 && s.bytes == 3 && s.max_bytes == 5 && s.max_queued == 3, "slow consumer limits")?
+    expect(nats.last_error(c) is .Some(nats.Error { kind: .SlowConsumer, .. }), "slow consumer not reported")?
+    expect(nats.next(mut c)?.text()? == "ab", "overflow lost first")?
+    expect(nats.next(mut c)?.text()? == "c", "overflow lost second")?
+    nats.clear_max_pending(mut c, sid)?
+    let cleared = nats.subscription_stats(c, sid)?
+    expect(cleared.max_queued == 0 && cleared.max_bytes == 0, "clear high water marks")?
+    nats.publish(mut c, "limited", "a")?
+    nats.drain_subscription(mut c, sid)?
+    expect(nats.next_for(mut c, sid, 500)?.text()? == "a", "lost final delivery")?
+    expect(!nats.is_subscribed(c, sid), "draining did not retire subscription")?
+    let once = nats.subscribe(mut c, "once")?
+    nats.auto_unsubscribe(mut c, once, 1)?
+    nats.publish(mut c, "once", "first")?
+    nats.publish(mut c, "once", "ignored")?
+    nats.flush(mut c)?
+    expect(nats.next_for(mut c, once, 500)?.text()? == "first", "auto unsubscribe lost first delivery")?
+    expect(!nats.is_subscribed(c, once), "auto unsubscribe left registration")?
+}
+
+priv fn scenario_requests(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let h = nats.Headers {}
+    h.set("Trace", "1234")?
+    h.add("Trace", "5678")?
+    let sid = nats.subscribe(mut c, "rpc")?
+    let r1 = nats.request_async(mut c, "rpc", h, "one", 1000)?
+    let r2 = nats.request_async(mut c, "rpc", h, "two", 1000)?
+    let m1 = nats.next_for(mut c, sid, 500)?
+    let m2 = nats.next_for(mut c, sid, 500)?
+    expect(m1.headers.get("Trace") == "1234" && m2.headers.values("Trace").len() == 2, "lost headers")?
+    nats.respond(mut c, m2, "second")?
+    nats.respond(mut c, m1, "first")?
+    expect(nats.finish_request(mut c, r1)?.text()? == "first", "interleaved first response")?
+    expect(nats.finish_request(mut c, r2)?.text()? == "second", "interleaved second response")?
+    let cancelled = nats.request_async(mut c, "rpc", h, "cancel", 500)?
+    nats.cancel_request(mut c, cancelled)?
+    let pending = nats.next_for(mut c, sid, 500)?
+    nats.respond(mut c, pending, "ignored")?
+    let timed = try nats.request(mut c, "rpc", "expired", 20)
+    let .Err(e) = timed else { fail invalid("no timeout") }
+    expect(e.kind == .Timeout, "request timeout")?
+    let late = nats.next_for(mut c, sid, 500)?
+    nats.respond(mut c, late, "late")?
+    nats.unsubscribe(mut c, sid)?
+    let missing = try nats.request(mut c, "rpc", "nobody", 1000)
+    let .Err(err) = missing else { fail invalid("missing 503") }
+    expect(err.kind == .NoResponders, "no responders")?
+    expect(nats.num_subscriptions(c) == 0, "temporary subscription leak")?
+    let before = nats.buffered(c)
+    let bad = try nats.request(mut c, "unsafe\n", "bad", 500)
+    expect(bad.is_err() && nats.buffered(c) == before && nats.num_subscriptions(c) == 0, "rejected request leaked state")?
+    let h = nats.Headers {}
+    h.add("Test", "reply")?
+    for reply in ["bad.*", "bad..reply", "x\r\nPING\r\n"] {
+        expect((try nats.publish_request(mut c, "rpc", reply, "bad")).is_err(), "unvalidated PUB reply")?
+        expect((try nats.publish_headers(mut c, "rpc", reply, h, "bad")).is_err(), "unvalidated HPUB reply")?
+    }
+    expect(nats.buffered(c) == before, "invalid reply left wire data")?
+}
+
+priv fn scenario_queue(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let a = nats.queue_subscribe(mut c, "work.*", "workers")?
+    let b = nats.queue_subscribe(mut c, "work.*", "workers")?
+    for i in 0..50 { nats.publish(mut c, "work.now", "$i")? }
+    nats.flush(mut c)?
+    let sa = nats.subscription_stats(c, a)?
+    let sb = nats.subscription_stats(c, b)?
+    expect(sa.received + sb.received == 50, "queue must deliver one copy")?
+    nats.start_drain(mut c)?
+    for i in 0..50 { expect(nats.next(mut c)?.text()? == "$i", "queue order or drain")? }
+    nats.finish_drain(mut c)?
+    expect(nats.status(c) == .Closed, "drain status")?
+    let after = try nats.publish(mut c, "after", "")
+    expect(after.is_err(), "publication after drain")?
+}
+
+priv fn core_scenarios() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let opts = nats.Options { servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL] }
+    opts.legacy_requests = (std.sys.Env.var("NATS_LEGACY_REQUESTS") ?? "") == "1"
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    expect(nats.connected_url(c).starts_with("nats://"), "connected URL")?
+    expect(nats.server_info(c).headers, "server has no headers")?
+    scenario_routing(mut c)?
+    scenario_reuse(mut c)?
+    scenario_limits(mut c)?
+    scenario_requests(mut c)?
+    scenario_queue(mut c)?
+}
+
+priv fn mux_scenario() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let invalid_call = try nats.request(mut c, "bad.*", "", 500)
+    expect(invalid_call.is_err() && nats.buffered(c) == 0, "failed request left a SUB")?
+    let a = nats.request_async(mut c, "rpc", nats.Headers {}, "one", 1500)?
+    let b = nats.request_async(mut c, "rpc", nats.Headers {}, "two", 1500)?
+    expect(nats.finish_request(mut c, a)?.text()? == "1", "wrong first reply")?
+    expect(nats.finish_request(mut c, b)?.text()? == "2", "duplicate response")?
+    expect(nats.num_subscriptions(c) == 0 && nats.stats(c).pending_msgs == 0, "reply state leak")?
+    nats.flush(mut c)?
+}
+
+priv fn scenario_reuse(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let a = nats.subscribe(mut c, "reuse.a")?
+    let b = nats.subscribe(mut c, "reuse.b")?
+    let m = nats.Message.empty()
+    let headers = nats.Headers {}
+    headers.set("Trace", "present")?
+    nats.publish_headers(mut c, "reuse.a", "out", headers, "first")?
+    nats.publish(mut c, "reuse.b", "second")?
+    nats.next_for_into(mut c, b, mut m, 500)?
+    expect(m.sid == b && m.text()? == "second", "selective receive into")?
+    nats.next_timeout_into(mut c, mut m, 500)?
+    expect(m.sid == a && m.headers.get("Trace") == "present" && m.reply == "out", "lost queued header")?
+    nats.publish(mut c, "reuse.a", "last")?
+    nats.next_into(mut c, mut m)?
+    expect(m.text()? == "last" && m.headers.is_empty() && m.reply == "", "reused delivery retained fields")?
+    let timed = try nats.next_timeout_into(mut c, mut m, 10)
+    expect(timed is .Err(nats.Error { kind: .Timeout, .. }) && m.data.is_empty() && m.sid == 0, "stale result")?
+    nats.unsubscribe(mut c, a)?
+    nats.unsubscribe(mut c, b)?
+}
+
+priv fn partial_scenario(mode: str) needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL], read_buffer: 2048,
+        tls: nats.TlsOptions { ca_file: std.sys.Env.var("NATS_CA_FILE") ?? "" },
+    }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "large")?
+    if mode == "ack-fragment" {
+        for i in 1..=3 {
+            let m = nats.next_for(mut c, sid, 2000)?
+            expect(m.text()? == "$i", "TLS delivery order")?
+            m.ack_buffered(mut c)?
+        }
+        nats.send_pending(mut c)?
+        return
+    }
+    let m = nats.Message.empty()
+    let result = try nats.next_timeout_into(mut c, mut m, 80)
+    expect(result is .Err(nats.Error { kind: .Timeout, .. }) && m.sid == 0, "partial frame must time out")?
+    nats.publish(mut c, "resume", "")?
+    nats.next_for_into(mut c, sid, mut m, 2000)?
+    expect(m.data.len() == 262144 && m.headers.get("Trace") == "ok" && m.reply == "reply", "lost partial frame metadata")?
+    for i in 0..m.data.len() {
+        if m.data.view_of()[i] != (i % 251).to_u8() { fail invalid("partial payload corrupted") }
+    }
+    let msg = nats.next_for(mut c, sid, 1000)?
+    expect(msg.text()? == "tail" && msg.headers.is_empty(), "corrupted next message")?
+}

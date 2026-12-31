@@ -1,0 +1,55 @@
+namespace nats
+
+// Gob integers use a negative octet count followed by big-endian digits,
+// except for 0..127 which are their own single-octet encodings.
+priv fn gob_put(mut b: std.bytes.Bytes, n: u64) {
+    if n < 128 { b.push_byte(n.to_u8()); return }
+    let bytes = 1u64
+    let tail = n >> 8
+    while tail != 0 { bytes += 1; tail = tail >> 8 }
+    b.push_byte((256 - bytes).to_u8())
+    while bytes != 0 {
+        bytes -= 1
+        b.push_byte(((n >> (8 * bytes)) & 255).to_u8())
+    }
+}
+
+priv fn gob_get(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(first) = r.u8() else { fail gob_bad("missing integer") }
+    if first < 128 { return first.to_u64() }
+    let count = 256 - first.to_u64()
+    if count > 8 || count > r.remaining() { fail gob_bad("invalid integer width") }
+    let n = 0u64
+    for _ in 0..count {
+        let .Some(x) = r.u8() else { fail gob_bad("truncated integer") }
+        n = (n << 8) | x.to_u64()
+    }
+    n
+}
+
+priv fn gob_expect(mut r: std.bytes.Reader, n: u64) fails { Error } {
+    if gob_get(mut r)? != n { fail gob_bad("unexpected field delta") }
+}
+
+priv fn gob_block(mut b: std.bytes.Bytes, bytes: [u8]) {
+    gob_put(mut b, bytes.len())
+    b.push_bytes(bytes)
+}
+
+priv fn gob_take(mut r: std.bytes.Reader) -> [u8] from { r } fails { Error } {
+    let n = gob_get(mut r)?
+    if n > r.remaining() { fail gob_bad("truncated block") }
+    let .Some(data) = r.take(n) else { fail gob_bad("missing payload") }
+    data
+}
+
+priv fn gob_text(mut r: std.bytes.Reader) -> str fails { Error } {
+    let data = gob_take(mut r)?
+    std.text.from_utf8_slice(data) catch { _ => fail gob_bad("invalid UTF-8") }
+}
+
+priv fn gob_id(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let id = zigzag_decode(gob_get(mut r)?)
+    if id <= 0 || id > 2147483647 { fail gob_bad("type ID out of range") }
+    id.to_u64()
+}

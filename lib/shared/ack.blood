@@ -1,0 +1,67 @@
+namespace nats
+
+/// Uses the current Messaging layer. A normal ack completes when the driver
+/// accepts the publication. double_ack_shared waits for server confirmation.
+priv fn shared_ack_command(mut m: Message, command: str, final_ack: bool) needs { Messaging } fails { Error } {
+    check_ack(m)?
+    Messaging.publish(m.reply, "", Headers {}, command)?
+    if final_ack { m.acked = true }
+}
+
+pub fn Message.ack_shared(mut m: Message) needs { Messaging } fails { Error } {
+    shared_ack_command(mut m, "+ACK", true)?
+}
+
+/// Submit the ACK to the bounded shared queue. Rejection leaves the
+/// message unacknowledged. Driver errors after admission arrive as events.
+/// Use double_ack_shared when server confirmation is required.
+pub fn Message.ack_buffered_shared(mut m: Message) needs { Messaging } fails { Error } {
+    check_ack(m)?
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    Messaging.post(m.reply, "+ACK")?
+    m.acked = true
+}
+
+/// Queue one +ACK per delivery in a single nonblocking driver command.
+/// Validation or queue rejection leaves every message unchanged. Success
+/// marks the messages acknowledged locally. A later I/O error can leave
+/// a prefix on the wire. Use double_ack_shared for broker confirmation.
+pub fn SharedClient.post_acks(bus: SharedClient, mut messages: [Message]) fails { Error } {
+    check_shared_batch(messages.len())?
+    if messages.is_empty() { return }
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    // Retain only the reply subjects. The driver supplies the fixed body.
+    let subjects: Vec<str> = Vec.with_capacity(messages.len())
+    for m in messages {
+        check_ack(m)?
+        validate_subject(m.reply, false)?
+        subjects.push(m.reply.clone())
+    }
+    submit(bus, Command { job: .Acks(subjects), deadline: std.u64.MAX, sender: .None })?
+    for m in mut messages { m.acked = true }
+}
+
+pub fn Message.double_ack_shared(mut m: Message, timeout_ms: u64) needs { Messaging } fails { Error } {
+    check_ack(m)?
+    let msg = Messaging.request(m.reply, Headers {}, "+ACK", timeout_ms)?
+    if msg.headers.status >= 300 { fail failure_status(msg.headers) }
+    m.acked = true
+}
+
+pub fn Message.in_progress_shared(mut m: Message) needs { Messaging } fails { Error } {
+    shared_ack_command(mut m, "+WPI", false)?
+}
+
+pub fn Message.nak_shared(mut m: Message, delay_ms: u64) needs { Messaging } fails { Error } {
+    if delay_ms > 9223372036854 { fail invalid("redelivery delay too large") }
+    m.nak_shared_ns(delay_ms * 1000000)?
+}
+
+pub fn Message.nak_shared_ns(mut m: Message, delay_ns: u64) needs { Messaging } fails { Error } {
+    shared_ack_command(mut m, nak_command(delay_ns)?, true)?
+}
+
+pub fn Message.term_shared(mut m: Message, reason: str) needs { Messaging } fails { Error } {
+    let cmd = if reason.is_empty() { "+TERM" } else { "+TERM $reason" }
+    shared_ack_command(mut m, cmd, true)?
+}

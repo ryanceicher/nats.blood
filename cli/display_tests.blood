@@ -1,0 +1,45 @@
+namespace natscli
+
+test "permission error labels preserve the operating system distinction" {
+    assert io_label(.Denied) == "Denied"
+    assert io_label(.NotPermitted) == "NotPermitted"
+}
+
+test "terminal display combines UTF-8 bytes split across writes" {
+    provide { std.sys.Stdio.Capture } {
+        let text = std.bytes.of_str("🚚雪")
+        for split in 0..=text.len() {
+            let out = Display {}
+            display_write(mut out, text[0..split])?
+            display_write(mut out, text[split..text.len()])?
+            display_write(mut out, [0xe2u8, 0x82u8])?
+            finish_display(mut out)?
+            assert std.sys.Stdio.Capture.stdout_text()? == "🚚雪\\xe2\\x82"
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+    }
+}
+
+test "terminal display never splits scalars at its own scratch boundary" {
+    let input = std.bytes.Bytes.new()
+    input.resize(16383, 'a')
+    input.push_str("雪🚚")
+    let expected = input.to_str()?
+    input.push_byte(0)
+    provide { std.sys.Stdio.Capture } {
+        let out = Display {}
+        display_write(mut out, input.view_of())?
+        finish_display(mut out)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "$expected\\x00"
+    }
+}
+
+test "diagnostic truncation preserves complete characters and local help text" {
+    let input = std.bytes.Bytes.new()
+    input.resize(8191, 'z')
+    input.push_str("雪trailing")
+    let visible = diagnostic(input.to_str()?)
+    assert visible.len() == 8194 && visible.ends_with("...")
+    assert diagnostic(JS_HELP) == JS_HELP
+    assert diagnostic("line\nbreak") == "line\\nbreak"
+}

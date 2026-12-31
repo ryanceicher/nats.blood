@@ -1,0 +1,112 @@
+namespace nats
+
+/// The index is into the credential-free list passed to choose. Each entry
+/// is eligible for at least one more attempt. Delays are in milliseconds.
+@derive(Copy)
+pub struct ReconnectChoice {
+    index: u64,
+    delay_ms: u64 = 0,
+}
+
+/// Override this service to select a preferred server, change the delay
+/// between dials or stop recovery by returning an error.
+pub shareable service ReconnectPolicy default ReconnectPolicy.Rotate {
+    fn choose(servers: Vec<Server>, previous: ServerInfo, attempt: u64, suggested: ReconnectChoice)
+        -> ReconnectChoice fails { Error };
+}
+
+pub layer ReconnectPolicy.Rotate: ReconnectPolicy {
+    fn choose(_servers: Vec<Server>, _previous: ServerInfo, _attempt: u64, suggested: ReconnectChoice)
+        -> ReconnectChoice fails { Error } { suggested }
+}
+
+@derive(Copy)
+priv struct RetryCursor {
+    revision: u64,
+    next_index: u64,
+    attempts: u64 = 0,
+    since_wait: u64 = 0,
+    abort: bool = false,
+}
+
+priv fn begin_recovery(mut c: Client) -> RetryCursor {
+    event(mut c, Event { kind: .Reconnecting })
+    // A successful connection resets only that endpoint. A failed peer
+    // still counts against its own limit after another server takes over.
+    RetryCursor { revision: c.pool_revision, next_index: (rotation_start(c) + 1) % c.servers.len() }
+}
+
+priv fn choose_reconnect(mut c: Client, mut cursor: RetryCursor) -> Option<ReconnectChoice>
+    needs { ReconnectPolicy, std.sys.Clock } fails { Error } {
+    if cursor.abort { return .None }
+    if c.pool_revision != cursor.revision { cursor = begin_recovery(mut c) }
+    let limit = std.num.max(1, c.options.max_reconnect)
+    let candidates: Vec<Server> = []
+    let indices: Vec<u64> = []
+    let count = c.servers.len()
+    for offset in 0..count {
+        let i = (cursor.next_index + offset) % count
+        let ep = c.servers[i]
+        if ep.exhausted || ep.reconnects >= limit { continue }
+        candidates.push(server_snapshot(ep, false))
+        indices.push(i)
+    }
+    if candidates.is_empty() { return .None }
+    let delay = if cursor.since_wait >= count { reconnect_wait(c.options) } else { 0u64 }
+    let suggested = ReconnectChoice { index: 0, delay_ms: delay }
+    let choice = ReconnectPolicy.choose(candidates, c.info, cursor.attempts + 1, suggested)?
+    if choice.index >= indices.len() {
+        event(mut c, error_event(.ReconnectFailed, invalid("selected server not in pool")))
+        choice = suggested
+    }
+    if choice.delay_ms > 172800000 { fail invalid("reconnect delay exceeds two days") }
+    choice.index = indices[choice.index]
+    .Some(choice)
+}
+
+priv fn repeat_auth(ep: Endpoint, e: Error, options: Options) -> bool {
+    if options.ignore_auth_error_abort || e.kind != .Authentication { return false }
+    let .Some(prev) = ep.error else { return false }
+    prev.kind == e.kind && prev.reason == e.reason
+}
+
+priv fn record_attempt(mut ep: Endpoint, e: Error, options: Options) {
+    ep.exhausted = !retryable(e) || repeat_auth(ep, e, options)
+    ep.error = .Some(e.clone())
+}
+
+// Both drivers use the same per-server attempt budget and failure state.
+// A successful resume may change the pool when processing INFO.
+priv fn try_reconnect(mut c: Client, mut cursor: RetryCursor, index: u64, deadline: u64)
+    -> Option<Error> needs { Network } {
+    cursor.attempts += 1
+    if cursor.since_wait >= c.servers.len() { cursor.since_wait = 0 }
+    cursor.since_wait += 1
+    cursor.next_index = (index + 1) % c.servers.len()
+    c.status = .Reconnecting
+    reset_output(mut c)
+    let until = std.num.min(deadline, deadline_ms(c.options.connect_timeout_ms))
+    let .Err(e) = try resume_session(mut c, index, until) else { return .None }
+    mark_offline(mut c)
+    if ConnectionAttempt.stopped() { return .Some(driver_closed()) }
+    cursor.abort = repeat_auth(c.servers[index], e, c.options)
+    record_attempt(mut c.servers[index], e, c.options)
+    c.last_error = .Some(e.clone())
+    event(mut c, error_event(.ReconnectFailed, e))
+    .Some(e)
+}
+
+test "auth abort compares consecutive failures for the same endpoint" {
+    let opts = Options {}
+    let ep = Endpoint { host: "example.test" }
+    let denied = Error { kind: .Authentication, reason: "expired" }
+    record_attempt(mut ep, denied, opts)
+    assert !ep.exhausted
+    record_attempt(mut ep, denied, opts)
+    assert ep.exhausted
+    record_attempt(mut ep, denied, Options { ignore_auth_error_abort: true })
+    assert !ep.exhausted
+    record_attempt(mut ep, Error { kind: .Authentication, reason: "revoked" }, opts)
+    assert !ep.exhausted
+}
+

@@ -1,0 +1,175 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn type_rejected(name: str, kind: str) needs { std.sys.Env } fails { Error } {
+    let diagnostics = setting("BLOOD_PORT_REJECTIONS")?
+    check(diagnostics.contains(",$name=$kind,"), "expected $kind compiling reject_$name")?
+}
+
+priv fn json_roundtrip<T: std.Json + Eq + std.Portable + std.Storable>(
+        ec: EncodedClient, subject: str, move source: T, expected: T)
+    needs { std.sys.Clock } fails { Error } {
+    let sid = ec.subscribe(subject)?
+    ec.publish(subject, Binding.single(JsonValue { value: source }))?
+    let count = ec.listen<JsonValue<T>>(sid, 1000) { msg, move got =>
+        check(got.value == expected && msg.decode_json<T>()? == expected, "typed $subject round trip")?
+        Flow.Stop
+    }?
+    check(count == 1, "expected one $subject callback")?
+}
+
+priv fn send_json_values(bus: SharedClient, id: str) needs { std.sys.Clock } fails { Error } {
+    let ec = EncodedClient.new(.Some(bus), "json")?
+    if id.ends_with("EmptyString") { json_roundtrip(ec, "json_empty_string", "", "")? }
+    else if id.ends_with("String") { json_roundtrip(ec, "json_string", "Hello World!", "Hello World!")? }
+    else if id.ends_with("Int") { json_roundtrip(ec, "json_int", 22i64, 22i64)? }
+    else if id.ends_with("Bool") { json_roundtrip(ec, "json_bool", true, true)? }
+    else if id.ends_with("Null") { json_roundtrip<Option<str>>(ec, "json_null", .None, .None)? }
+    else if id.ends_with("EmptyArray") {
+        // Go's zero slice is nil. Also check that an allocated [] survives.
+        json_roundtrip<Option<Vec<str>>>(ec, "json_empty_array", .None, .None)?
+        json_roundtrip<Vec<str>>(ec, "json_empty_array", [], [])?
+    } else { json_roundtrip<Vec<str>>(ec, "json_array", ["a", "b", "c"], ["a", "b", "c"])? }
+}
+
+// @go test/json.TestEncBuiltinJsonMarshalString core
+// @go test/json.TestEncBuiltinJsonMarshalEmptyString core
+// @go test/json.TestEncBuiltinJsonMarshalInt core
+// @go test/json.TestEncBuiltinJsonMarshalBool core
+// @go test/json.TestEncBuiltinJsonMarshalNull core
+// @go test/json.TestEncBuiltinJsonMarshalArray core
+// @go test/json.TestEncBuiltinJsonMarshalEmptyArray core
+priv fn json_values() needs { TestHost } fails { Error } {
+    let id = port_id()
+    with_shared(opts()?, SharedOptions {}) { bus => send_json_values(bus, id)? }?
+}
+
+@derive(Eq, std.Json)
+priv struct PortChild { name: str, age: u64, address: str }
+
+@derive(std.Json)
+priv struct PortPerson {
+    name: str,
+    age: u64,
+    address: str,
+    children: Map<str, PortChild> = Map.new(),
+    assets: Map<str, u64> = Map.new(),
+}
+
+priv fn sample_person() -> PortPerson {
+    let address = "140 New Montgomery St"
+    let p = PortPerson { name: "derek", age: 22, address: address.clone() }
+    p.children.insert("sam", PortChild { name: "sam", age: 19, address: address.clone() })
+    p.children.insert("meg", PortChild { name: "meg", age: 17, address: address.clone() })
+    p.assets.insert("house", 1000)
+    p.assets.insert("car", 100)
+    p
+}
+
+priv fn check_person(p: PortPerson, expected: PortPerson) fails { Error } {
+    check(p.name == expected.name && p.age == expected.age && p.address == expected.address, "person fields")?
+    check(p.children.len() == expected.children.len() && p.assets.len() == expected.assets.len(), "map size")?
+    for key in expected.children.keys_view() {
+        check(p.children.get_view(key) == expected.children.get_view(key), "wrong child $key")?
+    }
+    for key in expected.assets.keys_view() {
+        check(p.assets.get_view(key) == expected.assets.get_view(key), "wrong asset $key")?
+    }
+}
+
+// @go test/json.TestEncBuiltinJsonMarshalStruct core
+priv fn json_person() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let ec = EncodedClient.new(.Some(bus), "json")?
+        let person = sample_person()
+        let sid = ec.subscribe("json_struct")?
+        ec.publish("json_struct", Binding.single(JsonValue { value: sample_person() }))?
+        let n = ec.listen<JsonValue<PortPerson>>(sid, 1000) { m, move got =>
+            check_person(m.decode_json<PortPerson>()?, person)?
+            check_person(got.value, person)?
+            Flow.Stop
+        }?
+        check(n == 1, "missing struct callback")?
+    }?
+}
+
+// @go test/json.TestEncBuiltinNotMarshableToJson reject-unit
+priv fn json_not_marshable() needs { TestHost } fails { Error } {
+    type_rejected("encode", "type_argument")?
+    let ch = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move ch)
+    want_error(try Encoding.Json.encode(Binding.channel(ch)), .Invalid)?
+}
+
+// @go test/json.TestEncBuiltinFailedEncodedPublish reject-core
+priv fn json_bad_publish() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    for name in ["publish", "publish_request", "request"] { type_rejected(name, "type_argument")? }
+    check(last_error(c).is_none(), "unexpected connection error")?
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let client = EncodedClient.new(.Some(bus), "json")?
+        let sid = bus.subscribe("foo")?
+        let ch = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ch)
+        let input = Binding.channel(ch)
+        want_error(try client.publish("foo", input), .Invalid)?
+        want_error(try client.publish_request("foo", "bar", input), .Invalid)?
+        want_error(try client.request<bool, bool>("foo", input, 1000), .Invalid)?
+        bus.flush()?
+        check(bus.subscription_stats(sid)?.queued == 0, "failed operation wrote data")?
+        check(bus.snapshot()?.last_error.is_none(), "unexpected encoded connection error")?
+        client.publish("foo", Binding.single(false))?
+        check(!bus.next_for(sid, 1000)?.decode_json<bool>()?, "failed operation poisoned client")?
+    }?
+}
+
+// @go test/json.TestEncBuiltinDecodeConditionals
+priv fn json_decode_coercions() needs { TestHost } fails { Error } {
+    let m = Message.json("foo", 22i64)
+    let text = m.json_text()?
+    let bytes = m.json_bytes()
+    check(text == "22" && bytes == [50u8, 50u8],
+          "JSON number did not decode directly to both text and raw bytes")?
+    let codec = Encoder { format: .Json }
+    let data = codec.encode("foo", Binding.single(22i64))?
+    check(codec.decode<str>("foo", data.view_of())? == text, "JSON string projection")?
+    let raw = codec.decode<std.bytes.Bytes>("foo", data.view_of())?
+    check(std.bytes.eq(raw.view_of(), bytes.view_of()), "JSON byte projection")?
+}
+
+@derive(std.Json)
+priv struct PortBody { message: str }
+
+priv fn recover_json_subscriber(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let ec = EncodedClient.new(.Some(bus), "json")?
+    let sid = ec.subscribe("test")?
+    let errors = bus.watch_events(EventFilter { sid, kinds: [.ServerError] })?
+    defer release_listener(move errors)
+    scope {
+        let reader = fork {
+            let decoder = EncodedClient.new(.Some(bus), "json")?
+            decoder.listen<JsonValue<PortBody>>(sid, 1000) { m, move result =>
+                check(result.value.message == "2" && m.decode_json<PortBody>()?.message == "2",
+                      "failed post-error publish")?
+                Flow.Stop
+            }?
+        }
+        let writes = try {
+            wait_listening(bus, sid)?
+            ec.publish("test", Binding.single("foo"))?
+            ec.flush()?
+            let err = await_kind(errors, .ServerError, 1000)?
+            check(err.cause == .Some(.Decode) && err.sid == sid, "missing callback decode error")?
+            ec.publish("test", Binding.single(JsonValue { value: PortBody { message: "2" } }))?
+        }
+        let calls = std.tasks.Task.join(move reader)
+        joined(move writes)?
+        check(joined(move calls)? == 1 && ec.last_error()?.is_none(), "decode error poisoned connection")?
+    }
+}
+
+// @go test/enc.TestPublishErrorAfterSubscribeDecodeError core
+priv fn json_subscription_recovers() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => recover_json_subscriber(bus)? }?
+}

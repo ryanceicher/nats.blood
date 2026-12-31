@@ -1,0 +1,89 @@
+namespace verify
+
+priv fn shared_push_handle(stream: nats.Stream)
+    needs { nats.Messaging, nats.Inboxes, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let cfg = nats.ConsumerConfig { durable_name: "fanout", deliver_subject: "delivery", deliver_policy: .Last }
+    let push = stream.create_push_consumer_shared(cfg)?
+    cfg.description = "modified"
+    let _ = stream.update_push_consumer_shared(cfg)?
+    let _ = stream.create_or_update_push_consumer_shared(cfg)?
+    expect(push.cached_info().config.description.is_empty(), "push cache changed before refresh")?
+    push.refresh_shared()?
+    expect(push.cached_info().config.description == "modified", "missing updated metadata")?
+    expect((try stream.consumer_shared("fanout")).is_err(), "push as pull")?
+    let other = stream.push_consumer_shared("fanout")?
+    let count = push.consume_shared(1000) { msg =>
+        expect(msg.text()? == "item-6", "wrong shared push payload")?
+        msg.double_ack_shared(1000)?
+        let duplicate = try other.subscribe_shared()
+        match move duplicate {
+            .Ok(sub) => { nats.release_shared_push(move sub); fail invalid("duplicate subscription") },
+            .Err(e) => expect(e.is_conflict(), "unexpected conflict")?,
+        }
+        .Stop
+    }?
+    expect(count == 1 && other.cached_info().push_bound, "push binding info")?
+}
+
+priv fn shared_pull_handle(stream: nats.Stream)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let cfg = nats.ConsumerConfig { durable_name: "jobs" }
+    let _ = stream.create_consumer_shared(cfg)?
+    cfg.description = "pull"
+    let _ = stream.update_consumer_shared(cfg)?
+    let _ = stream.create_or_update_consumer_shared(cfg)?
+    let pull = stream.consumer_shared("jobs")?
+    expect(pull.cached_info().config.description == "pull", "pull cache")?
+    expect((try stream.push_consumer_shared("jobs")).is_err(), "pull as push")?
+    let first = pull.next_msg_shared(1500)?
+    first.double_ack_shared(1000)?
+    let batch = pull.fetch_no_wait_shared(2)?
+    batch.check()?
+    expect(batch.messages.len() == 2, "fetch no wait")?
+    for m in move batch.messages { m.double_ack_shared(1000)? }
+    let tail = pull.fetch_bytes_shared(4096, 120)?
+    tail.check()?
+    expect(tail.messages.len() == 3, "fetch bytes")?
+    for m in move tail.messages { m.double_ack_shared(1000)? }
+    pull.refresh_shared()?
+    expect(pull.cached_info().ack_floor.stream_seq == 6, "cached ack floor")?
+    expect(stream.pause_consumer_shared("jobs", "2099-01-01T00:00:00Z")?.paused, "pause")?
+    expect(!stream.resume_consumer_shared("jobs")?.paused, "resume")?
+    expect(stream.reset_consumer_shared("jobs", 5)?.reset_seq == 5, "reset")?
+    let opts = nats.ConsumeOptions { fetch: nats.FetchOptions { batch: 2 }, stop_after: 2 }
+    let seq: u64 = 5
+    let count = pull.consume_shared(opts, 1200) { m =>
+        expect(m.text()? == "item-$seq", "wrong reset position")?
+        m.double_ack_shared(1000)?
+        seq += 1
+        .Continue
+    }?
+    expect(count == 2 && stream.consumer_info_shared("jobs")?.num_pending == 0, "pull after reset")?
+}
+
+priv fn shared_handles(bus: nats.SharedClient) needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let cfg = nats.StreamConfig { name: "SHARED", subjects: ["items.*"], storage: .Memory, allow_direct: true }
+        let _ = js.create_stream(cfg)?
+        let stream = js.stream("SHARED")?
+        for i in 1..=6 { let _ = js.publish("items.$i", "item-$i")? }
+        expect(stream.cached_info().state.messages == 0, "stream cache")?
+        stream.refresh_shared()?
+        expect(stream.get_msg_shared(3)?.text()? == "item-3", "get by sequence")?
+        expect(stream.get_last_msg_shared("items.2")?.seq == 2, "get last by subject")?
+        shared_pull_handle(stream)?
+        shared_push_handle(stream)?
+        expect(stream.list_consumers_shared()?.len() == 2 && stream.consumer_names_shared()?.contains("fanout"), "list")?
+        stream.delete_consumer_shared("jobs")?
+        stream.delete_consumer_shared("fanout")?
+        stream.delete_msg_shared(2)?
+        stream.secure_delete_msg_shared(4)?
+        stream.refresh_details_shared("items.*", true)?
+        expect(stream.cached_info().state.num_deleted == 2, "deleted message details")?
+        expect(stream.purge_shared(nats.PurgeOptions { keep: 1 })? == 3, "purge")?
+        js.delete_stream("SHARED")?
+        expect((try stream.refresh_shared()).is_err() && stream.cached_info().state.messages == 4, "lost cache")?
+    }
+    expect(bus.snapshot()?.subscriptions == 0, "stream handle leaked an inbox")?
+}

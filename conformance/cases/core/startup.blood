@@ -1,0 +1,243 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/conn.TestReconnectErrHandler closed-port
+// @go test/conn.TestRetryOnFailedConnectReconnectErrCB closed-port
+// @go test/conn.TestRetryOnFailedConnectWithAuthError auth
+priv fn first_failure_events() needs { TestHost } fails { Error } {
+    let forever = port_id().ends_with("TestReconnectErrHandler")
+    let auth = port_id().ends_with("AuthError")
+    let result = try initial_failure_events(forever, auth)
+    if forever { row_outcome(0, result, false) }
+    joined(move result)?
+}
+
+priv fn initial_failure_events(forever: bool, auth: bool) needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.retry_on_failed_connect = true
+    o.max_reconnect = if forever { std.u64.MAX } else if auth { 2 } else { 0 }
+    o.reconnect_wait_ms = 10
+    let bus = SharedClient.new(16, 1000)?
+    defer release_shared(move bus)
+    let events = bus.watch_events(EventFilter { kinds: [.ReconnectFailed, .Closed] })?
+    defer release_listener(move events)
+    scope {
+        let worker = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move worker) }
+        let expected = if auth { ErrorKind.Authentication } else { ErrorKind.Disconnected }
+        let timeout = if forever { 1500u64 } else if auth { 500u64 } else { 200u64 }
+        let .Ok(.Some(e)) = try events.next(timeout) else { fail invalid("no initial error event during retries") }
+        check(e.kind == .ReconnectFailed && e.cause == .Some(expected), "initial $expected did not reach reconnect error handler")?
+        if auth { let _ = await_kind(events, .Closed, 500)? }
+    }
+}
+
+priv fn connect_handler_case(o: Options, initially_down: bool, recovery: bool, bounce: bool)
+    needs { TestHost } fails { Error } {
+    if initially_down { control("stop 0")? }
+    let bus = SharedClient.new(16, 2000)?
+    defer release_shared(move bus)
+    let events = bus.watch_events(EventFilter { kinds: [.Connected, .Reconnected] })?
+    defer release_listener(move events)
+    scope {
+        let worker = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move worker) }
+        if initially_down {
+            wait_ms(100)?
+            check(events.pending() == 0, "connected callback on failed dial")?
+            if !o.retry_on_failed_connect {
+                check(bus.failure() is .Some(Error { kind: .Disconnected, .. }), "failed initial dial did not fail driver")?
+            }
+            if !recovery { bus.stop() }
+            control("start 0")?
+        }
+        if !initially_down || recovery {
+            single_event(events, .Connected, 0)?
+            want_error(try events.next(100), .Timeout)?
+            if bounce {
+                control("restart 0")?
+                single_event(events, .Reconnected, 0)?
+                want_error(try events.next(100), .Timeout)?
+            }
+        } else {
+            check(events.next(1000)?.is_none(), "unexpected connect or reconnect callback")?
+        }
+    }
+}
+
+// @go test/conn.TestConnectHandler restart
+priv fn connect_callback_once() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = std.u64.MAX
+    for retry in [true, false] {
+        o.retry_on_failed_connect = retry
+        connect_handler_case(o, false, false, false)?
+        row_ok(if retry { 0 } else { 2 })
+        connect_handler_case(o, true, false, false)?
+        row_ok(if retry { 1 } else { 3 })
+    }
+    o.retry_on_failed_connect = true
+    connect_handler_case(o, true, true, false)?
+    row_ok(4)
+    connect_handler_case(o, false, false, true)?
+    row_ok(5)
+}
+
+// @go test/conn.TestRetryOnFailedConnect restart
+priv fn retry_at_startup() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.connect_timeout_ms = 200
+    o.max_reconnect = 0
+    control("stop 0")?
+    check(connect_failure(o)?.kind == .Disconnected, "server still available")?
+    o.retry_on_failed_connect = true
+    o.max_reconnect = std.u64.MAX
+    o.reconnect_wait_ms = 15
+    let bus = SharedClient.new(16, 300)?
+    defer release_shared(move bus)
+    let events = bus.watch_events(EventFilter {})?
+    defer release_listener(move events)
+    scope {
+        let worker = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move worker) }
+        // Go returns a live handle immediately. Exercise the equivalent
+        // synchronous subscription and publish before the server comes up.
+        let .Ok(sid) = try bus.subscribe("foo") else { fail invalid("cannot subscribe before first successful dial") }
+        bus.publish("foo", "msg")?
+        for i in 0..2 {
+            control("start 0")?
+            let _ = await_kind(events, if i == 0 { .Connected } else { .Reconnected }, 2000)?
+            check(bus.next_for(sid, 1000)?.text()? == "msg", "queued publication lost")?
+            control("stop 0")?
+            let _ = await_kind(events, .Disconnected, 1000)?
+            if i == 0 { bus.publish("foo", "msg")? }
+        }
+    }
+}
+
+priv layer PortDial(timeout: u64, multipath: Option<bool>, target_host: str): Dialer
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, Native } {
+    fn connect(host: str, port: u16, end: u64) -> Dialed fails { Error } {
+        let budget = remaining_ms(end)?
+        check(budget <= timeout && budget > timeout / 2, "configured dial timeout")?
+        let target = if target_host.is_empty() { host.clone() } else { target_host.clone() }
+        if multipath is .Some(enabled) {
+            return provide { Dialer.Multipath(enabled) } { Dialer.connect(target, port, end)? }
+        }
+        dial_tcp(target, port, end)?
+    }
+}
+
+priv fn inspect_dialer(o: Options, flag: Option<bool>, dials: std.sync.Atomic<u64>)
+    needs { Network } fails { Error } {
+    // Only the configured dialer redirects this loopback alias to the broker.
+    let actual = parse_url(o.servers[0])?
+    let redirected = o.clone()
+    redirected.servers = ["127.0.0.2:${actual.port}"]
+    provide { PortDial(o.connect_timeout_ms, flag, actual.host) } {
+        let c = connect_with(redirected)?
+        defer close(move c)
+        check(connected_addr(c) == o.servers[0], "custom dialer did not redirect the socket")?
+        if flag.is_some() {
+            // Go tests the requested setting. Blood exposes the transport
+            // negotiated on the socket, including fallback to ordinary TCP.
+            let .Some(fd) = c.wire.stream.socket.fd else { fail invalid("no connected descriptor") }
+            let live = query_multipath(fd)
+            if live.is_some() { check(multipath_tcp(c) == live, "incorrect multipath state")? }
+        } else { check(multipath_tcp(c) == .Some(false), "custom plain dial")? }
+        provide { CountFailedDials(dials) } {
+            check(connect_failure(o)?.kind == .Disconnected, "custom dialer did not override")?
+        }
+    }
+    provide { CountFailedDials(dials) } { let _ = connect_failure(o)? }
+}
+
+priv layer FailedProvider(calls: std.sync.Atomic<u64>): TransportProvider {
+    fn open(req: DialRequest) -> ProvidedTransport fails { Error } {
+        check(req.provider == .Custom("unavailable"), "wrong custom provider")?
+        let _ = calls.fetch_add(1, .AcqRel)
+        fail Error { kind: .Disconnected, reason: "custom dial failed" }
+    }
+}
+
+priv fn configured_dials(o: Options, dialer: TcpDialer) needs { Network } fails { Error } {
+    let direct = o.clone()
+    direct.dialer = .Some(dialer)
+    let first = connect_with(direct)?
+    defer close(move first)
+    check(tcp_dialer(first) == dialer, "configured dialer was replaced")?
+    check(requested_multipath(first).is_none(), "unexpected multipath option")?
+
+    let revised = o.clone()
+    let short = TcpDialer.new(5000, -1)?
+    revised.apply([.Some(.Dialer(short)), .Some(.Multipath(true))])?
+    let second = connect_with(revised)?
+    defer close(move second)
+    check(tcp_dialer(second) == short && tcp_dialer(second).fallback_delay_ms == -1, "fallback delay lost")?
+    check(requested_multipath(second) == .Some(true), "multipath request lost")?
+    let .Some(fd) = second.wire.stream.socket.fd else { fail invalid("missing multipath socket") }
+    let negotiated = query_multipath(fd)
+    if negotiated.is_some() { check(multipath_tcp(second) == negotiated, "negotiated protocol")? }
+
+    let plain = o.clone()
+    plain.apply([.Some(.Multipath(false))])?
+    let third = connect_with(plain)?
+    defer close(move third)
+    check(tcp_dialer(third).timeout_ms == 2000, "default dial timeout")?
+    check(requested_multipath(third) == .Some(false) && multipath_tcp(third) == .Some(false), "plain TCP")?
+}
+
+priv fn provider_precedence(o: Options, dialer: TcpDialer, calls: std.sync.Atomic<u64>) needs { Network } fails { Error } {
+    for i in 0..4 {
+        let cfg = o.clone()
+        if i < 2 {
+            if i == 0 { cfg.dialer = .Some(dialer) }
+            cfg.provider = .Some(.Custom("unavailable"))
+        } else {
+            let setter: Option<ConnectOption> = if i == 2 { .Some(.Dialer(dialer)) } else { .None }
+            cfg.apply([setter, .Some(.Provider(.Custom("unavailable")))])?
+        }
+        let failure = connect_failure(cfg)?
+        check(failure.reason == "custom dial failed" && calls.load(.Acquire) == i + 1, "custom provider precedence")?
+    }
+}
+
+priv fn check_custom_provider(o: Options, dialer: TcpDialer, calls: std.sync.Atomic<u64>) needs { Network } fails { Error } {
+    provide { FailedProvider(calls) } { provider_precedence(o, dialer, calls)? }
+}
+
+// @go test/conn.TestUseCustomDialer core
+priv fn use_custom_dialer() needs { TestHost } fails { Error } {
+    let dials = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move dials) }
+    let o = opts()?
+    let policy = TcpDialer.new(10000, -1)?
+    configured_dials(o, policy)?
+    dual_stack_routes(parse_url(o.servers[0])?.port)?
+    check_custom_provider(o, policy, dials)?
+    dials.store(0, .Release)
+    o.connect_timeout_ms = 10000
+    inspect_dialer(o, .None, dials)?
+    o.connect_timeout_ms = 5000
+    inspect_dialer(o, .Some(true), dials)?
+    check(dials.load(.Acquire) == 4, "custom dialer expected four failures")?
+    provide { Dialer.Multipath(false) } {
+        let c = open_test()?
+        defer close(move c)
+        check(multipath_tcp(c) == .Some(false) && c.options.connect_timeout_ms == 2000, "plain dialer defaults")?
+    }
+}
+
+// @go test/conn.TestDefaultOptionsDialer core
+priv fn default_dialers() needs { TestHost } fails { Error } {
+    let first = open_test()?
+    defer close(move first)
+    let second = open_test()?
+    defer close(move second)
+    check(local_port(first)? != local_port(second)?, "shared socket")?
+    check(tcp_dialer(first) != tcp_dialer(second), "shared default dialer")?
+    check(first.options.dialer.is_some() && second.options.dialer.is_some(), "missing TCP policy")?
+    first.options.connect_timeout_ms = 100
+    first.options.dialer = .Some(TcpDialer.new(100, 10)?)
+    check(second.options.connect_timeout_ms == 2000 && tcp_dialer(second).timeout_ms == 2000, "shared timeout")?
+}

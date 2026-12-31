@@ -1,0 +1,120 @@
+namespace verify
+
+priv struct Gate {
+    here: std.sync.WaitFlag,
+    proceed: std.sync.WaitFlag,
+}
+
+priv fn new_gate() -> Gate {
+    Gate { here: std.sync.WaitFlag.new(), proceed: std.sync.WaitFlag.new() }
+}
+
+priv fn close_gate(move g: Gate) {
+    let Gate { here, proceed } = g
+    std.sync.WaitFlag.close(move here)
+    std.sync.WaitFlag.close(move proceed)
+}
+
+priv fn hold(g: Gate) fails { nats.Error } {
+    g.here.notify_all()
+    expect(g.proceed.wait_timeout(2500000000), "callback was not released")?
+}
+
+priv fn callback_wait(bus: nats.SharedClient, complete: std.sync.WaitFlag)
+    needs { std.sys.Clock } fails { nats.Error } {
+    bus.barrier(1500)?
+    complete.notify_all()
+}
+
+priv fn barrier_actions(bus: nats.SharedClient, sid: u64, first: Gate, last: Gate, later: Gate)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    await_active(bus, 2, 0)?
+    expect((try bus.next_for(sid, 20)) is .Err(nats.Error { kind: .Busy, .. }), "stole callback delivery")?
+    bus.publish("left", "1")?
+    bus.publish("left", "2")?
+    bus.publish("right", "a")?
+    bus.flush()?
+    expect(first.here.wait_timeout(1000000000) && last.here.wait_timeout(1000000000), "listeners not active")?
+    expect((try bus.barrier(20)) is .Err(nats.Error { kind: .Timeout, .. }), "barrier ignored ongoing callback")?
+    await_active(bus, 0, 0)?
+    let complete = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move complete)
+    scope {
+        let pending = fork { callback_wait(bus, complete)? }
+        let outcome = try {
+            await_active(bus, 1, 0)?
+            bus.publish("left", "3")?
+            bus.flush()?
+            first.proceed.notify_all()
+            expect(later.here.wait_timeout(1000000000), "barrier held back later deliveries")?
+            expect(!complete.wait_timeout(10000000), "ignored final auto-unsubscribe callback")?
+        }
+        last.proceed.notify_all()
+        let done = std.tasks.Task.join(move pending)
+        result_ok(outcome)?
+        result_ok(done)?
+        expect(complete.is_set(), "later delivery prolonged barrier")?
+    }
+}
+
+priv fn barrier_scenario(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    bus.barrier(500)?
+    let a = bus.subscribe("left")?
+    let b = bus.subscribe("right")?
+    bus.auto_unsubscribe(b, 1)?
+    let first = new_gate()
+    defer close_gate(move first)
+    let last = new_gate()
+    defer close_gate(move last)
+    let later = new_gate()
+    defer close_gate(move later)
+    scope {
+        let left = fork {
+            let number: u64 = 0
+            bus.listen(a, 2000) { m =>
+                number += 1
+                expect(m.text()? == "$number", "wrong callback order")?
+                if number == 1 { hold(first)? }
+                if number == 3 { hold(later)?; nats.Flow.Stop } else { nats.Flow.Continue }
+            }?
+        }
+        let right = fork {
+            bus.listen(b, 2000) { m =>
+                expect(m.text()? == "a", "wrong auto-unsubscribe data")?
+                hold(last)?
+                nats.Flow.Continue
+            }?
+        }
+        let result = try barrier_actions(bus, a, first, last, later)
+        first.proceed.notify_all()
+        last.proceed.notify_all()
+        later.proceed.notify_all()
+        let one = std.tasks.Task.join(move left)
+        let two = std.tasks.Task.join(move right)
+        result_ok(result)?
+        expect(one is .Ok(3) && two is .Ok(1), "wrong callback counts")?
+    }
+    bus.barrier(500)?
+    expect(bus.snapshot()?.subscriptions == 0, "barrier left active listeners")?
+    cancelled_callback(bus)?
+}
+
+priv fn cancelled_callback(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("interrupted")?
+    scope {
+        let listener = fork {
+            bus.listen(sid, 30000) { _ =>
+                expect(false, "unexpected callback")?
+                nats.Flow.Stop
+            }?
+        }
+        let ready = try await_active(bus, 1, 0)
+        std.tasks.Task.cancel(move listener)
+        result_ok(ready)?
+    }
+    bus.barrier(500)?
+    expect(!bus.subscription_stats(sid)?.listening, "cancelled callback still owns subscription")?
+    bus.publish("interrupted", "returned")?
+    expect(bus.next_for(sid, 500)?.text()? == "returned", "receiver lost after cancellation")?
+    bus.unsubscribe(sid)?
+}

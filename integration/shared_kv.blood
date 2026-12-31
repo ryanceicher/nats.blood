@@ -1,0 +1,125 @@
+namespace verify
+
+priv fn cas_result(result: Result<u64, nats.Error>) -> u64 fails { nats.Error } {
+    match result {
+        .Ok(seq) => seq,
+        .Err(e) => {
+            if !e.is_conflict() { fail e.clone() }
+            0
+        },
+    }
+}
+
+priv fn race_revision(bucket: nats.SharedKeyValue, revision: u64)
+    -> u64 needs { std.tasks.Tasks, nats.Messaging, std.sys.Clock } fails { nats.Error } {
+    let results: Vec<u64> = []
+    scope {
+        let first = fork { bucket.update("state", "one", revision)? }
+        let second = fork { bucket.update("state", "two", revision)? }
+        let third = fork { bucket.update("state", "three", revision)? }
+        let last = fork { bucket.update("state", "four", revision)? }
+        let a = std.tasks.Task.join(move first)
+        let b = std.tasks.Task.join(move second)
+        let c = std.tasks.Task.join(move third)
+        let d = std.tasks.Task.join(move last)
+        for response in [a, b, c, d] {
+            let seq = cas_result(response)?
+            if seq != 0 { results.push(seq) }
+        }
+    }
+    expect(results.len() == 1, "expected one concurrent compare-and-set winner")?
+    expect(bucket.leader_reads().get("state")?.revision == results[0], "stale revision after CAS")?
+    results[0]
+}
+
+priv fn shared_bucket_scenario(js: nats.SharedJetStream)
+    needs { std.sys.Clock, std.tasks.Tasks, nats.Messaging } fails { nats.Error } {
+    let cfg = nats.KeyValueConfig { bucket: "kv", history: 4, storage: .Memory, allow_msg_ttl: true }
+    let kv = js.create_or_update_key_value(cfg)?
+    expect(kv.bucket() == "kv" && js.key_value_names()?.contains("kv"), "missing shared KV")?
+    let revision = kv.create("state", "start")?
+    for _ in 0..12 {
+        let previous = revision
+        revision = race_revision(kv, previous)?
+        expect(kv.get_revision("state", previous)?.revision == previous, "old revision not readable")?
+    }
+    let _ = kv.delete_with("state", nats.DeleteOptions { revision: .Some(revision) })?
+    expect((try kv.get("state")) is .Err(nats.Error { kind: .Deleted, .. }), "delete not observed")?
+    let _ = kv.create_with_ttl("state", "new", "10s")?
+    let _ = kv.put("value", "v1")?
+    let _ = kv.put_with_ttl("value", "v2", "5s")?
+    let _ = kv.purge("value")?
+    expect(kv.entry("value", 0)?.operation == .Purge, "purge not observed")?
+    expect(js.key_value("kv")?.get("state")?.text()? == "new", "shared key_value binding")?
+    let count = kv.status()?.values
+    expect(js.key_value_stores()?[0].values == count, "shared key counts")?
+    js.delete_key_value("kv")?
+    let _ = js.create_key_value(cfg)?
+    cfg.history = 6
+    expect(js.update_key_value(cfg)?.status()?.history == 6, "shared bucket update")?
+}
+
+priv fn shared_kv(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        shared_bucket_scenario(nats.SharedJetStream {})?
+    }
+    expect(bus.snapshot()?.subscriptions == 0, "KV leaked an inbox")?
+}
+
+
+priv fn watch_changes(kv: nats.SharedKeyValue)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let watch = kv.watch_filtered(["east.*", "west.>"], nats.WatchOptions { updates_only: true })?
+    defer { let _ = nats.release_shared_watcher(move watch) }
+    let .Entry(first) = watch.next(2500)? else { fail invalid("unexpected snapshot event") }
+    expect(first.key == "east.one" && first.text()? == "second", "wrong key update")?
+    let .Entry(second) = watch.next(2500)? else { fail invalid("unexpected snapshot event") }
+    expect(second.operation == .Delete && second.key == "west.two", "missing delete")?
+    watch.stop()
+    expect(watch.is_closed(), "watch still active")?
+}
+
+priv fn shared_kv_watch(js: nats.SharedJetStream, bus: nats.SharedClient)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let kv = js.create_key_value(nats.KeyValueConfig { bucket: "updates", history: 5, storage: .Memory })?
+    expect(kv.keys_filtered([])?.is_empty(), "expected empty snapshot")?
+    expect((try kv.keys()) is .Err(nats.Error { kind: .NotFound, .. }), "missing no-keys error")?
+    let first = kv.put("east.one", "first")?
+    let _ = kv.put("west.two", "other")?
+    scope {
+        let pending = fork { watch_changes(kv)? }
+        let writes = try {
+            await_active(bus, 0, 1)?
+            let _ = kv.put("north.skip", "skip")?
+            let _ = kv.put("east.one", "second")?
+            let _ = kv.delete("west.two")?
+        }
+        let events = std.tasks.Task.join(move pending)
+        result_ok(writes)?
+        result_ok(events)?
+    }
+    let history = kv.history("east.one")?
+    expect(history.len() == 2 && history[0].revision == first && history[1].text()? == "second", "shared history")?
+    let filtered = kv.keys_filtered(["east.*", "west.*"])?
+    expect(filtered.len() == 1 && filtered[0] == "east.one" && kv.keys()?.len() == 2, "shared filtered keys")?
+    let listing = kv.list_keys()?
+    let snapshot = try {
+        expect(listing.next(1000)?.is_some(), "shared key snapshot empty")?
+        listing.stop()
+        expect(listing.next(1000)?.is_none(), "shared key snapshot did not stop")?
+    }
+    expect(nats.release_shared_key_lister(move listing).is_none(), "shared key snapshot cleanup")?
+    result_ok(snapshot)?
+    expect(kv.purge_deletes(0)? == 1, "expected one deleted revision")?
+    expect(kv.entry("west.two", 0)?.operation == .Delete, "removed fresh marker")?
+    expect(kv.purge_deletes(-1)? == 1, "marker not removed")?
+    expect((try kv.entry("west.two", 0)) is .Err(nats.Error { kind: .NotFound, .. }), "left a marker")?
+    expect(kv.status()?.info.state.consumer_count == 0, "leaked a watch consumer")?
+}
+
+priv fn shared_watch_scenario(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } { shared_kv_watch(nats.SharedJetStream {}, bus)? }
+    expect(bus.snapshot()?.subscriptions == 0, "watch leaked a subscription")?
+}

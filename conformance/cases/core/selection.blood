@@ -1,0 +1,104 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv layer ChoosePeer(target: str, mode: str, calls: std.sync.Atomic<u64>): ReconnectPolicy {
+    fn choose(servers: Vec<Server>, _previous: ServerInfo, _attempt: u64, suggested: ReconnectChoice)
+        -> ReconnectChoice fails { Error } {
+        let _ = calls.fetch_add(1, .AcqRel)
+        if mode == "unknown" { return ReconnectChoice { index: servers.len() } }
+        if mode == "default" { return suggested }
+        for i in 0..servers.len() {
+            if servers[i].url == target {
+                return ReconnectChoice { index: i, delay_ms: if mode == "delay" { 500 } else { 0 } }
+            }
+        }
+        fail invalid("missing endpoint in callback")
+    }
+}
+
+priv fn exercise_choice(o: Options, mode: str, calls: std.sync.Atomic<u64>) needs { TestHost } fails { Error } {
+    let target = "nats://${o.servers[1]}"
+    provide { ChoosePeer(target, mode, calls) } {
+        with_test_driver(o) { bus =>
+            check(bus.snapshot()?.address == o.servers[0], "initial URL")?
+            let events = bus.watch_events(EventFilter {})?
+            defer release_listener(move events)
+            let end = if mode == "select" { 5u64 } else { 1u64 }
+            for i in 1..=end {
+                let start = std.sys.Clock.now()
+                if mode == "unknown" || mode == "default" { control("stop 0")? }
+                else { bus.force_reconnect(2500)? }
+                if mode == "unknown" {
+                    let e = await_kind(events, .ReconnectFailed, 2000)?
+                    check(e.cause == .Some(.Invalid) && e.detail.contains("not in pool"), "missing invalid server callback")?
+                }
+                let _ = await_kind(events, .Reconnected, 2500)?
+                if mode == "delay" {
+                    let elapsed = std.sys.Clock.now() - start
+                    check(elapsed >= 500000000 && elapsed <= 1500000000, "custom delay $elapsed ns")?
+                }
+                check(calls.load(.Acquire) == i && bus.snapshot()?.url == target, "server choice $mode, call $i")?
+            }
+        }?
+    }
+}
+
+// @go test/reconnect.TestReconnectToServerCallback two
+priv fn choose_server_callback() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.servers.push(setting("PORT_ADDR_1")?)
+    o.max_reconnect = 10
+    let modes = ["select", "delay", "unknown", "default"]
+    for i in 0..modes.len() {
+        let mode = modes[i]
+        o.reconnect_wait_ms = if mode == "delay" { 2000 } else { 50 }
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        exercise_choice(o, mode, calls)?
+        if mode == "unknown" { control("start 0")? }
+        row_ok(i)
+    }
+}
+
+// @go test/reconnect.TestSetServerPool three
+priv fn update_server_pool() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    let a = setting("PORT_ADDR_0")?
+    let b = setting("PORT_ADDR_1")?
+    let d = setting("PORT_ADDR_2")?
+    with_test_driver(o) { bus =>
+        check(bus.snapshot()?.address == a, "first URL")?
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        bus.set_server_pool([b.clone(), d.clone()])?
+        control("stop 0")?
+        let _ = await_kind(events, .Disconnected, 2000)?
+        let _ = await_kind(events, .Reconnected, 2000)?
+        let addr = bus.snapshot()?.address
+        check(addr == b || addr == d, "selected server outside new pool")?
+    }?
+    row_ok(0)
+    control("start 0")?
+    let c = connect_with(o)?
+    defer close(move c)
+    let pool = server_pool(c)
+    check(pool.len() == 1, "unexpected initial pool")?
+    let bad: Vec<str> = ["nats://localhost:4222", "invalid://bad url with spaces", "nats://localhost:4223"]
+    want_error(try set_server_pool(mut c, bad), .Invalid)?
+    check(servers(c) == [pool[0].url.clone()], "failed pool change was not atomic")?
+    row_ok(1)
+    want_error(try set_server_pool(mut c, ["ws://localhost:8080"]), .Invalid)?
+    check(servers(c) == [pool[0].url.clone()], "WS URL corrupted TCP pool")?
+    row_ok(2)
+    pool[0].url = "nats://modified:9999"
+    check(server_pool(c)[0].url == "nats://$a", "pool snapshot alias")?
+    row_ok(4)
+    set_server_pool(mut c, [a.clone(), b.clone()])?
+    control("stop 1")?
+    force_reconnect(mut c, 2000)?
+    check(server_pool(c)[1].reconnects == 1, "missing failed attempt for second server")?
+    set_server_pool(mut c, [a.clone(), b.clone(), d.clone()])?
+    let current = server_pool(c)
+    check(current[1].url == "nats://$b" && current[1].reconnects == 1, "retry count lost on pool update")?
+    row_ok(3)
+}

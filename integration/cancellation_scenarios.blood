@@ -1,0 +1,176 @@
+namespace verify
+
+priv fn await_active(bus: nats.SharedClient, calls: u64, pulls: u64) needs { std.sys.Clock } fails { nats.Error } {
+    let deadline = std.sys.Clock.now() + 1000000000
+    loop {
+        let state = bus.snapshot()?
+        if state.waiting_calls == calls && state.waiting_pulls == pulls { return }
+        if std.sys.Clock.now() >= deadline {
+            fail invalid("outstanding calls=${state.waiting_calls}, pulls=${state.waiting_pulls}")
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+// Cancel a nested scope, keeping the driver's enclosing scope alive.
+priv fn cancel_read(bus: nats.SharedClient, sid: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    scope {
+        let waiting = fork { bus.next_for(sid, 30000)? }
+        let ready = try await_active(bus, 1, 0)
+        std.tasks.Task.cancel(move waiting)
+        result_ok(ready)?
+    }
+    await_active(bus, 0, 0)?
+    scope {
+        let waiting = fork { bus.next_batch(sid, 128, 30000)? }
+        let ready = try await_active(bus, 1, 0)
+        std.tasks.Task.cancel(move waiting)
+        result_ok(ready)?
+    }
+    await_active(bus, 0, 0)?
+}
+
+priv fn cancel_request(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("never.reply")?
+    scope {
+        let request = fork { bus.request("never.reply", "hello", 30000)? }
+        let sent = try bus.next_for(sid, 1500)
+        std.tasks.Task.cancel(move request)
+        if sent is .Err(e) { fail e }
+    }
+    await_active(bus, 0, 0)?
+    bus.unsubscribe(sid)?
+    expect(bus.snapshot()?.subscriptions == 0, "cancel left a reply subscription")?
+}
+
+priv fn cancel_pull(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.tasks.Tasks, std.sys.Random, nats.Messaging } fails { nats.Error } {
+    let js = nats.SharedJetStream {}
+    let _ = js.create_stream(nats.StreamConfig { name: "CANCEL", subjects: ["cancel"], storage: .Memory })?
+    let key = js.create_consumer("CANCEL", nats.ConsumerConfig { durable_name: "waiting" })?.consumer()
+    scope {
+        let fetch = fork { bus.fetch(js.context, key, nats.FetchOptions { batch: 20, wait_ms: 30000 })? }
+        let started = try await_active(bus, 0, 1)
+        std.tasks.Task.cancel(move fetch)
+        result_ok(started)?
+    }
+    await_active(bus, 0, 0)?
+    bus.flush()?
+    expect(bus.snapshot()?.subscriptions == 0, "cancel left a pull subscription")?
+    js.delete_stream("CANCEL")?
+}
+
+priv fn shared_cancellation(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("later")?
+    for i in 0..5 {
+        cancel_read(bus, sid)?
+        bus.publish("later", "$i")?
+        expect(bus.next_for(sid, 500)?.text()? == "$i", "cancelled waiter stole a message")?
+    }
+    bus.unsubscribe(sid)?
+    cancel_request(bus)?
+    provide { nats.Messaging.Shared(bus) } { cancel_pull(bus)? }
+}
+
+
+priv fn blocked_reader(addr: str, ready: std.sync.WaitFlag, completed: std.sync.WaitFlag)
+    needs { nats.Network } fails { nats.Error } {
+    let c = nats.connect_url(addr)?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "idle")?
+    nats.flush(mut c)?
+    ready.notify_all()
+    let result = try nats.next_for(mut c, sid, 30000)
+    if result is .Err(nats.Error { kind: .Cancelled, .. }) && nats.status(c) == .Connected {
+        completed.notify_all()
+    }
+}
+
+priv fn direct_cancellation() needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    let completed = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move completed)
+    let addr = std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL
+    scope {
+        let task = fork { blocked_reader(addr, ready, completed)? }
+        let active = ready.wait_timeout(1000000000)
+        std.tasks.Task.cancel(move task)
+        expect(active, "reader never became ready")?
+    }
+    expect(completed.is_set(), "read cancellation not reported cleanly")?
+}
+
+priv fn racing_reader(bus: nats.SharedClient, sid: u64, expected: str, received: std.sync.WaitFlag)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let m = bus.next_for(sid, 1000)?
+    if m.text()? == expected { received.notify_all() }
+}
+
+// Cancellation and delivery race. Exactly one of the original reader and
+// its successor must get each message, regardless of who acquired the lock.
+priv fn shared_delivery_race(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("race")?
+    for i in 1..=100 {
+        let value = "$i"
+        let received = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move received)
+        scope {
+            let reader = fork { racing_reader(bus, sid, value, received)? }
+            let outcome = try {
+                await_active(bus, 1, 0)?
+                if i % 2 == 0 { bus.post("race", value)? }
+                else { bus.publish("race", value)? }
+            }
+            std.tasks.Task.cancel(move reader)
+            result_ok(outcome)?
+        }
+        if !received.is_set() {
+            let replay = bus.next_for(sid, 500)?
+            expect(replay.text()? == value, "wrong delivery after cancellation")?
+        }
+        let stats = bus.subscription_stats(sid)?
+        expect(stats.delivered == i && stats.queued == 0 && stats.dropped == 0, "unbalanced cancellation")?
+    }
+    bus.unsubscribe(sid)?
+    await_active(bus, 0, 0)?
+}
+
+// Alternate two subscriptions, then retire one with four outstanding
+// readers. The remaining subscription must still deliver in admission order.
+priv fn queued_readers(bus: nats.SharedClient, retired: u64, active: u64, index: u64)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    if index == 8 {
+        bus.unsubscribe(retired)?
+        await_active(bus, 4, 0)?
+        for i in 0..4 { bus.publish("survivor", "msg-$i")? }
+        return
+    }
+    let other = index % 2 == 0
+    let sid = if other { retired } else { active }
+    scope {
+        let task = fork { bus.next_for(sid, 2500)? }
+        let start = try {
+            await_active(bus, index + 1, 0)?
+            queued_readers(bus, retired, active, index + 1)?
+        }
+        let answer = std.tasks.Task.join(move task)
+        result_ok(start)?
+        if other {
+            expect(answer is .Err(nats.Error { kind: .NoSubscription, .. }), "retired reader stayed alive")?
+        } else {
+            let .Ok(m) = answer else { fail invalid("lost active reader") }
+            expect(m.text()? == "msg-${index / 2}", "shared readers changed order")?
+        }
+    }
+}
+
+priv fn shared_waiters(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let retired = bus.subscribe("retired")?
+    let active = bus.subscribe("survivor")?
+    queued_readers(bus, retired, active, 0)?
+    await_active(bus, 0, 0)?
+    bus.unsubscribe(active)?
+}

@@ -1,0 +1,279 @@
+namespace nats
+
+/// An opt-in receive hook for one exact subject. It sees a borrowed message
+/// after wire statistics, before flow control, pending queues or delivery.
+/// The reader calls it synchronously. Keep it fast and never block on the
+/// same connection. Dropping ordered data can trigger gap recovery.
+pub shareable service MessageFilter default MessageFilter.Allow {
+    fn accept(message: Message) -> bool;
+}
+
+pub layer MessageFilter.Allow: MessageFilter {
+    fn accept(_message: Message) -> bool { true }
+}
+
+// Count PINGs and PONGs rather than treating the next PONG as our barrier.
+// An earlier flush may have timed out with its reply still in flight.
+// Application flushes, drains and handovers share the same wire sequence
+// as periodic probes. Sending them says nothing about server liveness.
+priv fn queue_ping(mut c: Client) -> u64 {
+    c.tx.push_str("PING\r\n")
+    c.ping_sent += 1
+    c.ping_sent
+}
+
+priv fn send_ping(mut c: Client, deadline: u64) needs { Network } fails { Error } {
+    let start = c.tx.len()
+    let _ = queue_ping(mut c)
+    errdefer {
+        if c.tx.len() > start {
+            c.tx.truncate(start)
+            c.ping_sent -= 1
+        }
+    }
+    send_pending_before(mut c, deadline)?
+}
+
+priv fn read_active(mut c: Client, deadline: u64, mut m: Message) -> Frame needs { Network } fails { Error } {
+    // Like queued deliveries, a frame already in memory doesn't require a
+    // wait. Check the clock before every socket read, every timed call and
+    // at least every 64 deliveries even when draining a large read buffer.
+    if deadline == std.u64.MAX && c.wire.pos < c.wire.rx.len() && c.stats.in_msgs % 64 != 0 {
+        if decode_wire(mut c.wire, c.options.max_payload, mut m)? is .Some(frame) {
+            return frame
+        }
+    }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail timed_out() }
+        if now >= c.next_ping {
+            if c.options.max_pings < 0 || c.unanswered_heartbeats >= c.options.max_pings.to_u64() {
+                fail Error { kind: .StaleConnection, reason: "server missed heartbeats" }
+            }
+            send_ping(mut c, deadline)?
+            c.unanswered_heartbeats += 1
+            reset_heartbeat(mut c)
+        }
+        let until = std.num.min(deadline, c.next_ping)
+        let limit = c.options.max_payload
+        // Ack a batch with one write when the rest of the deliveries are
+        // already in userspace. Flush before waiting on the socket, including
+        // when a partial frame is left in rx, to avoid an ack-window stall.
+        if c.tx.len() != 0 {
+            if decode_wire(mut c.wire, limit, mut m)? is .Some(frame) { return frame }
+            // One socket read may leave several records in the TLS BIO.
+            // Consume those too, without requesting any more input. An
+            // incomplete TLS record must not hold back the last ACK.
+            if c.tx.len() == c.buffered_acks && c.wire.stream.tls != 0 &&
+               !c.wire.ws.active && c.wire.partial.total == 0 {
+                compact_input(mut c.wire)
+                let ready = read_tls(mut c.wire.stream, mut c.wire.rx, c.wire.read_size, until, .BufferedRead) catch {
+                    Error { kind: .Timeout, .. } if until != deadline && !c.wire.stream.socket.interruptible => continue,
+                    e => fail e,
+                }
+                if ready { continue }
+            }
+            send_pending_before(mut c, deadline)?
+        }
+        let result = try frame_before(mut c.wire, until, limit, mut m)
+        match result {
+            .Ok(frame) => return frame,
+            .Err(e) => {
+                if e.kind != .Timeout || until == deadline || c.wire.stream.socket.interruptible { fail e }
+            },
+        }
+    }
+}
+
+// Process one frame. A delivery is handed to the owning read loop, which
+// can route it to a subscription or directly to a waiting request.
+priv fn read_delivery(mut c: Client, wanted: u64, deadline: u64, mut m: Message) -> bool
+    needs { Network } fails { Error } {
+    let frame = read_active(mut c, deadline, mut m) catch {
+        e => {
+            if e.kind == .Permission && remember_denial(mut c, e) {
+                permission_check(c, wanted)?
+                return false
+            }
+            // A publish denial carries no SID or request token. Report it
+            // on the connection without failing the next unrelated read.
+            // A denied request still has its original response deadline.
+            if e.kind == .Permission && wanted != std.u64.MAX &&
+               e.reason.contains("Permissions Violation for Publish to ") {
+                record_failure(mut c, e)
+                return false
+            }
+            if e.kind != .Timeout && e.kind != .Cancelled { record_failure(mut c, e) }
+            fail e
+        },
+    }
+    match frame {
+        .Delivery => {
+            c.stats.in_msgs += 1
+            c.stats.in_bytes += queued_size(m)
+            if !c.options.filter_subject.is_empty() && m.subject == c.options.filter_subject &&
+               is_subscribed(c, m.sid) && !MessageFilter.accept(m) { return false }
+            return true
+        },
+        .Ping => server_pong(mut c.wire, deadline) catch {
+            e => { record_failure(mut c, e); fail e },
+        },
+        .Pong => {
+            if c.pong_received < c.ping_sent {
+                c.pong_received += 1
+                c.unanswered_heartbeats = 0
+                reset_heartbeat(mut c)
+            }
+            if !c.drains.is_empty() { complete_drains(mut c, false) }
+        },
+        .Info { json } => {
+            c.info = parse_info(json, c.info) catch {
+                e => { record_failure(mut c, e); fail e },
+            }
+            discover(mut c)
+        },
+        .Ok => {},
+    }
+    false
+}
+
+priv fn pump_into(mut c: Client, wanted: u64, deadline: u64, mut m: Message) -> bool
+    needs { Network } fails { Error } {
+    if !read_delivery(mut c, wanted, deadline, mut m)? { return false }
+    route(mut c, mut m, wanted)
+}
+
+// Background readers always dispatch to a queue.
+priv fn pump(mut c: Client, deadline: u64) needs { Network } fails { Error } {
+    let m = Message.empty()
+    let _ = pump_into(mut c, std.u64.MAX, deadline, mut m)?
+}
+
+priv fn flush_before(mut c: Client, deadline: u64) needs { Network } fails { Error } {
+    check_open(c)?
+    send_ping(mut c, deadline)?
+    let target = c.ping_sent
+    while c.pong_received < target {
+        pump(mut c, deadline)?
+    }
+}
+
+pub fn flush_timeout(mut c: Client, timeout_ms: u64) needs { Network } fails { Error } {
+    flush_before(mut c, deadline_ms(timeout_ms))?
+}
+
+pub fn flush(mut c: Client) needs { Network } fails { Error } {
+    let timeout = c.options.timeout_ms
+    flush_timeout(mut c, timeout)?
+}
+
+pub fn rtt_ns(mut c: Client) -> u64 needs { Network } fails { Error } {
+    let start = std.sys.Clock.now()
+    flush(mut c)?
+    std.sys.Clock.now() - start
+}
+
+priv fn next_before(mut c: Client, sid: u64, deadline: u64) -> Message needs { Network } fails { Error } {
+    let m = Message.empty()
+    receive_into(mut c, sid, deadline, mut m)?
+    m
+}
+
+priv fn receive_into(mut c: Client, sid: u64, deadline: u64, mut m: Message) needs { Network } fails { Error } {
+    errdefer { m = Message.empty() }
+    // A zero-duration read may still claim a previously queued message.
+    if c.tx.len() != 0 && c.tx.len() != c.buffered_acks &&
+       (deadline == std.u64.MAX || std.sys.Clock.now() < deadline) { send_pending_before(mut c, deadline)? }
+    receive_buffered(mut c, sid, deadline, mut m)?
+}
+
+// A rolling publish window can use replies already in memory to refill
+// several slots in one write. read_active always sends before socket wait.
+priv fn next_window_reply(mut c: Client, sid: u64, deadline: u64) -> Message needs { Network } fails { Error } {
+    let m = Message.empty()
+    receive_buffered(mut c, sid, deadline, mut m)?
+    m
+}
+
+priv fn receive_buffered(mut c: Client, sid: u64, deadline: u64, mut m: Message) needs { Network } fails { Error } {
+    if c.stats.pending_msgs > 0 && take_queued(mut c, sid) is .Some(queued) { m = queued; return }
+    if c.has_denials { permission_check(c, sid)? }
+    if !can_wait(c, sid) { fail no_subscription() }
+    loop {
+        if c.status == .Disconnected {
+            recover_read(mut c, sid, Error { kind: .Disconnected, reason: "disconnected" }, deadline)?
+            if take_queued(mut c, sid) is .Some(queued) { m = queued; return }
+            permission_check(c, sid)?
+        }
+        check_open(c)?
+        let draining = !c.drains.is_empty()
+        let delivered = pump_into(mut c, sid, deadline, mut m) catch {
+            e => {
+                recover_read(mut c, sid, e, deadline)?
+                if take_queued(mut c, sid) is .Some(queued) { m = queued; return }
+                permission_check(c, sid)?
+                continue
+            },
+        }
+        if delivered { return }
+        if draining && !can_wait(c, sid) { fail no_subscription() }
+    }
+}
+
+/// Receive into a caller-owned message. Its buffer can be reused across
+/// calls. On failure the destination is reset to Message.empty().
+pub fn next_into(mut c: Client, mut m: Message) needs { Network } fails { Error } {
+    receive_into(mut c, 0, std.u64.MAX, mut m)?
+}
+
+pub fn next_timeout_into(mut c: Client, mut m: Message, timeout_ms: u64) needs { Network } fails { Error } {
+    receive_into(mut c, 0, deadline_ms(timeout_ms), mut m)?
+}
+
+pub fn next_for_into(mut c: Client, sid: u64, mut m: Message, timeout_ms: u64) needs { Network } fails { Error } {
+    errdefer { m = Message.empty() }
+    if sid == 0 { fail no_subscription() }
+    if unreported_drop(c, sid) is .Some(e) {
+        mark_drop_reported(mut c, sid)
+        fail e
+    }
+    receive_into(mut c, sid, deadline_ms(timeout_ms), mut m)?
+    check_responder(m)?
+}
+
+/// Wait for the next delivery on any subscription, servicing heartbeats.
+pub fn next(mut c: Client) -> Message needs { Network } fails { Error } {
+    next_before(mut c, 0, std.u64.MAX)?
+}
+
+pub fn next_timeout(mut c: Client, timeout_ms: u64) -> Message needs { Network } fails { Error } {
+    next_before(mut c, 0, deadline_ms(timeout_ms))?
+}
+
+/// Select one SID without losing messages for other subscriptions.
+pub fn next_for(mut c: Client, sid: u64, timeout_ms: u64) -> Message needs { Network } fails { Error } {
+    let m = Message.empty()
+    next_for_into(mut c, sid, mut m, timeout_ms)?
+    m
+}
+
+/// Service control frames and queue messages without claiming any delivery.
+pub fn poll(mut c: Client, timeout_ms: u64) -> bool needs { Network } fails { Error } {
+    let until = deadline_ms(timeout_ms)
+    if c.status == .Disconnected {
+        recover_read(mut c, 0, Error { kind: .Disconnected, reason: "disconnected" }, until)?
+        return true
+    }
+    check_open(c)?
+    if std.sys.Clock.now() >= until { return false }
+    send_pending_before(mut c, until)?
+    let result = try pump(mut c, until)
+    match result {
+        .Err(e) => {
+            if e.kind == .Timeout { return false }
+            recover_read(mut c, 0, e, until)?
+            true
+        },
+        .Ok(_) => true,
+    }
+}

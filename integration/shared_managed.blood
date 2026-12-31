@@ -1,0 +1,103 @@
+namespace verify
+
+priv fn wrong_driver(bus: nats.SharedClient, w: nats.SharedManagedPush)
+    needs { std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let read = try w.consume(100) { _ => nats.Flow.Stop }
+        expect(read is .Err(nats.Error { kind: .Invalid, .. }), "used a worker through another driver")?
+        w.stop()
+        expect((try w.unsubscribe()) is .Err(nats.Error { kind: .Invalid, .. }), "removed a foreign lease")?
+        expect((try w.drain()) is .Err(nats.Error { kind: .Invalid, .. }), "drained a foreign lease")?
+    }
+}
+
+priv fn check_owned_worker(bus: nats.SharedClient, other: nats.SharedClient, js: nats.SharedJetStream)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, nats.PushEvents, std.sys.Clock, std.sys.Random }
+    fails { nats.Error } {
+    let cfg = nats.ConsumerConfig { filter_subject: "task.owned", durable_name: "owned" }
+    let w = js.managed_push("", cfg)?
+    defer nats.release_managed_push(move w)
+    let info = js.consumer_info(w.key())?
+    expect(info.config.max_ack_pending == 7, "managed push ignored pending or ACK limits")?
+    wrong_driver(other, w)?
+    for i in 0..3 { let _ = js.publish("task.owned", "job-$i")? }
+    let end = std.sys.Clock.now() + 1500000000
+    while bus.subscription_stats(w.sid())?.queued_data != 3 {
+        if std.sys.Clock.now() >= end { fail invalid("worker backlog never arrived") }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let n = 0u64
+    let count = w.consume(1000) { m =>
+        expect(m.text()? == "job-$n", "worker delivered out of order")?
+        n += 1
+        if n == 1 { nats.Flow.Drain } else { nats.Flow.Continue }
+    }?
+    expect(count == 3 && n == 3 && w.is_closed(), "drain skipped buffered deliveries")?
+    w.drain()?
+    w.unsubscribe()?
+    let repeated = try w.consume(100) { _ => nats.Flow.Stop }
+    expect(repeated is .Err(nats.Error { kind: .Invalid, .. }), "a closed worker ran twice")?
+    expect((try js.consumer_info(w.key())) is .Err(nats.Error { kind: .NotFound, .. }), "owned durable not retired")?
+}
+
+priv fn check_borrowed_worker(js: nats.SharedJetStream, manual: bool)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, nats.PushEvents, std.sys.Clock, std.sys.Random }
+    fails { nats.Error } {
+    let name = if manual { "manual" } else { "automatic" }
+    let subject = "task.$name"
+    let cfg = nats.ConsumerConfig { durable_name: name.clone(), filter_subject: subject.clone(), deliver_subject: "in.$name" }
+    let before = js.create_consumer("MANAGED", cfg)?
+    let options: Vec<nats.SubscriptionOption> = [.Bind(before.consumer()), .Subject(subject.clone())]
+    if manual { options.push(.ManualAck) }
+    let plan = nats.SubscriptionPlan.new(options)?
+    let w = plan.push_shared(js)?
+    defer nats.release_managed_push(move w)
+    let _ = js.publish(subject, "value")?
+    let count = w.consume(1000) { m =>
+        expect(m.text()? == "value" && !m.acknowledged(), "wrong borrowed delivery")?
+        nats.Flow.Stop
+    }?
+    expect(count == 1 && w.is_closed(), "borrowed worker did not stop")?
+    let end = std.sys.Clock.now() + 1500000000
+    loop {
+        let current = js.consumer_info(w.key())?
+        expect(current.created == before.created, "borrowed consumer replaced")?
+        if !current.push_bound && current.num_ack_pending == (if manual { 1u64 } else { 0u64 }) { break }
+        if std.sys.Clock.now() >= end { fail invalid("wrong acknowledgement or unsubscribe policy") }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    js.delete_consumer(w.key())?
+}
+
+priv fn check_worker_generation(js: nats.SharedJetStream)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, nats.PushEvents, std.sys.Random }
+    fails { nats.Error } {
+    let cfg = nats.ConsumerConfig { durable_name: "lease", filter_subject: "task.lease" }
+    let idle = js.managed_push("MANAGED", cfg)?
+    defer nats.release_managed_push(move idle)
+    idle.unsubscribe()?
+    expect(idle.is_closed() && js.consumer_names("MANAGED")?.is_empty(), "idle unsubscribe leaked its consumer")?
+    let w = js.managed_push("MANAGED", cfg)?
+    defer nats.release_managed_push(move w)
+    let key = w.key()
+    js.delete_consumer(key)?
+    cfg.deliver_subject = "in.next"
+    let replacement = js.create_consumer("MANAGED", cfg)?
+    expect((try w.unsubscribe()) is .Err(nats.Error { kind: .Conflict, .. }), "unsubscribed a replaced worker")?
+    expect(js.consumer_info(key)?.created == replacement.created && w.is_closed(), "removed a successor")?
+    js.delete_consumer(key)?
+}
+
+priv fn shared_managed(bus: nats.SharedClient, opts: nats.Options)
+    needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let _ = js.create_stream(nats.StreamConfig { name: "MANAGED", subjects: ["task.*"], storage: .Memory })?
+        nats.with_shared(opts, nats.SharedOptions {}) { other => check_owned_worker(bus, other, js)? }?
+        check_borrowed_worker(js, true)?
+        check_borrowed_worker(js, false)?
+        check_worker_generation(js)?
+        bus.flush()?
+        expect(bus.snapshot()?.subscriptions == 0 && js.consumer_names("MANAGED")?.is_empty(), "managed subscription leak")?
+    }
+}

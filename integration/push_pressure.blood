@@ -1,0 +1,95 @@
+namespace verify
+
+// Isolate push delivery from the upstream stress test's unacknowledged
+// Core producer. Run against a fresh server, outside the Go suite score.
+@derive(Copy, std.Json)
+priv struct PushTrial {
+    stored: u64,
+    delivered: u64,
+    ack_floor: u64,
+    pending: u64,
+    dropped: u64,
+    publish_ns: u64,
+    consume_ns: u64,
+    confirm_ns: u64,
+}
+
+priv fn pressure_ack(move result: nats.PublishResult) fails { nats.Error } {
+    let ticket = result.ticket
+    let ack = result.ack()?
+    expect(ack.stream == "PENDING_TEST" && ack.seq == ticket && !ack.duplicate, "publication sequence mismatch")?
+}
+
+priv fn pressure_publish(js: nats.JetStream, mut c: nats.Client, count: u64, numbered: bool = false)
+    needs { nats.Network } fails { nats.Error } {
+    let p = js.publisher(mut c)?
+    defer nats.release_publisher(mut c, move p)
+    let completed = 0u64
+    for i in 0..count {
+        let data = if numbered { "${i + 1}" } else { "ok" }
+        let _ = p.publish_wait(mut c, "js.p", data, nats.PublishOptions {}, 5000) { move result =>
+            pressure_ack(move result)?
+            completed += 1
+        }?
+    }
+    p.complete_with(mut c) { move result =>
+        pressure_ack(move result)?
+        completed += 1
+    }?
+    expect(completed == count, "missing publish receipts")?
+}
+
+priv fn pressure_consume(js: nats.JetStream, mut c: nats.Client, count: u64, buffered: bool, publish_ns: u64)
+    -> PushTrial needs { nats.Network } fails { nats.Error } {
+    let stream = js.stream_info(mut c, "PENDING_TEST")?
+    let stored = stream.state.messages
+    expect(stored == count && stream.state.first_seq == 1 && stream.state.last_seq == count, "incomplete stream")?
+    let sub = js.subscribe_push(mut c, "PENDING_TEST", nats.ConsumerConfig { filter_subject: "js.p" })?
+    defer nats.release_push(mut c, move sub)
+    let start = std.sys.Clock.now()
+    let sequence = 0u64
+    let delivered = sub.consume(mut c, 5000) { conn, m =>
+        sequence += 1
+        let meta = m.metadata_view()?
+        expect(meta.stream_seq == sequence && meta.consumer_seq == sequence && meta.num_delivered == 1 &&
+               std.bytes.eq(m.data.view_of(), "ok"), "push delivery missing, redelivered or out of order")?
+        if buffered { m.ack_buffered(mut conn)? } else { m.ack(mut conn)? }
+        if sequence == count { nats.Flow.Stop } else { nats.Flow.Continue }
+    }?
+    let end = std.sys.Clock.now()
+    expect(delivered == count, "short push delivery")?
+    expect(end - start <= 5000000000, "push delivery exceeded five seconds")?
+    nats.flush(mut c)?
+    let report = loop {
+        let info = js.consumer_info(mut c, sub.consumer)?
+        if info.num_ack_pending == 0 && info.ack_floor.consumer_seq == count &&
+           info.ack_floor.stream_seq == count && info.num_redelivered == 0 {
+            break PushTrial {
+                stored, delivered, ack_floor: info.ack_floor.consumer_seq, pending: info.num_ack_pending,
+                dropped: nats.stats(c).dropped, publish_ns, consume_ns: end - start,
+                confirm_ns: std.sys.Clock.now() - end,
+            }
+        }
+        if std.sys.Clock.now() - end >= 5000000000 { fail invalid("unconfirmed push acknowledgements") }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    report
+}
+
+priv fn push_pressure() needs { nats.Network, std.sys.Env, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let count = setting("BLOOD_PUSH_MESSAGES", "1000000", 1000000)?
+    let buffered = std.sys.Env.var("BLOOD_PUSH_ACK") == .Some("buffered")
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let js = nats.JetStream { max_pending: 256, timeout_ms: 10000 }
+    expect(js.stream_names(mut c, "")?.is_empty(), "push pressure needs an empty test server")?
+    let _ = js.create_stream(mut c, nats.StreamConfig {
+        name: "PENDING_TEST", subjects: ["js.p"], storage: .Memory,
+    })?
+    let start = std.sys.Clock.now()
+    pressure_publish(js, mut c, count)?
+    let elapsed = std.sys.Clock.now() - start
+    let report = pressure_consume(js, mut c, count, buffered, elapsed)?
+    expect(report.dropped == 0, "push client dropped data")?
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+}

@@ -1,0 +1,48 @@
+namespace nats
+
+/// Read from a source such as a pipe, file or application stream. Each
+/// call appends up to limit bytes and returns the number appended. Zero
+/// signals EOF. Short reads are packed into the same JetStream chunk.
+pub fn ObjectStore.put_from(store: ObjectStore, mut c: Client, meta: ObjectMeta,
+                            read: (mut std.bytes.Bytes, u64) -> u64 fails E)
+    -> ObjectInfo needs { Network } fails { Error, E } {
+    let writer = store.begin_upload(mut c, meta)?
+    defer release_upload(mut c, move writer)
+    let size = writer.chunk_size()
+    transfer_chunks(size, read) { bytes => writer.write(mut c, bytes)? }?
+    writer.finish(mut c)?
+}
+
+/// Write verified-length chunks directly to a sink. Treat the output as
+/// provisional until the method returns successfully. Use get_file for
+/// atomic replacement of an existing local file.
+pub fn ObjectStore.get_to(store: ObjectStore, mut c: Client, name: str, write: ([u8]) -> () fails E)
+    -> ObjectInfo needs { Network } fails { Error, E } {
+    let reader = store.open_reader(mut c, name)?
+    defer release_reader(mut c, move reader)
+    while reader.next_chunk(mut c)? is .Some(chunk) { write(chunk.view_of())? }
+    reader.info.clone()
+}
+
+priv fn transfer_chunks(size: u64, read: (mut std.bytes.Bytes, u64) -> u64 fails E,
+                        write: ([u8]) -> () fails E) fails { Error, E } {
+    let buffer = std.bytes.Bytes.with_capacity(size)
+    loop {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        let before = buffer.len()
+        let limit = size - before
+        let n = read(mut buffer, limit)?
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        if n > limit || buffer.len() != before + n {
+            fail invalid("object source must append the reported byte count within the read limit")
+        }
+        if n == 0 {
+            if before > 0 { write(buffer.view_of())? }
+            return
+        }
+        if buffer.len() == size {
+            write(buffer.view_of())?
+            buffer.clear()
+        }
+    }
+}

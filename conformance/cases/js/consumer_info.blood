@@ -1,0 +1,101 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn assert_description(info: ConsumerInfo, description: str, initial: bool) fails { Error } {
+    check(info.stream_name == "foo" && info.config.description == description, "wrong stream or description")?
+    if initial {
+        check(info.config.pause_until.is_none() && !info.paused && info.pause_remaining == 0, "unexpected pause state")?
+    }
+}
+
+priv fn consumer_description(mut c: Client, push: bool, cached: bool) needs { Network, std.sys.Stdio } fails { Error } {
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let cfg = ConsumerConfig { durable_name: "cons", description: "test consumer" }
+    let text = if cached { "test consumer" } else { "updated consumer" }
+    if push {
+        cfg.deliver_subject = "inbox"
+        let p = if cached { s.create_or_update_push_consumer(mut c, cfg)? } else { s.create_push_consumer(mut c, cfg)? }
+        if !cached { p.refresh(mut c)? }
+        assert_description(p.cached_info(), "test consumer", !cached)?
+        cfg.description = "updated consumer"
+        let _ = s.create_or_update_push_consumer(mut c, cfg)?
+        if !cached { p.refresh(mut c)? }
+        assert_description(p.cached_info(), text, false)?
+        row_ok(if cached { 1 } else { 2 })
+        if !cached {
+            let other = s.js.stream(mut c, "foo")?.push_consumer(mut c, "cons")?
+            s.delete_consumer(mut c, "cons")?
+            api_failure(try other.refresh(mut c), .NotFound, 10014)?
+            row_ok(3)
+        }
+    } else {
+        let p = s.js.bind_pull(s.create_or_update_consumer(mut c, cfg)?)?
+        if !cached { p.refresh(mut c)? }
+        assert_description(p.cached_info(), "test consumer", !cached)?
+        cfg.description = "updated consumer"
+        let _ = s.create_or_update_consumer(mut c, cfg)?
+        if !cached { p.refresh(mut c)? }
+        assert_description(p.cached_info(), text, false)?
+        row_ok(0)
+        if !cached {
+            let other = s.js.stream(mut c, "foo")?.consumer(mut c, "cons")?
+            s.delete_consumer(mut c, "cons")?
+            api_failure(try other.refresh(mut c), .NotFound, 10014)?
+            row_ok(1)
+        }
+    }
+    s.js.delete_stream(mut c, "foo")?
+}
+
+// @go jetstream/test/consumer.TestConsumerInfo js
+// @go jetstream/test/consumer.TestConsumerCachedInfo js
+priv fn js_consumer_cache() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let cached = port_id().ends_with("CachedInfo")
+    consumer_description(mut c, false, cached)?
+    consumer_description(mut c, true, cached)?
+}
+
+priv fn cache_job(job: u64, stream: SharedStream, consumer: SharedPullConsumer)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    if job == 0 {
+        let n = consumer.consume(ConsumeOptions { stop_after: 20 }, 3000) { m => m.ack_shared()?; .Continue }?
+        check(n == 20, "consume stopped at $n")?
+    } else if job <= 8 {
+        if job % 2 == 1 {
+            for _ in 0..40 { check(consumer.info()?.name == "d", "consumer info identity")? }
+        } else {
+            for _ in 0..200 { check(consumer.cached_info().name == "d", "cached name")? }
+        }
+    } else if job <= 10 {
+        for _ in 0..20 { check(stream.info()?.config.name == "foo", "stream info identity")? }
+    } else if job <= 12 {
+        for _ in 0..200 { check(stream.cached_info().config.name == "foo", "cached name")? }
+    } else {
+        for _ in 0..40 { check(stream.get_msg(1)?.text()? == "msg-0", "stream get during refresh")? }
+    }
+}
+
+priv fn parallel_caches(bus: SharedClient) needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let _ = js.create_stream(stream_spec("foo", "FOO.*"))?
+        let s = js.stream("foo")?
+        let info = s.create_or_update_consumer_shared(ConsumerConfig { durable_name: "d" })?
+        let p = s.js.bind_pull(move info)?
+        for i in 0..20 { let _ = js.publish("FOO.x", "msg-$i")? }
+        let stream = s.share()
+        defer release_shared_stream(move stream)
+        let consumer = p.share()?
+        defer release_shared_consumer(move consumer)
+        let jobs = [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        let results = std.tasks.par_map(jobs) { job => try cache_job(job, stream, consumer) }
+        for r in results { if r is .Err(e) { fail e.clone() } }
+    }
+}
+
+// @go jetstream/test/consumer.TestConsumerInfoCacheConcurrent js
+priv fn js_concurrent_cache() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => parallel_caches(bus)? }?
+}

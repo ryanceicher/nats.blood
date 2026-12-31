@@ -1,0 +1,9 @@
+namespace nats
+
+// These types are allocated for every shared request. Large, infrequent
+// management results and pull options should stay out of this path.
+test "routine driver work fits in small command and reply records" {
+    assert std.mem.size_of<Command>() <= 224
+    assert std.mem.size_of<ReplyCell>() <= 224
+    assert std.mem.size_of<Waiter>() <= 80
+}

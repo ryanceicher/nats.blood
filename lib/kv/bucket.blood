@@ -1,0 +1,189 @@
+namespace nats
+
+pub const MAX_HISTORY: u64 = 64
+
+@derive(std.Json)
+pub struct KeyValueConfig {
+    bucket: str,
+    description: str = "",
+    max_value_size: i64 = -1,
+    history: u64 = 1,
+    ttl: u64 = 0,
+    max_bytes: i64 = -1,
+    storage: Storage = .File,
+    num_replicas: u64 = 1,
+    placement: Option<Placement> = .None,
+    republish: Option<RePublish> = .None,
+    mirror: Option<StreamSource> = .None,
+    sources: Vec<StreamSource> = [],
+    compression: bool = false,
+    limit_marker_ttl: u64 = 0,
+    allow_msg_ttl: bool = false,
+    metadata: Map<str, str> = Map.new(),
+}
+
+pub struct KeyValue {
+    bucket: str,
+    priv stream: str,
+    priv read_prefix: str,
+    priv write_prefix: str,
+    priv direct: bool,
+    priv allow_ttl: bool,
+    priv js: JetStream,
+}
+
+pub struct KeyValueStatus {
+    bucket: str,
+    values: u64,
+    bytes: u64,
+    history: i64,
+    ttl: u64,
+    info: StreamInfo,
+}
+
+/// Route reads through STREAM.MSG.GET on this bucket's stream leader.
+/// The default direct read can be served by a replica or a mirror. Choose
+/// the origin bucket here when checking a write made through a mirror.
+pub fn KeyValue.leader_reads(kv: KeyValue) -> KeyValue {
+    let selected = kv.clone()
+    selected.direct = false
+    selected
+}
+
+pub fn valid_bucket(name: str) -> bool {
+    if name.is_empty() || name.len() > 251 { return false }
+    let name_bytes: [u8] = name
+    for b in name_bytes { if !name_char(b) { return false } }
+    true
+}
+
+priv fn check_bucket(name: str) fails { Error } {
+    if !valid_bucket(name) { fail invalid("expected an alphanumeric bucket name with '-' or '_'") }
+}
+
+priv fn bucket_name(stream: str, prefix: str) -> str {
+    if stream.starts_with(prefix) { stream[prefix.len()..stream.len()].clone() } else { stream.clone() }
+}
+
+priv fn kv_config(cfg: KeyValueConfig) -> StreamConfig fails { Error } {
+    check_bucket(cfg.bucket)?
+    if cfg.history > MAX_HISTORY { fail invalid("key history cannot exceed 64 revisions") }
+    let window: u64 = 120000000000
+    if cfg.ttl != 0 { window = std.num.min(window, cfg.ttl) }
+    let s = StreamConfig {
+        name: "KV_${cfg.bucket}", description: cfg.description.clone(),
+        max_msgs_per_subject: std.num.max(1u64, cfg.history).to_i64(),
+        max_age: cfg.ttl, max_bytes: if cfg.max_bytes == 0 { -1 } else { cfg.max_bytes },
+        max_msg_size: if cfg.max_value_size == 0 { -1 } else { cfg.max_value_size },
+        storage: cfg.storage, num_replicas: std.num.max(1u64, cfg.num_replicas),
+        placement: cfg.placement.clone(), republish: cfg.republish.clone(),
+        deny_delete: true, allow_rollup_hdrs: true, allow_direct: true,
+        duplicate_window: window, discard: .New,
+        compression: if cfg.compression { .S2 } else { .None },
+        allow_msg_ttl: cfg.allow_msg_ttl || cfg.limit_marker_ttl != 0,
+        subject_delete_marker_ttl: cfg.limit_marker_ttl, metadata: cfg.metadata.clone(),
+    }
+    if cfg.mirror is .Some(m) {
+        if !cfg.sources.is_empty() { fail invalid("choose either mirror or sources") }
+        let mirror = m.clone()
+        if !mirror.name.starts_with("KV_") { mirror.name = "KV_${mirror.name}" }
+        s.mirror = .Some(mirror)
+        s.mirror_direct = true
+    } else {
+        let dest = "$$KV.${cfg.bucket}.>"
+        s.subjects.push(dest.clone())
+        for source in cfg.sources {
+            let item = source.clone()
+            if item.subject_transforms.is_empty() {
+                let bucket = bucket_name(item.name, "KV_")
+                check_bucket(bucket)?
+                item.name = "KV_$bucket"
+                if item.external.is_none() || bucket != cfg.bucket {
+                    item.subject_transforms.push(SubjectTransform { src: "$$KV.$bucket.>", dest: dest.clone() })
+                }
+            }
+            s.sources.push(move item)
+        }
+    }
+    s
+}
+
+priv fn open_bucket(js: JetStream, info: StreamInfo) -> KeyValue fails { Error } {
+    if info.config.max_msgs_per_subject < 1 { fail invalid("stream is not a key value bucket") }
+    let bucket = bucket_name(info.config.name, "KV_")
+    let read_prefix = "$$KV.$bucket."
+    let write_prefix = read_prefix.clone()
+    let use_prefix = js.prefix != r"$JS.API"
+    if info.config.mirror is .Some(mirror) {
+        let origin = bucket_name(mirror.name, "KV_")
+        read_prefix = "$$KV.$origin."
+        write_prefix = read_prefix.clone()
+        if mirror.external is .Some(ext) && !ext.api.is_empty() {
+            use_prefix = false
+            write_prefix = "${ext.api}.$write_prefix"
+        }
+    }
+    if use_prefix { write_prefix = "${js.prefix}.$write_prefix" }
+    KeyValue {
+        bucket, stream: info.config.name.clone(), read_prefix, write_prefix,
+        direct: info.config.allow_direct, allow_ttl: info.config.allow_msg_ttl, js: js.clone(),
+    }
+}
+
+pub fn JetStream.key_value(js: JetStream, mut c: Client, bucket: str) -> KeyValue
+    needs { Network } fails { Error } {
+    check_bucket(bucket)?
+    open_bucket(js, js.stream_info(mut c, "KV_$bucket")?)?
+}
+
+pub fn JetStream.create_key_value(js: JetStream, mut c: Client, cfg: KeyValueConfig) -> KeyValue
+    needs { Network } fails { Error } {
+    open_bucket(js, js.create_stream(mut c, kv_config(cfg)?)?)?
+}
+
+pub fn JetStream.update_key_value(js: JetStream, mut c: Client, cfg: KeyValueConfig) -> KeyValue
+    needs { Network } fails { Error } {
+    open_bucket(js, js.update_stream(mut c, kv_config(cfg)?)?)?
+}
+
+pub fn JetStream.create_or_update_key_value(js: JetStream, mut c: Client, cfg: KeyValueConfig) -> KeyValue
+    needs { Network } fails { Error } {
+    open_bucket(js, js.create_or_update_stream(mut c, kv_config(cfg)?)?)?
+}
+
+pub fn JetStream.delete_key_value(js: JetStream, mut c: Client, bucket: str)
+    needs { Network } fails { Error } {
+    check_bucket(bucket)?
+    js.delete_stream(mut c, "KV_$bucket")?
+}
+
+priv fn bucket_status(move info: StreamInfo) -> KeyValueStatus {
+    KeyValueStatus {
+        bucket: bucket_name(info.config.name, "KV_"),
+        values: info.state.messages, bytes: info.state.bytes,
+        history: info.config.max_msgs_per_subject, ttl: info.config.max_age, info,
+    }
+}
+
+pub fn KeyValue.status(kv: KeyValue, mut c: Client) -> KeyValueStatus needs { Network } fails { Error } {
+    bucket_status(kv.js.stream_info(mut c, kv.stream)?)
+}
+
+pub fn JetStream.iter_key_value_names(js: JetStream) -> BucketNames fails { Error } {
+    BucketNames { pages: js.iter_stream_names(r"$KV.*.>")?, prefix: "KV_" }
+}
+
+pub fn JetStream.iter_key_value_stores(js: JetStream) -> Stores<KeyValueStatus> fails { Error } {
+    Stores<KeyValueStatus> { pages: js.iter_streams(r"$KV.*.>")?, prefix: "KV_" }
+}
+
+pub fn JetStream.key_value_names(js: JetStream, mut c: Client) -> Vec<str> needs { Network } fails { Error } {
+    let names = js.iter_key_value_names()?
+    names.collect(mut c)?
+}
+
+pub fn JetStream.key_value_stores(js: JetStream, mut c: Client) -> Vec<KeyValueStatus>
+    needs { Network } fails { Error } {
+    let stores = js.iter_key_value_stores()?
+    stores.collect(mut c)?
+}

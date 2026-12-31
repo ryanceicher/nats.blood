@@ -1,0 +1,65 @@
+namespace nats
+
+/// Hooks run in the task serving this instance, outside the shared driver.
+/// stats_data may supply fresh data for a STATS query or keep the value
+/// provided by set_stats_data. stopped runs once even on deferred release.
+pub shareable service ServiceHooks default ServiceHooks.Disabled {
+    fn stats_data(service: MicroService, endpoint: EndpointStats) -> Option<std.json.Value>;
+    fn failed(service: MicroService, subject: str, error: Error);
+    fn stopped(service: MicroService);
+}
+
+pub layer ServiceHooks.Disabled: ServiceHooks {
+    fn stats_data(_service: MicroService, _endpoint: EndpointStats) -> Option<std.json.Value> { .None }
+    fn failed(_service: MicroService, _subject: str, _error: Error) {}
+    fn stopped(_service: MicroService) {}
+}
+
+/// Snapshot with optional dynamic endpoint data. stats() alone is pure.
+pub fn MicroService.live_stats(s: MicroService) -> ServiceStats needs { ServiceHooks } {
+    let stats = s.stats()
+    for endpoint in mut stats.endpoints {
+        if ServiceHooks.stats_data(s, endpoint) is .Some(value) { endpoint.data = value.encode() }
+    }
+    stats
+}
+
+priv fn service_finished(mut s: MicroService) needs { ServiceHooks } {
+    if s.stopped { return }
+    s.stopped = true
+    if s.registered { ServiceHooks.stopped(s) }
+}
+
+priv fn service_delivery_error(mut s: MicroService, e: Error) needs { ServiceHooks } {
+    if e.kind == .Timeout || e.kind == .Cancelled || e.kind == .NoSubscription { return }
+    let subject = ""
+    if e.sid != 0 && (try find_route(s, e.sid)) is .Ok(i) {
+        let route = s.routes[i]
+        if route.control.is_none() {
+            let index = route.index
+            s.counters[index].num_errors += 1
+            subject = s.endpoints[index].subject.clone()
+            s.counters[index].last_error = service_error_text(subject, e)
+        }
+    }
+    ServiceHooks.failed(s, subject, e)
+}
+
+priv fn handle_request(mut s: MicroService, req: ServiceRequest)
+    -> Option<ServiceReply> needs { std.sys.Clock, EndpointHandler, ServiceHooks } fails { Error } {
+    let reply = EndpointHandler.handle(req) catch {
+        e => {
+            count_service(mut s, req.index, req.started, e.reason)
+            ServiceHooks.failed(s, req.message.subject, e)
+            fail e
+        },
+    }
+    // The automatic server keeps processing after a one-way message.
+    // An explicit respond() still returns the error to its caller.
+    if !reply.silent && req.message.reply.is_empty() {
+        let failure = missing_service_reply()
+        count_service(mut s, req.index, req.started, failure.reason)
+        return .None
+    }
+    .Some(reply)
+}

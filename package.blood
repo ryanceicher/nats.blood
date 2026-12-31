@@ -1,0 +1,7 @@
+Package {
+    name: "natscli"
+    version: "0.2.0"
+    entry: "natscli.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "nats", allow_ffi: true }]
+}

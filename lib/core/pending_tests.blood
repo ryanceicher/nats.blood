@@ -1,0 +1,80 @@
+namespace nats
+
+priv fn queue_delivery(mut sub: Subscription, mut stats: Stats, move m: Message, memory_limit: u64 = 0) -> bool {
+    let result = try_queue(mut sub, mut stats, mut m, memory_limit)
+    if result is .Full { memory } { return record_drop(mut sub, mut stats, memory) }
+    false
+}
+
+priv fn pending_fixture() -> Subscription {
+    Subscription {
+        subject: "events", queue: "", stats: SubscriptionStats {}, pending: std.VecDeque.new(),
+    }
+}
+
+test "drained delivery queues shed large backing buffers without losing order" {
+    let sub = pending_fixture()
+    let stats = Stats {}
+    for i in 0..8192 {
+        stats.in_msgs = i + 1
+        assert !queue_delivery(mut sub, mut stats, Message.new("events", "x"))
+    }
+    assert sub.pending.capacity() >= 8192
+    // Leave a partial page in the queue and add more deliveries to the other end.
+    for i in 0..8180 {
+        let .Some(p) = sub.pending.front() else { fail invalid("missing queued message") }
+        assert p.order == i + 1
+        assert take_pending(mut sub, mut stats).is_some()
+    }
+    assert sub.pending.capacity() < 1024
+    for i in 0..300 {
+        stats.in_msgs += 1
+        assert !queue_delivery(mut sub, mut stats, Message.new("events", "y"))
+    }
+    for i in 8180..8492 {
+        let .Some(p) = sub.pending.front() else { fail invalid("lost queued message") }
+        assert p.order == i + 1
+        let .Some(m) = take_pending(mut sub, mut stats) else { fail invalid("lost delivery") }
+        assert m.text()? == (if i < 8192 { "x" } else { "y" })
+    }
+    assert sub.pending.is_empty() && sub.pending.capacity() <= 64
+    assert stats.pending_bytes == 0 && stats.pending_msgs == 0 && stats.dropped == 0
+}
+
+test "pending memory accounts for empty bodies and reserved header and data capacity" {
+    let stats = Stats {}
+    let a = pending_fixture()
+    let b = pending_fixture()
+    let m = Message.new("events", "")
+    let slot = delivery_charge(m)
+    assert slot >= std.mem.size_of<Pending>() + m.subject.len()
+    assert !queue_delivery(mut a, mut stats, move m, slot)
+    assert stats.pending_memory == slot && stats.pending_bytes == 0
+    assert queue_delivery(mut b, mut stats, Message.new("events", ""), slot)
+    assert b.stats.dropped == 1 && stats.memory_drops == 1 && stats.pending_msgs == 1
+    assert take_pending(mut a, mut stats).is_some()
+    assert stats.pending_memory == 0 && a.stats.pending_memory == 0
+    let larger = Message.new("events", "")
+    larger.data.resize(4096, 0)
+    larger.data.clear()
+    larger.headers.add("Key", "v")?
+    larger.headers.remove("Key")
+    let grown = delivery_charge(larger)
+    assert grown >= slot + 4096 + std.mem.size_of<Header>()
+    assert queue_delivery(mut a, mut stats, move larger, grown - 1)
+    assert stats.memory_drops == 2 && stats.peak_pending_memory == slot
+    // A zero budget explicitly disables the aggregate check.
+    assert !queue_delivery(mut a, mut stats, Message.new("events", "abc"), 0)
+    assert stats.pending_memory > slot && stats.peak_pending_memory == stats.pending_memory
+    release_pending(mut stats, a.stats)
+    assert stats.pending_memory == 0 && stats.pending_bytes == 0 && stats.pending_msgs == 0
+}
+
+test "per-subscription limits retain their own error and drop accounting" {
+    let stats = Stats {}
+    let sub = pending_fixture()
+    sub.stats.limits.bytes = 1
+    assert queue_delivery(mut sub, mut stats, Message.new("events", "too long"), 4)
+    assert !sub.memory_limited && stats.memory_drops == 0 && stats.dropped == 1
+    assert stats.pending_memory == 0 && stats.peak_pending_memory == 0
+}

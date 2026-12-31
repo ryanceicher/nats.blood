@@ -1,0 +1,110 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn hundred_ordered(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    for _ in 0..100 { let _ = js.publish(mut c, "FOO.A", "msg")? }
+}
+
+priv fn ordered_limit(mut c: Client, s: Stream, callbacks: bool, reset: bool) needs { Network } fails { Error } {
+    if !callbacks { hundred_ordered(mut c, s.js)? }
+    let limit = if reset { 150u64 } else { 50u64 }
+    let p = {
+        let p = s.ordered_consumer(mut c, OrderedConfig {})?
+        errdefer release_ordered(mut c, move p)
+        if callbacks { hundred_ordered(mut c, s.js)? }
+        move p
+    }
+    let key = p.key()
+    let cfg = ConsumeOptions { fetch: FetchOptions { batch: 40 }, stop_after: limit }
+    let feed = p.into_messages(mut c, cfg)?
+    defer release_messages(mut c, move feed)
+    let count = 0u64
+    if callbacks {
+        let n = feed.consume(mut c, 5000) { conn, m =>
+            count += 1
+            m.ack(mut conn)?
+            if count == 100 {
+                s.js.delete_consumer(mut conn, key)?
+                hundred_ordered(mut conn, s.js)?
+            }
+            .Continue
+        }?
+        check(count == n, "callback count")?
+        wait_ms(10)?
+    } else {
+        for i in 0..limit {
+            if i == 100 {
+                s.js.delete_consumer(mut c, key)?
+                hundred_ordered(mut c, s.js)?
+            }
+            let msg = next_delivery(mut c, mut feed, 5000)?
+            msg.ack(mut c)?
+            count += 1
+        }
+        check(feed.next(mut c, 5000)?.is_none(), "expected closed at auto unsubscribe limit")?
+    }
+    check(feed.is_closed(c) && count == limit, "closed after $count of $limit")?
+    let info = s.js.consumer_info(mut c, feed.consumer)?
+    check(info.num_pending == 50 && info.num_ack_pending == 0 && info.num_waiting == 0,
+          "pending ${info.num_pending}, unacked ${info.num_ack_pending}, waiting ${info.num_waiting}")?
+}
+
+priv fn ordered_gap(mut c: Client, s: Stream, callbacks: bool) needs { Network } fails { Error } {
+    let p = {
+        let p = s.ordered_consumer(mut c, OrderedConfig {})?
+        errdefer release_ordered(mut c, move p)
+        if callbacks {
+            for _ in 0..20 { let _ = s.js.publish(mut c, "FOO.A", "msg")? }
+        } else { push_five(mut c, s.js)? }
+        // Advance only the server consumer and force the client to see a gap.
+        let first = s.js.next_msg(mut c, p.key(), 5000)?
+        check(first.metadata()?.stream_seq == 1, "expected first message")?
+        move p
+    }
+    let name = p.key().name
+    let feed = p.into_messages(mut c, ConsumeOptions { stop_after: if callbacks { 10 } else { 100 } })?
+    defer release_messages(mut c, move feed)
+    if callbacks {
+        let n = feed.consume(mut c, 5000) { _conn, _msg => .Continue }?
+        check(feed.is_closed(c) && n == 10, "delivered $n of 10 after gap")?
+    } else {
+        for i in 1..=5 {
+            let msg = next_delivery(mut c, mut feed, 5000)?
+            check(msg.metadata()?.stream_seq == i, "sequence after reset")?
+        }
+        check(feed.consumer.name != name, "consumer did not reset")?
+        let end = deadline_ms(5000)
+        feed.stop(mut c)
+        check(std.sys.Clock.now() < end && feed.is_closed(c), "stop after sequence mismatch")?
+    }
+}
+
+priv fn ordered_stop_twice(mut c: Client, s: Stream) needs { Network } fails { Error } {
+    let p = s.ordered_consumer(mut c, OrderedConfig {})?
+    let feed = p.into_messages(mut c, ConsumeOptions { stop_after: 3 })?
+    defer release_messages(mut c, move feed)
+    push_five(mut c, s.js)?
+    let n = feed.consume(mut c, 5000) { _conn, _msg => .Continue }?
+    check(feed.is_closed(c), "not closed after automatic stop")?
+    feed.stop(mut c)
+    feed.drain(mut c)?
+    check(n == 3, "got $n of 3")?
+}
+
+priv fn ordered_after_fetch(mut c: Client, s: Stream) needs { Network } fails { Error } {
+    let p = {
+        let p = s.ordered_consumer(mut c, OrderedConfig {})?
+        errdefer release_ordered(mut c, move p)
+        push_five(mut c, s.js)?
+        ordered_five(mut c, mut p, "fetch", false)?
+        move p
+    }
+    let result = try p.into_messages(mut c, ConsumeOptions {})
+    match move result {
+        .Err(e) => check(e.kind == .Invalid || e.kind == .Conflict, "expected usage error, got ${e.kind}")?,
+        .Ok(feed) => {
+            release_messages(mut c, move feed)
+            fail invalid("ordered consumer accepted conversion to continuous consumption after fetch")
+        },
+    }
+}

@@ -1,0 +1,142 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn numbered_stream(mut c: Client, direct: bool, start: u64, count: u64) -> Stream needs { Network } fails { Error } {
+    let key = if direct { "BAR" } else { "FOO" }
+    let cfg = StreamConfig {
+        name: if direct { "bar" } else { "foo" }, subjects: ["$key.*"], description: "desc", allow_direct: direct,
+    }
+    let js = JetStream {}
+    let s = js.bind_stream(js.create_stream(mut c, cfg)?)?
+    for i in start..(start + count) {
+        let _ = js.publish(mut c, "$key.A", "msg $i on subject A")?
+        let _ = js.publish(mut c, "$key.B", "msg $i on subject B")?
+    }
+    s
+}
+
+priv fn check_stream_details(info: StreamInfo, filter: str, deleted: bool) fails { Error } {
+    check(info.config.description == "desc", "description")?
+    let state = info.state
+    if deleted {
+        check(state.num_deleted == 2 && state.deleted.len() == 2 &&
+              state.deleted[0] == 3 && state.deleted[1] == 5, "wrong deleted details")?
+    }
+    if !filter.is_empty() {
+        let .Some(a) = state.subjects.get_view("FOO.A") else { fail invalid("missing A") }
+        check(a == 8, "A count")?
+        if filter == "FOO.*" {
+            let .Some(b) = state.subjects.get_view("FOO.B") else { fail invalid("missing B") }
+            check(state.subjects.len() == 2 && b == 10, "wildcard count")?
+        } else { check(state.subjects.len() == 1, "wrong subject count")? }
+    }
+}
+
+// @go jetstream/test/stream.TestStreamInfo js-control
+priv fn js_stream_details() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = numbered_stream(mut c, false, 0, 10)?
+    s.delete_msg(mut c, 3)?
+    s.delete_msg(mut c, 5)?
+    let filters = ["", "", "", "FOO.A", "FOO.*", "FOO.A"]
+    for i in 0..filters.len() {
+        if i != 1 { s.js.timeout_ms = 5000 }
+        let deleted = i == 2 || i == 5
+        if i <= 1 { s.refresh(mut c)? } else { s.refresh_details(mut c, filters[i], deleted)? }
+        check_stream_details(s.cached_info(), filters[i], deleted)?
+        row_ok(i)
+        s.js = JetStream {}
+    }
+    js_timeout() { short => try short.stream_info(mut c, "foo") }?
+    row_ok(6)
+}
+
+// @go jetstream/test/stream.TestSubjectsFilterPaging js
+priv fn js_subject_filter_pages() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let p = s.js.publisher(mut c)?
+    defer release_publisher(mut c, move p)
+    for i in 0..110000 {
+        let _ = p.publish_wait(mut c, "FOO.$i", "", PublishOptions {}, 5000) { move r =>
+            let _ = r.ack()?
+        }?
+    }
+    let until = deadline_ms(5000)
+    p.complete_with(mut c) { move r => let _ = r.ack()? }?
+    check(std.sys.Clock.now() <= until, "publishes did not complete in 5s")?
+    let found = s.info(mut c, "FOO.*", false)?.state.subjects.len()
+    check(found == 110000, "only $found subjects after paging")?
+    check(s.cached_info().state.messages == 110000, "summary cache did not refresh")?
+    check(s.cached_info().state.subjects.is_empty(), "cached info retained the 110000-subject histogram")?
+}
+
+// @go jetstream/test/stream.TestStreamCachedInfo js
+priv fn js_stream_cached_details() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = numbered_stream(mut c, false, 0, 0)?
+    check(s.cached_info().config.name == "foo" && s.cached_info().config.description == "desc", "create cache")?
+    let cfg = stream_spec("foo", "FOO.*")
+    cfg.description = "updated desc"
+    let _ = s.js.update_stream(mut c, cfg)?
+    check(s.cached_info().config.name == "foo" && s.cached_info().config.description == "desc", "cache mutated")?
+}
+
+priv fn inspect_sources(info: StreamInfo) fails { Error } {
+    check(info.sources.len() == 2, "source count")?
+    let missing = false
+    let external = false
+    for source in info.sources {
+        if source.name == "missing" {
+            check(source.external.is_none() && source.error != "null" && !source.error.is_empty(),
+                  "expected source error for missing")?
+            missing = true
+        } else if source.name == "ext" {
+            let .Some(ext) = source.external else { fail invalid("external missing") }
+            check(ext.api == r"$JS.ext.API", "external prefix")?
+            external = true
+        }
+    }
+    check(missing && external, "expected missing and ext")?
+}
+
+// @go jetstream/test/stream.TestStreamInfoSourceExternalAndError js
+priv fn js_stream_external_error() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = js.create_stream(mut c, StreamConfig {
+        name: "agg", sources: [StreamSource { name: "missing" }, StreamSource.from_domain("ext", "ext")?],
+    })?
+    let until = deadline_ms(5000)
+    loop {
+        let result = try inspect_sources(js.stream_info(mut c, "agg")?)
+        if result.is_ok() { return }
+        if std.sys.Clock.now() >= until { joined(move result)?; return }
+        wait_ms(50)?
+    }
+}
+
+// @go test/js.TestJetStreamStreamInfoAlternates js-cluster
+// @go jetstream/test/stream.TestStreamInfoAlternates js-cluster
+priv fn js_stream_alternates() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    await_cluster_api(mut c)?
+    let s = test_stream(mut c, "foo", "foo")?
+    s.refresh(mut c)?
+    check(s.cached_info().alternates.is_empty(), "unexpected alternate before creating mirror")?
+    let _ = s.js.create_stream(mut c, StreamConfig {
+        name: "foo_mirror", mirror: .Some(StreamSource { name: "foo" }),
+    })?
+    s.refresh(mut c)?
+    let names: Vec<str> = []
+    for alt in s.cached_info().alternates {
+        check(!alt.cluster.is_empty(), "missing cluster on alternate")?
+        names.push(alt.name.clone())
+    }
+    exact_members(names, ["foo", "foo_mirror"])?
+}

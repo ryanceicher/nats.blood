@@ -1,0 +1,162 @@
+namespace nats
+
+priv struct PublicationTarget {
+    id: u64,
+    bytes: u64,
+    port: ReplyPort,
+    wire_id: u64 = 0,
+}
+
+priv struct QueuedPublication {
+    message: Message,
+    retry: PublishRetry,
+    target: PublicationTarget,
+}
+
+priv struct PublishGauge {
+    seq: u64 = 0,
+    count: u64 = 0,
+    bytes: u64 = 0,
+    failure: Option<Error> = .None,
+    space: std.sync.Shared<std.sync.WaitFlag>,
+    waiting: bool = false,
+}
+
+/// A bounded, multi-producer asynchronous publisher. Fork run once, use
+/// publish from any task, then close, join, and release_publish_queue.
+/// Pending and byte limits include both queued and in-flight publications.
+pub struct PublishQueue {
+    priv context: JetStream,
+    priv commands: std.sync.Channel<QueuedPublication>,
+    priv state: std.sync.Mutex<PublishGauge>,
+    priv started: std.sync.Atomic<bool>,
+    priv abort: std.sync.WaitFlag,
+    priv done: std.sync.WaitFlag,
+    priv watch: Option<PublishConnection>,
+}
+
+priv fn validate_queue(js: JetStream) fails { Error } {
+    validate_window(js)?
+    if js.max_pending > 65536 || js.max_retry_bytes == 0 {
+        fail invalid("use at most 65536 pending publishes and a positive byte limit for a publish queue")
+    }
+}
+
+priv fn new_publish_queue(js: JetStream, move watch: Option<PublishConnection>) -> PublishQueue {
+    PublishQueue {
+        watch, context: js.clone(),
+        commands: std.sync.Channel.new<QueuedPublication>(js.max_pending),
+        state: std.sync.Mutex.new(PublishGauge { space: std.sync.Shared.new(std.sync.WaitFlag.new()) }),
+        started: std.sync.Atomic.new<bool>(false),
+        abort: std.sync.WaitFlag.new(),
+        done: std.sync.WaitFlag.new(),
+    }
+}
+
+pub fn JetStream.publish_queue(js: JetStream) -> PublishQueue fails { Error } {
+    validate_queue(js)?
+    new_publish_queue(js, .None)
+}
+
+pub fn SharedJetStream.publish_queue(js: SharedJetStream) -> PublishQueue fails { Error } {
+    js.context.publish_queue()?
+}
+
+pub fn PublishQueue.pending(q: PublishQueue) -> u64 { q.state.with { mut g => g.count } }
+pub fn PublishQueue.pending_bytes(q: PublishQueue) -> u64 { q.state.with { mut g => g.bytes } }
+pub fn PublishQueue.is_closed(q: PublishQueue) -> bool { q.commands.is_closed() }
+pub fn PublishQueue.finished(q: PublishQueue) -> bool { q.done.is_set() }
+pub fn PublishQueue.failure(q: PublishQueue) -> Option<Error> { q.state.with { mut g => g.failure.clone() } }
+
+priv fn reserve_publication(q: PublishQueue, bytes: u64) -> u64 fails { Error } {
+    let id = q.state.with { mut gauge => reserve_slot(mut gauge, q.context, bytes) }
+    if id == 0 { fail Error { kind: .SlowConsumer, reason: "publish queue full" } }
+    id
+}
+
+priv fn release_publication(q: PublishQueue, bytes: u64) {
+    q.state.with { mut gauge =>
+        gauge.count -= 1
+        gauge.bytes -= bytes
+        signal_space(mut gauge)
+    }
+}
+
+priv fn reject_publication(move entry: QueuedPublication) {
+    let QueuedPublication { target, .. } = entry
+    let PublicationTarget { port, .. } = target
+    release_port(move port)
+}
+
+pub fn PublishQueue.publish_msg(q: PublishQueue, move message: Message) -> PubAckFuture fails { Error } {
+    enqueue_publication(q, move message, default_retry(q.context))?
+}
+
+priv fn enqueue_publication(q: PublishQueue, move message: Message, retry: PublishRetry)
+    -> PubAckFuture fails { Error } {
+    let bytes = queue_charge(q, mut message)?
+    let id = reserve_publication(q, bytes)?
+    submit_publication(q, move message, retry, bytes, id)?
+}
+
+priv fn queue_charge(q: PublishQueue, mut message: Message) -> u64 fails { Error } {
+    if q.is_closed() { fail Error { kind: .Closed, reason: "publish queue closed" } }
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    if !message.reply.is_empty() { fail invalid("JetStream publish owns the reply subject") }
+    message.header_bytes = validate_batch_entry(message)?.to_u32()
+    let size = queued_size(message)
+    if size > MAX_DATA { fail Error { kind: .MaxPayload, reason: "publication exceeds payload limit" } }
+    std.num.max(message_charge(message), message.subject.len() + size)
+}
+
+priv fn submit_publication(q: PublishQueue, move message: Message, retry: PublishRetry, bytes: u64, id: u64)
+    -> PubAckFuture fails { Error } {
+    errdefer release_publication(q, bytes)
+    let port = new_port()
+    errdefer release_port(move port)
+    let target = PublicationTarget { id, bytes, port: ReplyPort { cell: port.cell.share() } }
+    let sent = q.commands.try_send(QueuedPublication { message, retry, target })
+    match move sent {
+        .Ok(_) => PubAckFuture { ticket: id, port },
+        .Err(.Full { item }) => { reject_publication(move item); fail busy() },
+        .Err(.Closed { item }) => {
+            reject_publication(move item)
+            fail Error { kind: .Closed, reason: "publish queue closed" }
+        },
+    }
+}
+
+pub fn PublishQueue.publish(q: PublishQueue, subject: str, data: [u8]) -> PubAckFuture fails { Error } {
+    q.publish_msg(Message.new(subject, data))?
+}
+
+pub fn PublishQueue.publish_with(q: PublishQueue, subject: str, data: [u8], options: PublishOptions)
+    -> PubAckFuture fails { Error } {
+    let msg = Message.new(subject, data)
+    msg.headers = publication_headers(options)?
+    enqueue_publication(q, move msg, publication_retry(q.context, options)?)?
+}
+
+/// Stop admitting work and finish every accepted publication.
+pub fn PublishQueue.close(q: PublishQueue) {
+    q.commands.close()
+    q.state.with { mut gauge => signal_space(mut gauge) }
+}
+
+/// Stop admitting work and abandon unresolved waits. The server may
+/// already have received a publication when its future reports Cancelled.
+pub fn PublishQueue.stop(q: PublishQueue) {
+    q.abort.notify_all()
+    detach_publish_watch(q)
+    q.close()
+}
+
+pub fn PublishQueue.drain(q: PublishQueue, timeout_ms: u64) fails { Error } {
+    q.close()
+    let ns = std.num.min(timeout_ms, std.u64.MAX / 1000000) * 1000000
+    if !q.done.wait_cancel(.Some(ns)) {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        fail timed_out()
+    }
+    if q.failure() is .Some(e) { fail e }
+}

@@ -1,0 +1,85 @@
+namespace nats
+
+// The broker distributes equal-priority requests round-robin, including
+// overlapping requests from the same reader. Reuse one delivery SID for
+// a continuous prioritized feed. Charge both wire and queued data against
+// the same window. Only a successful handoff to the caller returns credit.
+priv struct PriorityCredit {
+    options: FetchOptions,
+    subject: str,
+    reply: str,
+    // Almost every refill requests exactly step items. Cache its
+    // encoded body so the driver need not build JSON under the wait lock.
+    step: u64,
+    refill: str,
+    available: u64,
+    delivered: u64 = 0,
+    limit: u64,
+    failure: Option<Error> = .None,
+}
+
+priv fn enable_priority_credit(mut c: Client, mut pull: RemotePull, request: PullCommand, limit: u64) {
+    let sid = pull.inbox.sid
+    let .Ok(i) = try c.consumer_routes.index_of(sid) else { return }
+    let .Some(sub) = c.subs.get_view(sid) else { return }
+    let key = request.key
+    let .Ok(subject) = try js_subject(request.js, "CONSUMER.MSG.NEXT.${key.stream}.${key.name}") else { return }
+    let options = request.options.clone()
+    options.heartbeat_ms = .Some(pull.progress.heartbeat_ms)
+    let size = options.batch
+    let step = std.num.max(1u64, size / 3)
+    let refill = fetch_batch_wire(options, pull.progress.heartbeat_ms, step)
+    let credit = PriorityCredit { options, subject, reply: sub.subject.clone(), limit, step, refill, available: size }
+    let routes = c.consumer_routes.values_view_mut()
+    routes[i].credit = .Some(std.Box.new(move credit))
+    pull.rolling_ms = request.options.wait_ms
+    pull.progress.batch = if limit == 0 { std.u64.MAX } else { limit }
+}
+
+// A timeout releases only the unfilled part of its own request. The
+// server's other requests on this SID may still be delivering messages.
+priv fn consume_credit(mut credit: PriorityCredit, m: Message) -> u64 fails { Error } {
+    let returned = if is_delivery_data(m) {
+        credit.delivered += 1
+        1u64
+    } else {
+        if delivery_kind(m)? != .End { return 0 }
+        number(m.headers.get("Nats-Pending-Messages"))?
+    }
+    if returned > credit.available { fail invalid("priority pull exceeded its allowance") }
+    credit.available -= returned
+    let max = credit.options.batch
+    let missing = max - credit.available
+    if missing < credit.step { return 0 }
+    if credit.limit == 0 { return missing }
+    let reserved = credit.delivered + credit.available
+    std.num.min(missing, credit.limit - std.num.min(credit.limit, reserved))
+}
+
+priv fn replenish(mut credit: PriorityCredit, mut c: Client, m: Message) fails { Error } {
+    let grant = consume_credit(mut credit, m)?
+    if grant == 0 { return }
+    if grant == credit.step {
+        enqueue_publish(mut c, credit.subject, credit.reply, credit.refill)?
+    } else {
+        let body = fetch_batch_wire(credit.options, credit.options.heartbeat_ms ?? 0, grant)
+        enqueue_publish(mut c, credit.subject, credit.reply, body)?
+    }
+    credit.available += grant
+}
+
+// Run inside the driver's existing serialized handoff. Merely append
+// to the write buffer. Socket I/O happens after the wait lock is released.
+priv fn update_priority_credit(mut c: Client, m: Message) {
+    if c.status != .Connected { return }
+    let .Ok(i) = try c.consumer_routes.index_of(m.sid) else { return }
+    let .Some(sub) = c.subs.get_view(m.sid) else { return }
+    if sub.stats.draining || sub.drain_target != 0 || sub.consumer_deleted { return }
+    let slot = c.consumer_routes.values_view_mut()
+    let .Some(holder) = slot[i].credit.take() else { return }
+    let credit = holder.take()
+    if (try replenish(mut credit, mut c, m)) is .Err(e) { credit.failure = .Some(e) }
+    holder.set(move credit)
+    let routes = c.consumer_routes.values_view_mut()
+    routes[i].credit = .Some(holder)
+}

@@ -1,0 +1,59 @@
+namespace verify
+
+priv fn shared_json_handler(bus: nats.SharedClient, sid: u64)
+    needs { std.sys.Clock } fails { nats.Error } {
+    for _ in 0..2 {
+        let m = bus.next_for(sid, 2000)?
+        let input: Quote = m.decode_json()?
+        verify_quote(input)?
+        bus.respond_json(m, QuoteReply { id: input.id, result: input.text })?
+    }
+}
+
+priv fn shared_json_stores(js: nats.SharedJetStream)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, nats.Pulls, std.sys.Random, std.sys.Clock }
+    fails { nats.Error } {
+    let data = quote()
+    let _ = js.create_stream(nats.StreamConfig { name: "TYPED", subjects: ["stored"], storage: .Memory })?
+    let ack = js.publish_json("stored", data)?
+    verify_quote(js.get_msg(ack.stream, ack.seq)?.decode_json<Quote>()?)?
+    let p = js.publisher()?
+    defer nats.release_shared_publisher(move p)
+    let id = p.publish_json("stored", data)?
+    expect(p.wait_ack(id)?.seq == 2, "shared async JSON receipt")?
+    let kv = js.create_key_value(nats.KeyValueConfig { bucket: "quotes", storage: .Memory })?
+    let rev = kv.create_json("one", data)?
+    let value = kv.get("one")?
+    verify_quote(value.decode_json<Quote>()?)?
+    let next = kv.update_json("one", data, value.revision)?
+    expect(next > rev && kv.put_json("two", data)? > next, "shared typed KV revisions")?
+    let obj = js.create_object_store(nats.ObjectStoreConfig { bucket: "files", storage: .Memory })?
+    let _ = obj.put_json("document", data)?
+    verify_quote(obj.get_json<Quote>("document", 1024)?)?
+    let limited = try obj.get_json<Quote>("document", 2)
+    expect(limited is .Err(nats.Error { kind: .MaxPayload, .. }), "unbounded shared JSON download")?
+}
+
+priv fn shared_json(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("quotes")?
+    bus.publish_json("quotes", quote())?
+    verify_quote(bus.next_for(sid, 500)?.decode_json<Quote>()?)?
+    provide { nats.Messaging.Shared(bus) } {
+        scope {
+            let handler = fork { shared_json_handler(bus, sid)? }
+            let requests = try {
+                let a: QuoteReply = bus.request_json("quotes", quote(), 1500)?
+                verify_quote_reply(a)?
+                let b: QuoteReply = nats.call_json("quotes", quote(), 1500)?
+                verify_quote_reply(b)?
+            }
+            let result = std.tasks.Task.join(move handler)
+            result_ok(requests)?
+            result_ok(result)?
+        }
+        bus.unsubscribe(sid)?
+        shared_json_stores(nats.SharedJetStream {})?
+    }
+    expect(bus.snapshot()?.subscriptions == 0, "typed examples leaked subscriptions")?
+}

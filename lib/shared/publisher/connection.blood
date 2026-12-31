@@ -1,0 +1,30 @@
+namespace nats
+
+priv struct PublishConnection {
+    owner: u64,
+    events: EventListener,
+}
+
+/// Register immediately for disconnects on this connection. The worker
+/// retires a bound queue even when it is idle or has not opened the reply
+/// inbox yet. Create a new queue for the next connection epoch.
+pub fn SharedClient.publish_queue(bus: SharedClient, js: JetStream) -> PublishQueue fails { Error } {
+    validate_queue(js)?
+    let owner = bus.owner.load(.Acquire)
+    if owner == 0 { fail invalid("publisher needs a running connection") }
+    let events = bus.watch_events(EventFilter { kinds: [.Disconnected, .Reconnecting, .Closed], capacity: 1 })?
+    new_publish_queue(js, .Some(PublishConnection { owner, events }))
+}
+
+priv fn detach_publish_watch(q: PublishQueue) {
+    if q.watch is .Some(w) { w.events.stop() }
+}
+
+priv fn check_publish_connection(q: PublishQueue, bus: SharedClient) fails { Error } {
+    let .Some(w) = q.watch else { return }
+    if w.owner != bus.owner.load(.Acquire) { fail invalid("publisher belongs to another connection") }
+    if w.events.try_next() is .Some(event) {
+        if event.kind == .Closed { fail stopped(bus) }
+        fail Error { kind: .Disconnected, reason: "publisher lost its connection" }
+    }
+}

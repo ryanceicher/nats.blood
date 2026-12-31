@@ -1,0 +1,108 @@
+namespace nats
+
+/// A bounded scatter/gather request. The idle timer starts with the first
+/// reply. Zero disables it, leaving the overall timeout and count limit.
+@derive(Copy)
+pub struct ReplyOptions {
+    limit: u64 = 1024,
+    max_bytes: u64 = 16777216,
+    timeout_ms: u64 = 1000,
+    idle_ms: u64 = 100,
+    stop_on_empty: bool = false,
+}
+
+pub linear struct Replies {
+    priv request: Request,
+    priv progress: ReplyProgress,
+}
+
+priv struct ReplyProgress {
+    options: ReplyOptions,
+    received: u64 = 0,
+    bytes: u64 = 0,
+    deadline: u64,
+    until: u64,
+    done: bool = false,
+}
+
+pub fn request_replies(mut c: Client, subject: str, headers: Headers, data: [u8], opts: ReplyOptions)
+    -> Replies needs { Network } fails { Error } {
+    let progress = reply_progress(opts)?
+    let request = gather_request(mut c, subject, headers, data, opts.limit, progress.deadline)?
+    Replies { request, progress }
+}
+
+/// Check limits without connecting to a broker or starting the reply deadline.
+pub fn ReplyOptions.validate(opts: ReplyOptions) fails { Error } {
+    if opts.limit == 0 || opts.limit > 1000000 || opts.timeout_ms == 0 || opts.timeout_ms > 86400000 ||
+       opts.idle_ms > 86400000 || opts.max_bytes == 0 {
+        fail invalid("invalid multiple reply limits")
+    }
+}
+
+priv fn reply_progress(opts: ReplyOptions) -> ReplyProgress needs { std.sys.Clock } fails { Error } {
+    opts.validate()?
+    let deadline = deadline_ms(opts.timeout_ms)
+    ReplyProgress { options: opts, deadline, until: deadline }
+}
+
+priv fn gather_request(mut c: Client, subject: str, headers: Headers, data: [u8], limit: u64, deadline: u64)
+    -> Request needs { Network } fails { Error } {
+    let mark = mark_output(c, deadline)?
+    errdefer rollback_output(mut c, mark)
+    let reply = inbox(mut c)
+    let sid = internal_sub(mut c, reply, limit)?
+    errdefer forget(mut c, sid)
+    publish_to_inbox(mut c, subject, reply, headers, data, deadline, true)?
+    Request { sid, reply, deadline }
+}
+
+pub fn Replies.next(mut r: Replies, mut c: Client) -> Option<Message> needs { Network } fails { Error } {
+    if r.progress.done { return .None }
+    if !request_matches(c, r.request) { fail no_subscription() }
+    check_delivery(c, r.request.sid, r.request.reply)?
+    let result = try next_before(mut c, r.request.sid, r.progress.until)
+    accept_reply(mut r.progress, move result)?
+}
+
+priv fn accept_reply(mut r: ReplyProgress, move result: Result<Message, Error>)
+    -> Option<Message> needs { std.sys.Clock } fails { Error } {
+    let m = match result {
+        .Ok(msg) => msg,
+        .Err(e) => {
+            r.done = true
+            if e.kind == .Timeout && r.received > 0 { return .None }
+            fail e
+        },
+    }
+    if m.headers.status == 503 && m.data.len() == 0 {
+        r.done = true
+        fail Error { kind: .NoResponders, code: 503, reason: "no responders available for request" }
+    }
+    if m.data.len() == 0 && r.options.stop_on_empty { r.done = true; return .None }
+    let size = queued_size(m)
+    if size > r.options.max_bytes - r.bytes {
+        r.done = true
+        fail Error { kind: .MaxPayload, reason: "combined replies exceed byte limit" }
+    }
+    r.received += 1
+    r.bytes += size
+    if r.options.idle_ms != 0 { r.until = std.num.min(r.deadline, deadline_ms(r.options.idle_ms)) }
+    if r.received == r.options.limit { r.done = true }
+    .Some(m)
+}
+
+pub fn release_replies(mut c: Client, move r: Replies) {
+    let Replies { request, .. } = r
+    if request_matches(c, request) { retire(mut c, request.sid) }
+}
+
+pub fn request_many(mut c: Client, subject: str, data: [u8], opts: ReplyOptions) -> Vec<Message>
+    needs { Network } fails { Error } {
+    let replies = request_replies(mut c, subject, Headers {}, data, opts)?
+    defer release_replies(mut c, move replies)
+    let results: Vec<Message> = []
+    while replies.next(mut c)? is .Some(m) { results.push(m) }
+    results
+}
+

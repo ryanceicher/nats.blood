@@ -1,0 +1,186 @@
+namespace nats
+
+/// A push inbox is registered before consumer creation so immediate
+/// deliveries can be queued while the JetStream API replies.
+pub linear struct PushSubscription {
+    sid: u64,
+    consumer: Consumer,
+    priv subject: str,
+    priv heartbeat_ms: u64,
+    priv heartbeat_deadline: u64,
+    priv start_sequence: u64,
+    priv initial_pending: u64,
+    priv channel: bool = false,
+    priv draining: bool = false,
+    priv stopped: bool = false,
+    priv ack_none: bool = false,
+    priv auto_ack: bool = false,
+    priv owner: u64,
+}
+
+priv fn listen_push(mut c: Client, cfg: ConsumerConfig) -> u64 needs { Network } fails { Error } {
+    if cfg.deliver_subject.is_empty() { fail invalid("cannot bind a pull consumer for push delivery") }
+    let sid = subscribe_push_inbox(mut c, cfg.deliver_subject, cfg.deliver_group, 0)?
+    errdefer retire(mut c, sid)
+    send_pending(mut c)?
+    sid
+}
+
+priv fn initial_push_pending(info: ConsumerInfo) -> u64 {
+    let count = info.num_pending
+    count + std.num.min(std.u64.MAX - count, info.delivered.consumer_seq)
+}
+
+/// Snapshot from the initial consumer response, stable across reads.
+pub fn PushSubscription.initial_consumer_pending(sub: PushSubscription) -> u64 { sub.initial_pending }
+
+priv fn push_heartbeat(info: ConsumerInfo) -> u64 {
+    let ns = info.config.idle_heartbeat
+    ns / 1000000 + (if ns % 1000000 == 0 { 0u64 } else { 1u64 })
+}
+
+priv fn push_handle(mut c: Client, js: JetStream, info: ConsumerInfo, sid: u64) -> PushSubscription needs { std.sys.Clock } {
+    let ms = push_heartbeat(info)
+    let key = info.consumer()
+    track_consumer(mut c, sid, js, key)
+    PushSubscription {
+        sid, owner: c.inbox_id, consumer: key, initial_pending: initial_push_pending(info),
+        subject: info.config.deliver_subject.clone(), ack_none: info.config.ack_policy == .None,
+        heartbeat_ms: ms, heartbeat_deadline: heartbeat_deadline(ms), start_sequence: initial_ordered_sequence(info),
+    }
+}
+
+pub fn JetStream.bind_push(js: JetStream, mut c: Client, key: Consumer) -> PushSubscription
+    needs { Network } fails { Error } {
+    let info = js.consumer_info(mut c, key)?
+    subscribe_existing(js, mut c, info)?
+}
+
+priv fn can_bind_push(info: ConsumerInfo) fails { Error } {
+    if info.config.deliver_subject.is_empty() { fail invalid("cannot bind a pull consumer for push delivery") }
+    if info.push_bound && info.config.deliver_group.is_empty() {
+        fail Error { kind: .Conflict, reason: "push consumer already bound" }
+    }
+}
+
+priv fn subscribe_existing(js: JetStream, mut c: Client, info: ConsumerInfo) -> PushSubscription
+    needs { Network } fails { Error } {
+    can_bind_push(info)?
+    let sid = listen_push(mut c, info.config)?
+    errdefer retire(mut c, sid)
+    flush_timeout(mut c, js.timeout_ms)?
+    push_handle(mut c, js, info, sid)
+}
+
+pub fn JetStream.subscribe_push(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig)
+    -> PushSubscription needs { Network } fails { Error } {
+    create_push_before(js, mut c, stream, cfg, deadline_ms(js.timeout_ms))?
+}
+
+/// Limit consumer creation and its delivery subscription to one deadline.
+/// Use None for either the optional context or the nanosecond wait limit.
+pub fn JetStream.subscribe_push_with_context(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig,
+        ctx: Option<RequestContext>, max_wait_ns: Option<u64>) -> PushSubscription needs { Network } fails { Error } {
+    let end = deadline_ms(js.timeout_ms)
+    if max_wait_ns is .Some(wait) {
+        if wait == 0 { fail invalid("subscription wait must be positive") }
+        let now = std.sys.Clock.now()
+        end = std.num.min(end, now + std.num.min(wait, std.u64.MAX - now))
+    }
+    if ctx.is_some() { end = std.num.min(end, resolve_deadline(ctx, false)?) }
+    create_push_before(js, mut c, stream, cfg, end) catch { e => fail context_error(move e, end) }
+}
+
+priv fn create_push_before(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig, end: u64)
+    -> PushSubscription needs { Network } fails { Error } {
+    let config = cfg.clone()
+    if config.deliver_subject.is_empty() { config.deliver_subject = inbox(mut c) }
+    validate_consumer_config(config)?
+    let _ = remaining(end)?
+    let sid = subscribe_push_inbox(mut c, config.deliver_subject, config.deliver_group, 0)?
+    errdefer retire(mut c, sid)
+    send_pending_before(mut c, end)?
+    let info = put_consumer_before(js, mut c, stream, config, "create", end)?
+    if info.config.deliver_subject != config.deliver_subject {
+        fail Error { kind: .Conflict, reason: "consumer uses a different delivery subject" }
+    }
+    push_handle(mut c, js, info, sid)
+}
+
+pub fn PushSubscription.next(mut sub: PushSubscription, mut c: Client, timeout_ms: u64)
+    -> Message needs { Network } fails { Error } {
+    let m = Message.empty()
+    if !sub.next_into(mut c, mut m, timeout_ms)? { fail no_subscription() }
+    m
+}
+
+/// Receive into reusable storage. False means stop or end of drain.
+pub fn PushSubscription.next_into(mut sub: PushSubscription, mut c: Client, mut m: Message, timeout_ms: u64)
+    -> bool needs { Network } fails { Error } {
+    push_until(mut sub, mut c, mut m, deadline_ms(timeout_ms), .None)?
+}
+
+priv fn push_until(mut sub: PushSubscription, mut c: Client, mut m: Message, deadline: u64, expected: Option<u64>)
+    -> bool needs { Network } fails { Error } {
+    errdefer { m = Message.empty() }
+    check_push_owner(sub, c)?
+    if sub.channel { fail invalid("read this push subscription through its channel") }
+    if sub.is_closed(c) {
+        if sub.draining { remove_managed(mut c, sub)? }
+        m = Message.empty()
+        return false
+    }
+    check_delivery(c, sub.sid, sub.subject) catch {
+        e => {
+            if e.kind != .SlowConsumer || expected.is_none() || subscription_stats(c, sub.sid)?.queued_data == 0 { fail e }
+        },
+    }
+    if sub.heartbeat_ms != 0 && sub.heartbeat_deadline <= std.sys.Clock.now() {
+        sub.heartbeat_deadline = heartbeat_deadline(sub.heartbeat_ms)
+    }
+    loop {
+        let until = if sub.draining { deadline } else { std.num.min(sub.heartbeat_deadline, deadline) }
+        receive_into(mut c, sub.sid, until, mut m) catch {
+            Error { kind: .NoSubscription, .. } if sub.draining => return false,
+            Error { kind: .Timeout, .. } if until < deadline => {
+                sub.heartbeat_deadline = heartbeat_deadline(sub.heartbeat_ms)
+                fail missed_heartbeat()
+            },
+            e => fail e,
+        }
+        renew_heartbeat(sub.heartbeat_ms, mut sub.heartbeat_deadline)
+        match delivery_kind(m)? {
+            .Data => { m.ack_disabled = sub.ack_none; return true },
+            .Control => {
+                check_push_position(expected, m.headers)?
+                flow_control(mut c, m)?
+            },
+            .End => fail failure_status(m.headers),
+        }
+    }
+}
+
+priv fn check_push_owner(sub: PushSubscription, c: Client) fails { Error } {
+    if sub.owner != c.inbox_id { fail invalid("subscription belongs to another connection") }
+}
+
+pub fn PushSubscription.drain(mut sub: PushSubscription, mut c: Client) needs { Network } fails { Error } {
+    check_push_owner(sub, c)?
+    if sub.stopped || sub.draining { return }
+    check_delivery(c, sub.sid, sub.subject)?
+    drain_subscription(mut c, sub.sid)?
+    sub.draining = true
+    disarm_heartbeat(mut sub.heartbeat_ms, mut sub.heartbeat_deadline)
+    if sub.is_closed(c) { remove_managed(mut c, sub)? }
+}
+
+/// Stop the local subscription. A durable consumer remains available to bind.
+pub fn release_push(mut c: Client, move sub: PushSubscription) {
+    let PushSubscription { sid, subject, owner, .. } = sub
+    if owner != c.inbox_id { return }
+    if !c.leases.is_empty() { let _ = c.leases.remove(sid) }
+    if c.subs.get_view(sid) is .Some(s) && s.internal && s.subject == subject {
+        retire(mut c, sid)
+    }
+}
+

@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: Include Linux ARM64, Windows x64, the server matrix, sanitizers, benchmarks and release check
+        type: boolean
+        required: false
+        default: true
+      windows_only:
+        description: Run only the native Windows x64 job (overrides extended)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_THREADS: '1'
+  BLOOD_NO_VERDICT_CACHE: '1'
+  GOTOOLCHAIN: local
+
+jobs:
+  client:
+    if: ${{ !inputs.windows_only }}
+    name: Client and packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+      - name: Check sources, incoming commits, tools and live client behavior
+        env:
+          REPO_BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install --only-binary=:all: --require-hashes -r tools/requirements-lint.txt
+          make check tools-check test demo RUFF="$RUNNER_TEMP/lint/bin/ruff"
+      - name: Check documentation and public signatures
+        run: make docs-check
+      - name: Install as a Git dependency and verify the source archive
+        run: make package-check starter-check source-dist
+      - name: Exercise fragmented inputs and allocation boundaries
+        run: make properties guards
+
+  conformance:
+    if: ${{ !inputs.windows_only }}
+    name: nats.go test ports
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Validate inventory, fixtures and test runner
+        run: make conformance-check
+      - name: Reject new failures, skips and partial results
+        run: make conformance-regression ARGS="--verify -j 3 --output bench/bin/ports.json"
+      - name: Save the outcome for each test
+        if: ${{ !cancelled() && hashFiles('bench/bin/ports.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance
+          path: bench/bin/ports.json
+          retention-days: 7
+
+  windows:
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.extended || inputs.windows_only) }}
+    name: Client on Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: bench/go.mod
+          cache-dependency-path: |
+            bench/go.sum
+            tests/authfixture/go.sum
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          ./tools/install-blood.ps1 "$env:RUNNER_TEMP/blood"
+          "$env:RUNNER_TEMP/blood/bin" >> $env:GITHUB_PATH
+      - name: Build and test with the Windows SDK
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio C++ tools not found" }
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $env:BLOOD_CC = "$env:ProgramFiles/LLVM/bin/clang.exe"
+          python tools/windows.py --test
+
+  extended:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.extended && !inputs.windows_only }}
+    name: ${{ matrix.name || matrix.target }}
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [compat, asan, ubsan, tsan, suite-check, release-check]
+        include:
+          - target: test
+            runner: ubuntu-24.04-arm
+            name: Client on Linux ARM64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Install the sanitizer symbolizer
+        if: matrix.target == 'asan' || matrix.target == 'ubsan' || matrix.target == 'tsan'
+        run: |
+          sudo apt-get install --yes --no-install-recommends llvm
+          llvm-symbolizer --version
+      - name: Install OpenSSL headers for the nats.c benchmark
+        if: matrix.target == 'suite-check'
+        run: sudo apt-get install --yes --no-install-recommends libssl-dev
+      - run: make "${{ matrix.target }}"

@@ -1,0 +1,88 @@
+namespace verify
+
+// The scripted peer signals exactly when it is withholding a response.
+// Stop is scheduled from a separate task while the driver is in setup.
+priv fn stop_during_handshake(reconnect: bool)
+    needs { nats.Network, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { nats.Error } {
+    let target = std.sys.Env.var("NATS_ADDR") ?? ""
+    if std.sys.Env.var("NATS_STOP_WS") is .Some("1") { target = "ws://$target/" }
+    let seed = std.sys.Env.var("NATS_FIRST") ?? ""
+    let gate = std.sys.Env.var("NATS_STOP_FILE") ?? ""
+    let opts = nats.Options {
+        servers: if reconnect { [seed, target] } else { [target] },
+        randomize: false, connect_timeout_ms: 30000,
+    }
+    let bus = nats.SharedClient.new(16, 2000)?
+    defer nats.release_shared(move bus)
+    scope {
+        let driver = fork { bus.run(opts)? }
+        let handover = fork {
+            if reconnect {
+                let _ = bus.stats()?
+                let result = try bus.force_reconnect(30000)
+                expect(result is .Err(nats.Error { kind: .Closed, .. }), "expected a closed handover")?
+            }
+        }
+        let until = std.sys.Clock.now() + 3000000000
+        while (try std.sys.Fs.lstat(gate)).is_err() && std.sys.Clock.now() < until {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        bus.stop()
+        let stopped = std.tasks.Task.join(move driver)
+        result_ok(std.tasks.Task.join(move handover))?
+        result_ok(stopped)?
+        expect(bus.failure().is_none(), "stop during handshake")?
+    }
+}
+
+// The peer has accepted a PUB prefix but stopped reading its body. A
+// caller-initiated stop must not spend the full write timeout in Poll.
+priv fn stop_during_write(post: bool)
+    needs { nats.Network, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { nats.Error } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? ""], write_timeout_ms: 30000, write_buffer: 0,
+        tls: nats.TlsOptions { ca_file: std.sys.Env.var("NATS_CA_FILE") ?? "" },
+    }
+    let gate = std.sys.Env.var("NATS_STOP_FILE") ?? ""
+    let bus = nats.SharedClient.new(16, 30000)?
+    defer nats.release_shared(move bus)
+    scope {
+        let driver = fork { bus.run(opts)? }
+        let send = fork {
+            let data = std.bytes.Bytes.zeroed(8388608)
+            if post { bus.post("blocked", data.view_of())? }
+            else {
+                let outcome = try bus.publish("blocked", data.view_of())
+                expect(outcome is .Err(nats.Error { kind: .Closed, .. }), "blocked publish did not close")?
+            }
+        }
+        let until = std.sys.Clock.now() + 5000000000
+        while (try std.sys.Fs.lstat(gate)).is_err() && std.sys.Clock.now() < until {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        // Leave an extra command waiting behind the incomplete publication.
+        let queued = try bus.post("never", "sent")
+        bus.stop()
+        let outcome = std.tasks.Task.join(move send)
+        let stopped = std.tasks.Task.join(move driver)
+        result_ok(outcome)?
+        result_ok(stopped)?
+        expect(queued.is_ok() && bus.queued_bytes() == 0, "command budget retained after stop")?
+        expect(bus.failure().is_none(), "user stop reported a transport failure")?
+    }
+}
+
+priv fn stop_after_post() needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let opts = nats.Options { servers: [std.sys.Env.var("NATS_ADDR") ?? ""] }
+    let bus = nats.SharedClient.new(16, 3000)?
+    defer nats.release_shared(move bus)
+    scope {
+        let driver = fork { bus.run(opts)? }
+        let connected = try bus.stats()
+        let queued = try bus.post("tail", "last")
+        bus.stop()
+        result_ok(std.tasks.Task.join(move driver))?
+        expect(connected.is_ok() && queued.is_ok(), "missing admitted publication")?
+        expect(bus.failure().is_none() && bus.queued_bytes() == 0, "failed to release final post")?
+    }
+}

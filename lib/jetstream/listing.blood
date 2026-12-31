@@ -1,0 +1,102 @@
+namespace nats
+
+// Both NAMES and LIST return either streams or consumers, depending on
+// the operation. The server may report missing peers on a clustered list.
+@derive(std.Json)
+priv struct ListReply<T> {
+    total: u64,
+    offset: u64 = 0,
+    streams: Option<Vec<T>> = .None,
+    consumers: Option<Vec<T>> = .None,
+    missing: Vec<str> = [],
+}
+
+/// A lazy administrative listing. Each call to next returns one owned item.
+/// Only one page is buffered. No inbox or background job survives the call.
+/// A list is not a snapshot. The server's total may change between pages.
+pub struct Listing<T> {
+    priv js: JetStream,
+    priv suffix: str,
+    priv filter: str,
+    priv consumers: bool,
+    priv buffered: Vec<T> = [],
+    priv offset: u64 = 0,
+    priv total: u64 = 0,
+    priv missing: u64 = 0,
+    priv done: bool = false,
+}
+
+priv fn stream_list<T>(js: JetStream, suffix: str, filter: str) -> Listing<T> fails { Error } {
+    if !filter.is_empty() { validate_subject(filter, true)? }
+    Listing<T> { js: js.clone(), suffix: suffix.clone(), filter: filter.clone(), consumers: false }
+}
+
+priv fn consumer_list<T>(js: JetStream, operation: str, stream: str) -> Listing<T> fails { Error } {
+    valid_name(stream)?
+    Listing<T> { js: js.clone(), suffix: "CONSUMER.$operation.$stream", filter: "", consumers: true }
+}
+
+pub fn JetStream.iter_streams(js: JetStream, filter: str) -> Listing<StreamInfo> fails { Error } {
+    stream_list<StreamInfo>(js, "STREAM.LIST", filter)?
+}
+
+pub fn JetStream.iter_stream_names(js: JetStream, filter: str) -> Listing<str> fails { Error } {
+    stream_list<str>(js, "STREAM.NAMES", filter)?
+}
+
+pub fn JetStream.iter_consumers(js: JetStream, stream: str) -> Listing<ConsumerInfo> fails { Error } {
+    consumer_list<ConsumerInfo>(js, "LIST", stream)?
+}
+
+pub fn JetStream.iter_consumer_names(js: JetStream, stream: str) -> Listing<str> fails { Error } {
+    consumer_list<str>(js, "NAMES", stream)?
+}
+
+pub fn Listing.buffered<T>(list: Listing<T>) -> u64 { list.buffered.len() }
+pub fn Listing.total<T>(list: Listing<T>) -> u64 { list.total }
+pub fn Listing.missing<T>(list: Listing<T>) -> u64 { list.missing }
+pub fn Listing.is_closed<T>(list: Listing<T>) -> bool { list.done && list.buffered.is_empty() }
+
+pub fn Listing.stop<T>(mut list: Listing<T>) {
+    list.buffered = []
+    list.done = true
+}
+
+priv fn list_query<T>(list: Listing<T>) -> str {
+    std.json.encode(ListRequest { offset: list.offset, subject: list.filter.clone() })
+}
+
+priv fn load_page<T>(mut list: Listing<T>, move page: ListReply<T>) fails { Error } {
+    if (list.consumers && page.streams.is_some()) || (!list.consumers && page.consumers.is_some()) {
+        fail Error { reason: "unexpected resource in JetStream listing" }
+    }
+    let values = page.streams ?? (page.consumers ?? [])
+    let count = values.len() + page.missing.len()
+    if page.offset != list.offset && !(count == 0 && page.total <= list.offset) {
+        fail Error { reason: "JetStream returned a different page offset" }
+    }
+    if count == 0 && page.total > list.offset {
+        fail Error { reason: "no progress in JetStream listing" }
+    }
+    list.offset += count
+    list.total = page.total
+    list.missing += page.missing.len()
+    list.done = list.offset >= page.total
+    values.reverse()
+    list.buffered = values
+}
+
+pub fn Listing.next<T: std.Json>(mut list: Listing<T>, mut c: Client) -> Option<T> needs { Network } fails { Error } {
+    while list.buffered.is_empty() && !list.done {
+        let page: ListReply<T> = list.js.call(mut c, list.suffix, list_query(list))?
+        load_page(mut list, move page)?
+    }
+    list.buffered.try_pop()
+}
+
+/// Collect all remaining results, including the rest of the current page.
+pub fn Listing.collect<T: std.Json>(mut list: Listing<T>, mut c: Client) -> Vec<T> needs { Network } fails { Error } {
+    let out: Vec<T> = []
+    while list.next(mut c)? is .Some(item) { out.push(move item) }
+    out
+}

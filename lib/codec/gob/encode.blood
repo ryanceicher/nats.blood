@@ -1,0 +1,127 @@
+namespace nats
+
+priv fn gob_define(mut stream: std.bytes.Bytes, t: GobType) fails { Error } {
+    let body = std.bytes.Bytes.new()
+    gob_put(mut body, t.id * 2 - 1)
+    let tag: u8 = match t.shape {
+        .Array { .. } => 1, .Slice(_) => 2, .Struct(_) => 3, .Map { .. } => 4,
+    }
+    body.push_byte(tag)
+    body.push_byte(1)
+    if !t.name.is_empty() {
+        body.push_byte(1)
+        gob_block(mut body, t.name)
+        body.push_byte(1)
+    } else { body.push_byte(2) }
+    gob_put(mut body, t.id * 2)
+    body.push_byte(0)
+    match t.shape {
+        .Array { element, length } => {
+            if length > 65536 { fail invalid("gob array too long") }
+            body.push_byte(1)
+            gob_put(mut body, element * 2)
+            if length != 0 { body.push_byte(1); gob_put(mut body, length * 2) }
+        },
+        .Slice(id) => { body.push_byte(1); gob_put(mut body, id * 2) },
+        .Map { key, element } => {
+            body.push_byte(1)
+            gob_put(mut body, key * 2)
+            body.push_byte(1)
+            gob_put(mut body, element * 2)
+        },
+        .Struct(fields) => {
+            if !fields.is_empty() {
+                body.push_byte(1)
+                gob_put(mut body, fields.len())
+                for f in fields {
+                    body.push_byte(1)
+                    gob_block(mut body, f.name)
+                    body.push_byte(1)
+                    gob_put(mut body, f.type_id * 2)
+                    body.push_byte(0)
+                }
+            }
+        },
+    }
+    body.push_bytes([0u8, 0u8])
+    gob_block(mut stream, body.view_of())
+}
+
+priv fn wrong_gob_value() -> Error { invalid("gob value does not match its schema") }
+
+priv fn gob_write(mut b: std.bytes.Bytes, t: GobTable, id: u64, v: GobValue, depth: u64, mut budget: u64)
+    fails { Error } {
+    if depth >= 64 || budget == 0 { fail invalid("gob value too complex") }
+    budget -= 1
+    match v {
+        .Bool(x) => {
+            if id != GOB_BOOL { fail wrong_gob_value() }
+            b.push_byte(if x { 1 } else { 0 })
+        },
+        .Int(x) => {
+            if id != GOB_INT { fail wrong_gob_value() }
+            gob_put(mut b, zigzag_encode(x))
+        },
+        .Uint(x) => {
+            if id != GOB_UINT { fail wrong_gob_value() }
+            gob_put(mut b, x)
+        },
+        .Float(x) => {
+            if id != GOB_FLOAT { fail wrong_gob_value() }
+            gob_put(mut b, x.to_bits().swap_bytes())
+        },
+        .Bytes(x) => {
+            if id != GOB_BYTES { fail wrong_gob_value() }
+            gob_block(mut b, x.view_of())
+        },
+        .String(x) => {
+            if id != GOB_STRING { fail wrong_gob_value() }
+            gob_block(mut b, x)
+        },
+        .List(items) => {
+            let element = match gob_shape(t, id)? {
+                .Array { element, length } => {
+                    if items.len() != length { fail wrong_gob_value() }
+                    element
+                },
+                .Slice(n) => n,
+                _ => fail wrong_gob_value(),
+            }
+            gob_put(mut b, items.len())
+            for item in items { gob_write(mut b, t, element, item, depth + 1, mut budget)? }
+        },
+        .Map(pairs) => {
+            let .Map { key, element } = gob_shape(t, id)? else { fail wrong_gob_value() }
+            gob_put(mut b, pairs.len())
+            for p in pairs {
+                gob_write(mut b, t, key, p.key, depth + 1, mut budget)?
+                gob_write(mut b, t, element, p.value, depth + 1, mut budget)?
+            }
+        },
+        .Struct(members) => {
+            let .Struct(fields) = gob_shape(t, id)? else { fail wrong_gob_value() }
+            let next = 0u64
+            for m in members {
+                if m.index < next || m.index >= fields.len() { fail invalid("invalid gob member index") }
+                gob_put(mut b, m.index - next + 1)
+                gob_write(mut b, t, fields[m.index].type_id, m.value, depth + 1, mut budget)?
+                next = m.index + 1
+            }
+            b.push_byte(0)
+        },
+    }
+}
+
+/// Write the schema declarations followed by the value frame.
+pub fn GobRecord.encode(record: GobRecord) -> std.bytes.Bytes fails { Error } {
+    let t = gob_table(record.types, record.type_id) catch { e => fail invalid(e.reason) }
+    let stream = std.bytes.Bytes.new()
+    for entry in record.types { gob_define(mut stream, entry)? }
+    let body = std.bytes.Bytes.new()
+    gob_put(mut body, record.type_id * 2)
+    if !gob_struct_type(t, record.type_id)? { body.push_byte(0) }
+    let budget = 65536u64
+    gob_write(mut body, t, record.type_id, record.value, 0, mut budget) catch { e => fail invalid(e.reason) }
+    gob_block(mut stream, body.view_of())
+    stream
+}

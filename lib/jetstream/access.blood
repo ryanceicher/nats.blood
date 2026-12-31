@@ -1,0 +1,71 @@
+namespace nats
+
+/// Message operations for a worker that only publishes or subscribes. The
+/// layer owns the JetStream options. The caller lends the connection for
+/// each operation and needs no ambient network capabilities.
+pub service JetStreamMessaging {
+    fn publish(mut c: Client, subject: str, data: [u8]) -> PubAck fails { Error };
+    fn publish_msg(mut c: Client, message: Message) -> PubAck fails { Error };
+    fn push(mut c: Client, plan: SubscriptionPlan) -> PushSubscription fails { Error };
+    fn next(mut c: Client, mut sub: PushSubscription, timeout_ms: u64) -> Message fails { Error };
+    fn pull(mut c: Client, plan: SubscriptionPlan) -> PullConsumer fails { Error };
+    fn fetch(mut c: Client, mut consumer: PullConsumer, options: FetchOptions) -> MessageBatch fails { Error };
+    fn ack(mut c: Client, mut message: Message) fails { Error };
+}
+
+/// Stream and consumer administration without publication methods. Accept
+/// optional configurations from settings loaders and reject missing input
+/// before contacting the broker.
+pub service JetStreamManager {
+    fn create_stream(mut c: Client, config: Option<StreamConfig>) -> StreamInfo fails { Error };
+    fn update_stream(mut c: Client, config: Option<StreamConfig>) -> StreamInfo fails { Error };
+    fn stream_info(mut c: Client, stream: str) -> StreamInfo fails { Error };
+    fn list_streams(mut c: Client, filter: str) -> Vec<StreamInfo> fails { Error };
+    fn delete_stream(mut c: Client, stream: str) fails { Error };
+    fn add_consumer(mut c: Client, stream: str, config: Option<ConsumerConfig>) -> ConsumerInfo fails { Error };
+    fn update_consumer(mut c: Client, stream: str, config: Option<ConsumerConfig>) -> ConsumerInfo fails { Error };
+    fn consumer_info(mut c: Client, key: Consumer) -> ConsumerInfo fails { Error };
+    fn list_consumers(mut c: Client, stream: str) -> Vec<ConsumerInfo> fails { Error };
+    fn delete_consumer(mut c: Client, key: Consumer) fails { Error };
+}
+
+/// Supply both services in one application scope. Each function declares
+/// only the capabilities it uses. Server permissions remain authoritative.
+pub layer JetStream.Access(js: JetStream): JetStreamMessaging, JetStreamManager needs { Network } {
+    fn publish(mut c: Client, subject: str, data: [u8]) -> PubAck fails { Error } {
+        js.publish(mut c, subject, data)?
+    }
+    fn publish_msg(mut c: Client, message: Message) -> PubAck fails { Error } { js.publish_msg(mut c, message)? }
+    fn push(mut c: Client, plan: SubscriptionPlan) -> PushSubscription fails { Error } { plan.push(js, mut c)? }
+    fn next(mut c: Client, mut sub: PushSubscription, timeout_ms: u64) -> Message fails { Error } {
+        sub.next(mut c, timeout_ms)?
+    }
+    fn pull(mut c: Client, plan: SubscriptionPlan) -> PullConsumer fails { Error } { plan.pull(js, mut c)? }
+    fn fetch(mut c: Client, mut consumer: PullConsumer, options: FetchOptions) -> MessageBatch fails { Error } {
+        consumer.fetch(mut c, options)?
+    }
+    fn ack(mut c: Client, mut message: Message) fails { Error } { message.ack(mut c)? }
+
+    fn create_stream(mut c: Client, config: Option<StreamConfig>) -> StreamInfo fails { Error } {
+        let .Some(spec) = config else { fail invalid("stream configuration is required") }
+        js.create_stream(mut c, spec)?
+    }
+    fn update_stream(mut c: Client, config: Option<StreamConfig>) -> StreamInfo fails { Error } {
+        let .Some(spec) = config else { fail invalid("stream configuration is required") }
+        js.update_stream(mut c, spec)?
+    }
+    fn stream_info(mut c: Client, stream: str) -> StreamInfo fails { Error } { js.stream_info(mut c, stream)? }
+    fn list_streams(mut c: Client, filter: str) -> Vec<StreamInfo> fails { Error } { js.list_streams(mut c, filter)? }
+    fn delete_stream(mut c: Client, stream: str) fails { Error } { js.delete_stream(mut c, stream)? }
+    fn add_consumer(mut c: Client, stream: str, config: Option<ConsumerConfig>) -> ConsumerInfo fails { Error } {
+        let .Some(spec) = config else { fail invalid("consumer configuration is required") }
+        js.add_consumer(mut c, stream, spec, false)?
+    }
+    fn update_consumer(mut c: Client, stream: str, config: Option<ConsumerConfig>) -> ConsumerInfo fails { Error } {
+        let .Some(spec) = config else { fail invalid("consumer configuration is required") }
+        js.update_consumer(mut c, stream, spec)?
+    }
+    fn consumer_info(mut c: Client, key: Consumer) -> ConsumerInfo fails { Error } { js.consumer_info(mut c, key)? }
+    fn list_consumers(mut c: Client, stream: str) -> Vec<ConsumerInfo> fails { Error } { js.list_consumers(mut c, stream)? }
+    fn delete_consumer(mut c: Client, key: Consumer) fails { Error } { js.delete_consumer(mut c, key)? }
+}

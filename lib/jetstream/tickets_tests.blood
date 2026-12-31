@@ -1,0 +1,183 @@
+namespace nats
+
+test "a long running ticket cannot make the retry queue or retirement cost unbounded" {
+    provide { std.sys.Clock.Fixed } {
+        let p = PublishWindow {
+            inbox: DeliveryInbox.detached(1), base: "_TEST",
+            context: JetStream { max_pending: 3, publish_retries: 2, retry_wait_ms: 10000 },
+        }
+        let first = queue_publication(mut p, "orders", "", Headers {}, default_retry(p.context)) { _, _ => }?
+        assert schedule_retry(mut p, first)
+        for _ in 0..1000 {
+            let id = queue_publication(mut p, "orders", "", Headers {}, default_retry(p.context)) { _, _ => }?
+            assert schedule_retry(mut p, id)
+            remove_ticket(mut p, id)
+            assert p.schedule.len() <= 6 && p.first == first && p.retries.len() == 1
+        }
+        let .Some(head) = p.schedule.peek_cloned() else { fail invalid("lost live retry") }
+        assert head.value.id == first
+        let last = queue_publication(mut p, "orders", "", Headers {}, default_retry(p.context)) { _, _ => }?
+        remove_ticket(mut p, first)
+        assert p.first == last && p.held == 6
+        remove_ticket(mut p, last)
+        assert p.first == last + 1 && p.held == 0 && p.schedule.is_empty()
+    }
+}
+
+test "a failed send cannot donate its late response to the next ticket" {
+    provide { std.sys.Clock.Fixed } {
+        let p = PublishWindow {
+            inbox: DeliveryInbox.detached(1), base: "_TEST", context: JetStream {},
+        }
+        let sent = try queue_publication(mut p, "orders", "one", Headers {}, default_retry(p.context)) { box, subject =>
+            assert box.sid() == 1 && subject == "_TEST.1"
+            fail timed_out()
+        }
+        assert sent is .Err(Error { kind: .Timeout, .. })
+        assert p.first == 2 && window_pending(p) == 0
+        let next = queue_publication(mut p, "orders", "two", Headers {}, default_retry(p.context)) { box, subject =>
+            assert box.sid() == 1 && subject == "_TEST.2"
+        }?
+        assert next == 2
+        let stale = Message.new("_TEST.1", r#"{"stream":"ORDERS","seq":1}"#)
+        assert accept_ticket(mut p, stale).is_none()
+        assert p.held == 9 && window_pending(p) == 1
+        let ack = Message.new("_TEST.2", r#"{"stream":"ORDERS","seq":2}"#)
+        let .Some(result) = accept_ticket(mut p, ack) else { fail invalid("missing ack") }
+        assert result.ticket == next && result.ack()?.seq == 2
+        assert p.held == 0 && window_pending(p) == 0
+    }
+}
+
+test "short retry delays can overtake long delays without affecting ticket expiry" {
+    provide { std.sys.Clock.Test } {
+        let p = PublishWindow {
+            inbox: DeliveryInbox.detached(1), base: "_TEST",
+            context: JetStream { publish_retries: 0, max_retry_bytes: 16 },
+        }
+        let slow = PublishRetry { attempts: 2, wait_ms: 400 }
+        let fast = PublishRetry { attempts: 1, wait_ms: 30 }
+        let a = queue_publication(mut p, "orders", "A", Headers {}, slow) { _, _ => }?
+        let b = queue_publication(mut p, "orders", "B", Headers {}, fast) { _, _ => }?
+        let c = queue_publication(mut p, "orders", "C", Headers {}, fast) { _, _ => } catch {
+            Error { kind: .SlowConsumer, .. } => 0u64,
+            e => fail e,
+        }
+        let d = queue_publication(mut p, "orders", "no retry", Headers {}, default_retry(p.context)) { _, _ => }?
+        assert p.held == 14 && c == 0 && !schedule_retry(mut p, d)
+        assert schedule_retry(mut p, a) && schedule_retry(mut p, b)
+        assert schedule_retry(mut p, b) && p.schedule.len() == 2
+        assert retry_step(mut p, 1000000000) is .Read(30000000)
+        std.sys.Clock.Test.advance(std.time.millis(31))
+        let .Retry(id) = retry_step(mut p, 1000000000) else { fail invalid("short retry blocked") }
+        assert id == b && !schedule_retry(mut p, b)
+        assert retry_step(mut p, 1000000000) is .Read(400000000)
+        std.sys.Clock.Test.advance(std.time.millis(370))
+        let .Retry(next) = retry_step(mut p, 1000000000) else { fail invalid("missing long retry") }
+        assert next == a && schedule_retry(mut p, a)
+        assert cancel_tickets(mut p).len() == 3 && p.held == 0 && p.schedule.is_empty()
+        let fresh = queue_publication(mut p, "orders", "new", Headers {}, fast) { _, _ => }?
+        assert schedule_retry(mut p, fresh)
+        std.sys.Clock.Test.advance(std.time.millis(31))
+        let .Retry(again) = retry_step(mut p, 1000000000) else { fail invalid("retry lost after cancellation") }
+        assert again == fresh && p.schedule.is_empty()
+        remove_ticket(mut p, fresh)
+        assert p.held == 0 && window_pending(p) == 0
+    }
+}
+
+test "invalid or inapplicable retry options are refused before submitting" {
+    let opts = PublishOptions { retry_wait_ms: .Some(0) }
+    assert (try publication_retry(JetStream {}, opts)) is .Err(Error { kind: .Invalid, .. })
+    opts.retry_wait_ms = .Some(86400001)
+    assert (try publication_retry(JetStream {}, opts)).is_err()
+    opts.retry_wait_ms = .Some(37)
+    assert (try batch_headers(opts)).is_err()
+    let retry = publication_retry(JetStream { publish_retries: 7 }, opts)?
+    assert retry.attempts == 7 && retry.wait_ms == 37
+}
+
+test "the retry window budgets stored header slots during admission and recovery" {
+    provide { std.sys.Clock.Fixed } {
+        // Many short fields have a small wire representation and a larger
+        // in-memory footprint. The caller's unused Vec capacity stays local.
+        let h = Headers { fields: Vec.with_capacity(512) }
+        for _ in 0..8 { h.add("A", "b")? }
+        let bytes = 7 + 8 * (std.mem.size_of<Header>() + 2)
+        assert h.wire_size() + 7 < bytes
+        let p = PublishWindow {
+            inbox: DeliveryInbox.detached(1), base: "_TEST",
+            context: JetStream { max_retry_bytes: bytes, retain_published: true },
+        }
+        let retry = default_retry(p.context)
+        assert stall_budget(p, "orders", "x", h, retry, 10)? == bytes
+        let id = queue_publication(mut p, "orders", "x", h, retry) { _, _ => }?
+        let .Some(saved) = p.retries.get_view(id) else { fail invalid("missing saved publication") }
+        assert saved.message.headers.fields.cap() == h.fields.len()
+        assert p.held == bytes && would_stall(p, 1)
+        let blocked = try queue_publication(mut p, "orders", "x", h, retry) { _, _ => assert false }
+        assert blocked is .Err(Error { kind: .SlowConsumer, .. })
+        assert p.seq == id
+        let ack = Message.new("_TEST.1", r#"{"stream":"ORDERS","seq":1}"#)
+        let .Some(receipt) = accept_ticket(mut p, ack) else { fail invalid("missing receipt") }
+        let result = deliver_result(mut p, move receipt)
+        assert p.held == 0
+        restore_results(mut p, [result])
+        assert p.held == bytes && window_pending(p) == 1
+        assert cancel_tickets(mut p).len() == 1 && p.held == 0
+    }
+}
+
+test "publish reply subjects reuse storage without changing earlier ticket names" {
+    provide { std.sys.Clock.Fixed } {
+        let p = PublishWindow {
+            inbox: DeliveryInbox.detached(1), base: "_INBOX.a_long_publisher_inbox",
+            context: JetStream { max_pending: 256, publish_retries: 0, retain_published: false },
+        }
+        let retry = default_retry(p.context)
+        let saved = ""
+        for i in 1..=101 {
+            let sent = queue_publication(mut p, "jobs", "", Headers {}, retry) { _, reply =>
+                if i == 9 { saved = reply.clone() }
+                assert reply == "_INBOX.a_long_publisher_inbox.$i"
+            }?
+            assert sent == i
+        }
+        assert saved == "_INBOX.a_long_publisher_inbox.9"
+        let before = std.perf.heap_allocs()
+        let next = queue_publication(mut p, "jobs", "", Headers {}, retry) { _, reply =>
+            assert reply == "_INBOX.a_long_publisher_inbox.102"
+        }?
+        assert next == 102 && std.perf.heap_allocs() == before
+    }
+}
+
+test "collecting replies into one message preserves earlier out-of-order receipts" {
+    provide { std.sys.Clock.Fixed } {
+        let p = PublishWindow {
+            inbox: DeliveryInbox.detached(1), base: "_TEST",
+            context: JetStream { publish_retries: 0, retain_published: false },
+        }
+        for _ in 0..2 {
+            let _ = queue_publication(mut p, "orders", "", Headers {}, default_retry(p.context)) { _, _ => }?
+        }
+        let response = Message.empty()
+        let count: u64 = 0
+        let first = collect_ticket(mut p, 1, std.u64.MAX, mut response) { _, step, mut m =>
+            assert step is .Read(_)
+            count += 1
+            m.subject = if count == 1 { "_TEST.2" } else { "_TEST.1" }
+            m.data.clear()
+            if count == 1 { m.data.push_str(r#"{"stream":"ARCHIVE","seq":13,"duplicate":true}"#) }
+            else { m.data.push_str(r#"{"stream":"LIVE","seq":14}"#) }
+            .Ok(())
+        }?
+        let a = first.ack()?
+        assert count == 2 && !a.duplicate && a.stream == "LIVE" && a.seq == 14
+        let second = collect_ticket(mut p, 2, std.u64.MAX, mut response) { _, _, mut _reply =>
+            .Err(timed_out())
+        }?
+        let b = second.ack()?
+        assert b.duplicate && b.stream == "ARCHIVE" && b.seq == 13 && window_pending(p) == 0
+    }
+}

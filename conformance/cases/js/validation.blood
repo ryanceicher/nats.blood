@@ -1,0 +1,123 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/jetstream.TestValidateSubject
+priv fn js_check_subject() needs { TestHost } fails { Error } {
+    let subjects = ["test.A", "test.*", "*", "*.*", "test.*.A", "test.>", ">", ">.", "test.>.A", "", "test A"]
+    let errors = ""
+    for i in 0..subjects.len() {
+        go_row(mut errors, i, try check(valid_subject(subjects[i], true) == (i < 7), "subject ${subjects[i]}"))
+    }
+    check(errors.is_empty(), errors)?
+}
+
+// @go jetstream/jetstream.TestValidateStreamName
+// @go jetstream/jetstream.TestValidateConsumerName
+priv fn js_check_names() needs { TestHost } fails { Error } {
+    let stream = port_id().ends_with("StreamName")
+    let base = if stream { "stream" } else { "consumer" }
+    let names = ["test", "test-${base}_1", "", "$base.name", "$base name", "$base>", "$base*", "$base/name",
+                 "$base\\name", "$base\tname", "$base\rname", "$base\nname"]
+    let errors = ""
+    for i in 0..names.len() {
+        let result = if stream { try valid_name(names[i]) }
+                     else { try validate_consumer(Consumer { stream: "S", name: names[i].clone() }) }
+        go_row(mut errors, i, try check(result.is_err() == (i >= 2), "$base name ${names[i]}"))
+    }
+    check(errors.is_empty(), errors)?
+}
+
+// @go jetstream/jetstream.TestKV_keyValid
+// @go jetstream/jetstream.TestKV_searchKeyValid
+// @go jetstream/jetstream.TestKV_bucketValid
+priv fn js_check_kv_names() needs { TestHost } fails { Error } {
+    let search = port_id().ends_with("searchKeyValid")
+    let bucket = port_id().ends_with("bucketValid")
+    let keys = [
+        "foo123", if bucket { "Foo123-bar_baz" } else { "foo.bar" }, if bucket { "foo.bar" } else { "Foo.123=bar_baz-abc" },
+        "foo.*.bar", "foo.>", ">", "*", "foo!", "foo bar", "", " ", ".", ".foo", "foo.",
+    ]
+    let errors = ""
+    for i in 0..keys.len() {
+        let ok = if bucket { valid_bucket(keys[i]) } else { valid_key(keys[i], search) }
+        let expected = i < 2 || (!bucket && i == 2) || (search && i >= 3 && i <= 6)
+        go_row(mut errors, i, try check(ok == expected, "unexpected validation for '${keys[i]}'"))
+    }
+    check(errors.is_empty(), errors)?
+}
+
+// @go jetstream/jetstream.TestIsWrongLastSeqErr
+// @go js.TestIsWrongLastSeqErr
+priv fn js_check_last_sequence() needs { TestHost } fails { Error } {
+    for code in [10071u64, 10164] {
+        check(can_recreate(convert_failure(ApiFailure { code: 400, err_code: code })), "CAS code $code")?
+    }
+    check(!can_recreate(convert_failure(ApiFailure { code: 404, err_code: 10059 })), "stream not found")?
+}
+
+// @go jetstream/jetstream.TestMapRevisionMismatch
+// @go js.TestMapRevisionMismatch
+priv fn js_revision_mapping() needs { TestHost } fails { Error } {
+    for code in [10071u64, 10164] {
+        let raw = "{\"error\":{\"code\":400,\"err_code\":$code}}"
+        let .Err(e) = try inspect_api(raw) else { fail invalid("missing CAS conflict") }
+        check(e.is_conflict() && e.code == 400 && e.err_code == code, "revision mismatch $code")?
+    }
+    let .Err(e) = try inspect_api(r#"{"error":{"code":404,"err_code":10059,"description":"gone"}}"#)
+        else { fail invalid("missing stream error") }
+    check(!e.is_conflict() && e.code == 404 && e.err_code == 10059 && e.reason == "gone", "unrelated error")?
+    inspect_api("{}")?
+}
+
+// @go jetstream/jetstream.TestMessageMetadata
+priv fn js_message_metadata() needs { TestHost } fails { Error } {
+    let m = Message.new("test", "")
+    m.reply = r"$JS.ACK.domain.hash-123.stream.cons.5.10.20.123456789.1.token"
+    let md = m.metadata()?
+    check(md.stream_seq == 10 && md.consumer_seq == 20 && md.num_delivered == 5 &&
+          md.num_pending == 1 && md.timestamp_ns == 123456789 && md.stream == "stream" &&
+          md.consumer == "cons" && md.domain == "domain", "metadata fields")?
+    row_ok(0)
+    m.reply = ""
+    let .Err(empty) = try m.metadata() else { fail invalid("accepted missing reply") }
+    m.reply = "ABC"
+    let .Err(other) = try m.metadata() else { fail invalid("accepted non-JetStream reply") }
+    let errors = ""
+    go_row(mut errors, 1, try check(empty.kind != other.kind || empty.code != other.code || empty.reason != other.reason,
+          "missing reply and non-JetStream reply give identical errors"))
+    go_row(mut errors, 2, try check(other.kind == .Invalid && other.reason.contains("JetStream"), "not a JetStream message"))
+    check(errors.is_empty(), errors)?
+}
+
+// @go jetstream/jetstream.TestSerialNumberFromConsumer unit
+priv fn js_consumer_serials() needs { TestHost } fails { Error } {
+    for prefix in ["prefix", "prefix_with_underscores"] {
+        let serial: u64 = if prefix == "prefix" { 5 } else { 12 }
+        let state = OrderedState { config: OrderedConfig {}, prefix: prefix.clone(), serial }
+        let cfg = ordered_config(state)
+        check(cfg.name == "${prefix}_$serial", "ordered consumer serial")?
+        check(ordered_serial(cfg.name) == serial, "incorrect consumer serial")?
+        let key = Consumer { stream: "S", name: cfg.name.clone() }
+        let md = parse_metadata(r"$JS.ACK.S.C.1.1.1.1.0")?
+        let invalid_names = ["prefix", "prefix_", "prefix_abc", ""]
+        for i in 0..invalid_names.len() {
+            md.consumer = invalid_names[i].clone()
+            check(!accept_ordered(mut state, key, md.as_view()), "accepted consumer ${md.consumer}")?
+            check(ordered_serial(md.consumer) == 0, "expected zero serial")?
+            if serial == 5 { row_ok(i + 2) }
+        }
+        md.consumer = cfg.name.clone()
+        check(accept_ordered(mut state, key, md.as_view()), "rejected current serial")?
+        row_ok(if serial == 5 { 0 } else { 1 })
+        let before = std.perf.heap_allocs()
+        for n in 2..102 {
+            check(ordered_serial(cfg.name) == serial, "incorrect serial")?
+            md.consumer_seq = n
+            md.stream_seq = n
+            check(accept_ordered(mut state, key, md.as_view()), "rejected valid serial")?
+        }
+        let count = std.perf.heap_allocs() - before
+        check(count == 0, "$count allocations during 100 ordered consumer name checks")?
+    }
+    row_ok(6)
+}

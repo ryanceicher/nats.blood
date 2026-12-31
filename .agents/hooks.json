@@ -1,0 +1,16 @@
+{
+  "nats-git": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ../tools/agent_git.py || python -I ../tools/agent_git.py || printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"Install Python 3.11 and check tools/agent_git.py.\"}' || echo {\"decision\":\"deny\",\"reason\":\"Check Python and tools/agent_git.py.\"}",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

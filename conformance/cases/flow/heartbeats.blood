@@ -1,0 +1,106 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn heartbeat_stream(prefix: bool) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, stream_spec("TEST", "foo"))?
+    let payload = repeated("A", 1024)
+    for i in 0..16536 {
+        if prefix { let _ = js.publish(mut c, "foo", "i:$i/$payload")? }
+        else { let _ = js.publish(mut c, "foo", payload)? }
+    }
+}
+
+priv fn heartbeat_config(context: bool) -> ConsumerConfig {
+    let cfg = ConsumerConfig {
+        filter_subject: "foo", ack_wait: 30000000000, idle_heartbeat: 100000000, max_deliver: 1, flow_control: true,
+    }
+    if context { cfg.durable_name = "bar"; cfg.max_deliver = 0 }
+    cfg
+}
+
+priv fn verify_fc(info: ConsumerInfo, heartbeat: u64) fails { Error } {
+    check(info.config.flow_control, "flow control disabled")?
+    check(info.config.idle_heartbeat == heartbeat, "wanted $heartbeat ns idle heartbeat, got ${info.config.idle_heartbeat}")?
+}
+
+priv fn no_empty_delivery(m: Message) fails { Error } {
+    check(!m.data.is_empty(), "unexpected empty delivery, status ${m.headers.status} ${m.headers.description}")?
+}
+
+priv fn heartbeat_sync(bus: SharedClient, context: bool)
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = JetStream { timeout_ms: 10000 }.shared()
+        let sub = js.subscribe_push("TEST", heartbeat_config(context))?
+        defer release_shared_push(move sub)
+        verify_fc(js.consumer_info(sub.consumer)?, 100000000)?
+        let end = deadline_ms(10000)
+        for i in 0..16536 {
+            let ms = remaining_ms(end)?
+            let m = sub.next(if context { ms } else { std.num.min(1000u64, ms) }) catch {
+                e => fail js_diagnostic(move e, "sync subscription after $i messages"),
+            }
+            if i == 0 { let _ = m.metadata()? }
+            no_empty_delivery(m)?
+            if i == 0 || context { m.ack_shared()? } else { m.double_ack_shared(10000)? }
+        }
+        // Four heartbeats should pass while there is no application read.
+        wait_ms(400)?
+        let until = deadline_ms(if context { 1000 } else { 5000 })
+        while std.sys.Clock.now() < until {
+            let ms = remaining_ms(until)?
+            let m = sub.next(if context { ms } else { std.num.min(200u64, ms) }) catch {
+                Error { kind: .Timeout, .. } => break,
+                e => fail e,
+            }
+            no_empty_delivery(m)?
+            if m.metadata()?.num_pending == 0 { break }
+        }
+    }
+}
+
+// @go test/norace.TestNoRaceJetStreamPushFlowControlHeartbeats_SubscribeSync js
+priv fn norace_sync() needs { TestHost } fails { Error } {
+    heartbeat_stream(true)?
+    let errors = ""
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        go_row(mut errors, 0, try heartbeat_sync(bus, false))
+        scope { go_row(mut errors, 1, try heartbeat_sync(bus, true)) }
+    }?
+    check(errors.is_empty(), errors)?
+}
+
+priv fn heartbeat_callback(bus: SharedClient) needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = JetStream { timeout_ms: 10000 }.shared()
+        let ch = std.sync.Channel.new<Message>(16536)
+        defer std.sync.Channel.release(move ch)
+        let sub = js.subscribe_push("TEST", ConsumerConfig { filter_subject: "foo", flow_control: true, idle_heartbeat: 100000000 })?
+        defer release_shared_push(move sub)
+        verify_fc(js.consumer_info(sub.consumer)?, 100000000)?
+        let end = deadline_ms(10000)
+        sub.auto_acknowledge(true)
+        while ch.len() < 16536 && std.sys.Clock.now() < end {
+            let outcome = try sub.consume(1000) { m =>
+                let _ = remaining_ms(end)?
+                no_empty_delivery(m)?
+                check(ch.try_send(m.clone()).is_ok(), "callback queue full")?
+                .Continue
+            }
+            if outcome is .Err(e) && e.kind != .Timeout { fail e.clone() }
+        }
+        check(ch.len() == 16536, "callback received ${ch.len()} of 16536 messages")?
+        while bus.next_event() is .Some(event) {
+            if event.error() is .Some(err) { fail err.clone() }
+        }
+    }
+}
+
+// @go test/norace.TestNoRaceJetStreamPushFlowControlHeartbeats_SubscribeAsync js
+priv fn norace_callback() needs { TestHost } fails { Error } {
+    heartbeat_stream(false)?
+    with_shared(opts()?, SharedOptions {}) { bus => heartbeat_callback(bus)? }?
+}

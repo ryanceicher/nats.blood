@@ -1,0 +1,274 @@
+namespace nats
+
+/// An iterator backed by the shared driver. A backlog is read in bounded
+/// batches. When caught up, a single waiting pull returns as soon as the
+/// first message arrives, including on an otherwise quiet subscription.
+/// Setting either prefetch threshold enables streaming with two inboxes.
+pub linear struct SharedMessages {
+    consumer: Consumer,
+    initial_pending: u64 = 0,
+    delivered: u64 = 0,
+    recoveries: u64 = 0,
+    priv js: SharedJetStream,
+    priv opts: ConsumeOptions,
+    priv ordered: Option<OrderedState> = .None,
+    priv queued: Vec<Message> = [],
+    priv terminal: Option<Error> = .None,
+    priv draining: bool = false,
+    priv reconnecting: bool = false,
+    priv renew_ordered: bool = false,
+    priv previous_consumer: Option<Consumer> = .None,
+    priv cleanup_error: Option<Error> = .None,
+    priv retry_at: u64 = 0,
+    priv backlog: u64 = 0,
+    priv snapshot_only: bool = false,
+    priv streaming: bool = false,
+    priv rolling_priority: bool = false,
+    priv remote: Vec<RemotePull> = [],
+}
+
+pub fn SharedJetStream.messages(s: SharedJetStream, key: Consumer, options: ConsumeOptions)
+    -> SharedMessages fails { Error } {
+    validate_consumer(key)?
+    let _ = fetch_heartbeat(options.fetch)?
+    validate_consume(options)?
+    SharedMessages { consumer: key.clone(), js: s.clone(), opts: options.clone() }
+}
+
+pub fn SharedJetStream.ordered_messages(s: SharedJetStream, stream: str, cfg: OrderedConfig, options: ConsumeOptions)
+    -> SharedMessages needs { Messaging, std.sys.Random } fails { Error } {
+    validate_consume(options)?
+    ordered_fetch_options(options.fetch)?
+    let p = s.ordered_consumer(stream, cfg)?
+    p.into_messages_shared(options)?
+}
+
+/// Locally buffered deliveries only. pending() also includes the driver.
+pub fn SharedMessages.buffered(feed: SharedMessages) -> u64 { feed.queued.len() }
+pub fn SharedMessages.pin_id(feed: SharedMessages) -> str { feed.opts.fetch.pin_id.clone() }
+pub fn SharedMessages.is_closed(feed: SharedMessages) -> bool {
+    (feed.draining && feed.queued.is_empty() && feed.remote.is_empty() && feed.terminal.is_none()) ||
+    (feed.opts.stop_after > 0 && feed.delivered >= feed.opts.stop_after)
+}
+
+pub fn SharedMessages.drain(mut feed: SharedMessages) needs { Pulls } fails { Error } {
+    if feed.draining { return }
+    if !feed.remote.is_empty() {
+        let other: Option<DeliveryInbox> = if feed.remote.len() > 1 { Option.Some(feed.remote[1].inbox) } else { Option.None }
+        Pulls.drain_pull(feed.remote[0].inbox, other)?
+        for pull in mut feed.remote {
+            pull.draining = true
+            disarm_progress(mut pull.progress)
+        }
+    }
+    feed.draining = true
+}
+
+pub fn SharedMessages.stop(mut feed: SharedMessages) needs { Pulls } {
+    retire_remote(mut feed.remote)
+    feed.draining = true
+    feed.queued = []
+    feed.terminal = .None
+}
+
+priv fn shared_refill(mut feed: SharedMessages, deadline: u64)
+    needs { Pulls, std.sys.Clock } fails { Error } {
+    let fetch = bounded_fetch(feed.opts, feed.delivered)
+    let budget = remaining_ms(deadline)?
+    if feed.backlog > 0 && !fetch.no_wait && fetch.group.is_empty() {
+        fetch.batch = std.num.min(fetch.batch, feed.backlog)
+        fetch.no_wait = true
+        fetch.heartbeat_ms = .None
+    } else if !fetch.no_wait {
+        fetch.batch = 1
+        fetch.wait_ms = std.num.min(budget, fetch.wait_ms)
+        if (fetch.heartbeat_ms ?? 0) > fetch.wait_ms / 2 { fetch.heartbeat_ms = .Some(0) }
+    }
+    let js = feed.js.clone()
+    js.context.timeout_ms = std.num.min(js.context.timeout_ms, budget)
+    fetch.deadline_ns = std.num.min(fetch.deadline_ns, deadline)
+    let batch = js.fetch(feed.consumer, fetch)?
+    // A purge can remove all remaining keys between two pages. The
+    // initial pending count is only an estimate, so a confirmed empty
+    // no-wait response completes finite snapshots without an idle pull.
+    if feed.opts.fetch.no_wait || (feed.snapshot_only && fetch.no_wait &&
+       batch.messages.is_empty() && batch.error.is_none()) { feed.draining = true }
+    feed.opts.fetch.pin_id = batch.pin_id
+    feed.terminal = batch.error
+    feed.queued = batch.messages
+    feed.queued.reverse()
+    feed.backlog = 0
+}
+
+// Apply the local effects of a terminal reply even if time is up. The
+// replacement consumer requires a network call and can wait until next().
+priv fn reset_shared_feed(mut feed: SharedMessages) needs { Pulls } {
+    retire_remote(mut feed.remote)
+    feed.queued.clear()
+    feed.terminal = .None
+    feed.opts.fetch.pin_id = ""
+    feed.recoveries += 1
+    feed.renew_ordered = feed.ordered.is_some()
+}
+
+priv fn replace_shared_consumer(mut feed: SharedMessages, deadline: u64)
+    needs { Messaging, std.sys.Clock, std.sys.Random } fails { Error } {
+    let .Some(previous_state) = feed.ordered else { fail invalid("missing ordered consumer state") }
+    // A lost CREATE reply can be retried with the same name and config.
+    let state = previous_state.clone()
+    let cfg = next_ordered_config(mut state)?
+    let js = feed.js.clone()
+    js.context.timeout_ms = std.num.min(js.context.timeout_ms, remaining_ms(deadline)?)
+    let info = js.create_consumer(feed.consumer.stream, cfg)?
+    feed.ordered = .Some(state)
+    feed.renew_ordered = false
+    feed.previous_consumer = .Some(std.mem.replace(mut feed.consumer, info.consumer()))
+    feed.backlog = info.num_pending
+}
+
+// CREATE can use the whole wait budget. Keep the previous name until a
+// subsequent read or release can send DELETE, without reissuing CREATE.
+priv fn retire_previous_consumer(mut feed: SharedMessages, deadline: u64)
+    needs { Messaging, std.sys.Clock } fails { Error } {
+    let js = feed.js.clone()
+    // After failover, the old single-replica consumer may have no leader
+    // to answer DELETE. Split the remaining wait with the new pull.
+    let budget = remaining_ms(deadline)?
+    js.context.timeout_ms = std.num.min(js.context.timeout_ms, std.num.max(1u64, budget / 2))
+    let .Some(previous) = feed.previous_consumer.take() else { return }
+    if (try js.delete_consumer(previous)) is .Err(e) && !e.is_not_found() {
+        if e.kind != .Timeout { fail e }
+        // The replacement is live. Report the first uncertain cleanup on
+        // release instead of resetting the replacement or losing the error.
+        if feed.cleanup_error.is_none() { feed.cleanup_error = .Some(e) }
+    }
+}
+
+priv fn shared_read(mut feed: SharedMessages, deadline: u64) -> Option<Message>
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    if feed.is_closed() { return .None }
+    if !feed.draining {
+        await_pull_retry(mut feed.retry_at, deadline)?
+        if feed.reconnecting {
+            Pulls.await_connection(deadline)?
+            reset_shared_feed(mut feed)
+            feed.reconnecting = false
+        }
+        if feed.renew_ordered { replace_shared_consumer(mut feed, deadline)? }
+        if feed.previous_consumer.is_some() { retire_previous_consumer(mut feed, deadline)? }
+    }
+    if feed.queued.is_empty() && feed.terminal.is_none() &&
+       (uses_prefetch(feed.opts) || (!feed.opts.fetch.no_wait && (feed.streaming || !feed.opts.fetch.group.is_empty()))) {
+        return shared_stream_read(mut feed, deadline)?
+    }
+    loop {
+        if feed.is_closed() { return .None }
+        if (try feed.queued.pop()) is .Ok(msg) {
+            if !advance_ordered(mut feed.ordered, feed.consumer, msg)? {
+                fail Error { kind: .SequenceMismatch, reason: "ordered consumer sequence mismatch" }
+            }
+            feed.delivered += 1
+            if feed.queued.is_empty() && (try msg.metadata_view()) is .Ok(meta) { feed.backlog = meta.num_pending }
+            return .Some(msg)
+        }
+        if feed.terminal.take() is .Some(e) { fail e }
+        shared_refill(mut feed, deadline)?
+    }
+}
+
+pub fn SharedMessages.next(mut feed: SharedMessages, timeout_ms: u64) -> Option<Message>
+    needs { Messaging, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    shared_next_until(mut feed, deadline_ms(timeout_ms))?
+}
+
+priv fn shared_next_until(mut feed: SharedMessages, deadline: u64)
+    -> Option<Message> needs { Messaging, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    let failures: u64 = 0
+    loop {
+        let result = try shared_read(mut feed, deadline)
+        match result {
+            .Ok(value) => return value,
+            .Err(e) => {
+                if !feed.draining && failures < feed.opts.max_recoveries && !feed.opts.fetch.group.is_empty() &&
+                   feed.remote.len() == 2 &&
+                   lost_priority_pull(feed.remote[0].progress, feed.remote[1].progress, e, deadline,
+                                      feed.opts.error_on_missing_heartbeat) is .Some(index) {
+                    if feed.remote.try_remove(index) is .Some(old) { Pulls.release_pull(old.inbox) }
+                    feed.recoveries += 1
+                    failures += 1
+                    continue
+                }
+                let expired = e.kind == .Timeout && !feed.remote.is_empty() && deadline > feed.remote[0].progress.deadline
+                if e.kind == .Closed || (e.kind == .Deleted && feed.ordered.is_none()) {
+                    feed.stop()
+                    fail e
+                }
+                let retry_pull = e.kind == .NoResponders && (feed.ordered.is_some() ||
+                    (!feed.opts.fetch.no_wait && !feed.opts.error_on_missing_heartbeat))
+                let reset = e.is_pin_mismatch() || expired || e.kind == .Disconnected || retry_pull ||
+                    (e.kind == .MissedHeartbeat && !feed.opts.error_on_missing_heartbeat) ||
+                    (feed.ordered.is_some() && (e.kind == .Deleted || e.kind == .SequenceMismatch))
+                if !reset || feed.draining || failures >= feed.opts.max_recoveries { fail e }
+                failures += 1
+                // A closed socket is not a failed attempt to reopen the
+                // consumer. Wait on the same driver, including across short
+                // next calls, before replacing an ordered consumer.
+                if e.kind == .Disconnected {
+                    feed.reconnecting = true
+                    let _ = remaining(deadline)?
+                    if feed.opts.report_disconnects && e.code == 409 { fail e }
+                    continue
+                }
+                if e.kind == .NoResponders && feed.ordered.is_none() {
+                    // A 503 consumes the terminal frame. Retire the failed
+                    // inbox and schedule any backoff before testing the
+                    // caller's deadline. A prefetched successor stays live.
+                    if feed.remote.try_remove(0) is .Some(old) { Pulls.release_pull(old.inbox) }
+                    feed.recoveries += 1
+                    if feed.remote.is_empty() { feed.retry_at = next_pull_retry(failures) }
+                    let _ = remaining(deadline)?
+                    continue
+                }
+                reset_shared_feed(mut feed)
+                let _ = remaining(deadline)?
+            },
+        }
+    }
+}
+
+pub fn SharedMessages.consume(mut feed: SharedMessages, idle_ms: u64, handle: (mut Message) -> Flow fails E)
+    -> u64 needs { Messaging, Pulls, std.sys.Random, std.sys.Clock } fails { Error, E } {
+    let count: u64 = 0
+    while feed.next(idle_ms)? is .Some(m) {
+        count += 1
+        match handle(mut m)? {
+            .Continue => {},
+            .Drain => feed.drain()?,
+            .Stop => { feed.stop(); break },
+        }
+    }
+    count
+}
+
+/// Release the iterator, deleting an ordered ephemeral consumer if present.
+/// Reports deletion failures, including an unanswered cleanup during recovery.
+pub fn release_shared_messages(move feed: SharedMessages) -> Option<Error> needs { Messaging, Pulls } {
+    retire_remote(mut feed.remote)
+    let SharedMessages { ordered, js, consumer, previous_consumer, cleanup_error, .. } = feed
+    let error = cleanup_error
+    if previous_consumer is .Some(old) && (try js.delete_consumer(old)) is .Err(e) && !e.is_not_found() {
+        error = .Some(e)
+    }
+    if ordered.is_some() && (try js.delete_consumer(consumer)) is .Err(e) && !e.is_not_found() {
+        return .Some(e)
+    }
+    error
+}
+
+
+priv fn shared_watch(js: JetStream, stream: str, filters: Vec<str>, opts: WatchOptions)
+    -> SharedMessages needs { Messaging, std.sys.Random } fails { Error } {
+    let config = watch_config(filters, opts)?
+    let consume = watch_options(js)
+    js.shared().ordered_messages(stream, config, consume)?
+}

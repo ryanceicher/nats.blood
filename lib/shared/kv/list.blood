@@ -1,0 +1,37 @@
+namespace nats
+
+/// Incremental key-only snapshots. Stop early or read to .None, then
+/// release_shared_key_lister to remove the ordered consumer on the broker.
+pub linear struct SharedKeyLister {
+    priv watcher: SharedKeyWatcher,
+}
+
+pub fn SharedKeyValue.list_keys_filtered(kv: SharedKeyValue, filters: Vec<str>)
+    -> SharedKeyLister needs { Messaging, std.sys.Random } fails { Error } {
+    let opts = WatchOptions { meta_only: true, ignore_deletes: true }
+    let watcher = kv.watch_filtered(filters, opts)?
+    watcher.feed.snapshot_only = true
+    SharedKeyLister { watcher }
+}
+
+pub fn SharedKeyValue.list_keys(kv: SharedKeyValue)
+    -> SharedKeyLister needs { Messaging, std.sys.Random } fails { Error } {
+    kv.list_keys_filtered([])?
+}
+
+pub fn SharedKeyLister.next(mut lister: SharedKeyLister, timeout_ms: u64)
+    -> Option<str> needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    if std.tasks.scope_cancelled() { lister.stop(); fail caller_cancelled() }
+    if lister.watcher.is_closed() { return .None }
+    match lister.watcher.next(timeout_ms)? {
+        .Entry(entry) => .Some(entry.key),
+        .Ready => { lister.stop(); .None },
+    }
+}
+
+pub fn SharedKeyLister.stop(mut lister: SharedKeyLister) needs { Pulls } { lister.watcher.stop() }
+
+pub fn release_shared_key_lister(move lister: SharedKeyLister) -> Option<Error> needs { Messaging, Pulls } {
+    let SharedKeyLister { watcher } = lister
+    release_shared_watcher(move watcher)
+}

@@ -1,0 +1,159 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/conn.TestNewServers join-third
+priv fn new_server_notifications() needs { TestHost } fails { Error } {
+    wait_ms(500)?
+    let third = "nats://${setting("PORT_ADDR_2")?}"
+    let o = opts()?
+    let clients: Vec<Client> = []
+    defer std.Vec.drain_with(move clients) { move c => close(move c) }
+    let observers: Vec<EventListener> = []
+    defer std.Vec.drain_with(move observers) { move e => release_listener(move e) }
+    let filter = EventFilter { kinds: [.Discovered] }
+    for i in 0..3 {
+        let listeners = new_listeners()
+        defer release_listeners(move listeners)
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        if i != 1 { observers.push(add_listener(listeners, filter)?) }
+        let c = connect_listening(o, listeners, stop)?
+        errdefer close(move c)
+        if i == 1 { observers.push(watch_events(c, filter)?) }
+        let end = deadline_ms(5000)
+        while servers(c).len() != 2 { let _ = poll(mut c, remaining_ms(end)?)? }
+        clients.push(move c)
+    }
+    wait_ms(500)?
+    for c in mut clients { flush(mut c)? }
+    let early = 0u64
+    for e in observers {
+        while e.pending() != 0 { let _ = e.next(1000)?; early += 1 }
+    }
+    control("start 2")?
+    for c in mut clients {
+        let end = deadline_ms(5000)
+        while servers(c).len() != 3 { let _ = poll(mut c, remaining_ms(end)?)? }
+    }
+    for e in observers {
+        check(await_kind(e, .Discovered, 1000)?.detail == third, "missing new server")?
+    }
+    check(early == 0, "$early discovery notifications for initial pool")?
+}
+
+// @go test/conn.TestGetClientID cid
+priv fn client_id_change() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    let target = setting("PORT_ADDR_1")?
+    o.reconnect_wait_ms = 50
+    o.max_reconnect = std.u64.MAX
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        let id = bus.client_id()?
+        check(id != 0, "missing client id")?
+        control("start 1")?
+        wait_pool(bus, 2)?
+        check(bus.client_id()? == id, "gossip changed current client id")?
+        let other = connect_url(target)?
+        defer close(move other)
+        control("stop 0")?
+        let _ = await_kind(events, .Reconnected, 3000)?
+        let new_id = bus.client_id()?
+        check(new_id != 0 && new_id != id, "expected a new client id after failover")?
+        stop_observed(bus)?
+        want_error(try bus.server_info(), .Closed)?
+        want_error(try bus.client_id(), .Closed)?
+    }?
+    let c = connect_url(setting("PORT_NO_CID")?)?
+    defer close(move c)
+    check(server_info(c).client_id == 0, "server omitted client id")?
+    want_error(try client_id(c), .Unsupported)?
+}
+
+priv fn stale_cycles(maximum: i64, interval: u64) needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    if maximum < 0 { o.servers = [setting("PORT_PING_NEGATIVE")?] }
+    o.apply([.Some(.Heartbeat { interval_ms: interval, max_outstanding: maximum }), .Some(.Timeout(100))])?
+    o.reconnect_wait_ms = 200
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        for i in 0..4 {
+            if i > 0 { let _ = await_kind(events, .Reconnected, 2000)? }
+            let start = std.sys.Clock.now()
+            let e = await_kind(events, .Disconnected, 1000)?
+            check(e.cause == .Some(.StaleConnection), "wrong heartbeat error - ${e.detail}")?
+            check(std.sys.Clock.now() - start <= 100000000, "heartbeat reconnect exceeded 100ms")?
+        }
+    }?
+}
+
+// @go test/cluster.TestPingReconnect wire.ping-cycles
+priv fn missed_ping_cycles() needs { TestHost } fails { Error } {
+    stale_cycles(1, 40)?
+    stale_cycles(-1, 50)?
+}
+
+// @go test/cluster.TestUserInfoEntryCountsTowardMaxReconnects wire.userinfo-budget
+priv fn bounded_credential_discovery() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.max_reconnect = 3
+    o.reconnect_wait_ms = 10
+    let bus = SharedClient.new(32, 1000)?
+    defer release_shared(move bus)
+    let events = bus.watch_events(EventFilter {})?
+    defer release_listener(move events)
+    scope {
+        let worker = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move worker) }
+        bus.flush()?
+        let _ = await_kind(events, .Closed, 5000)?
+        expect_closed(bus)?
+    }
+}
+
+priv layer AdvertisedToken: Login {
+    fn read(_identity: Identity, _url: str) -> LoginValue fails { Error } { .Token("tok") }
+}
+
+priv layer AdvertisedJWT: Signer {
+    fn sign(_identity: Identity, _nonce: str) -> UserProof fails { Error } {
+        UserProof { jwt: "jwt", signature: "c2ln" }
+    }
+}
+
+priv fn discovered_login(o: Options) -> bool needs { Network } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    flush(mut c)?
+    let peers = discovered_servers(c)
+    if peers.len() != 1 { return false }
+    want_error(try pump(mut c, deadline_ms(1000)), .Disconnected)?
+    reconnect(mut c, 2000)?
+    check(connected_url(c) == peers[0], "did not select discovered endpoint")?
+    true
+}
+
+// @go test/cluster.TestDiscoveredServerCredentials wire.advertised-creds
+priv fn advertised_credentials() needs { TestHost } fails { Error } {
+    let addr = setting("NATS_ADDR")?
+    let errors = ""
+    for i in 0..11 {
+        let o = quick_options()?
+        o.reconnect_wait_ms = 10
+        match i {
+            0 | 4 | 6 | 7 | 10 => o.servers = ["nats://alice:secret@$addr"],
+            1 => { o.user = "alice"; o.password = "secret" },
+            2 => o.token = "tok",
+            5 => o.servers = ["nats://tok@$addr"],
+            8 => o.identity = .Login("token"),
+            9 => o.identity = .External("jwt"),
+            _ => {},
+        }
+        provide { AdvertisedToken, AdvertisedJWT } {
+            go_row(mut errors, i, try check(discovered_login(o)?, "discarded advertised address"))
+        }
+    }
+    check(errors.is_empty(), errors)?
+}

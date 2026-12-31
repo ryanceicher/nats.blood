@@ -1,0 +1,64 @@
+namespace nats
+
+/// Apply custom limits before the first delivery. A nonzero auto_limit
+/// puts SUB and its corresponding UNSUB in the same protocol write.
+pub struct SubscriptionOptions {
+    subject: str,
+    queue: str = "",
+    auto_limit: u64 = 0,
+    limits: Option<PendingLimits> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SubscriptionType { Sync, Callback, Channel }
+
+/// Snapshot of an application subscription. Internal JetStream and request
+/// inboxes are not exposed as ordinary subscriptions.
+pub struct SubscriptionInfo {
+    sid: u64,
+    subject: str,
+    queue: str,
+    kind: SubscriptionType,
+    status: SubscriptionStatus,
+    stats: SubscriptionStats,
+}
+
+pub fn subscription_info(c: Client, sid: u64) -> SubscriptionInfo fails { Error } {
+    let .Some(sub) = c.subs.get_view(sid) else { fail no_subscription() }
+    if sub.internal { fail no_subscription() }
+    let kind = if sub.output != 0 { SubscriptionType.Channel }
+               else if sub.stats.listening { SubscriptionType.Callback } else { SubscriptionType.Sync }
+    SubscriptionInfo {
+        sid, kind, subject: sub.subject.clone(), queue: sub.queue.clone(),
+        status: subscription_status(c, sid), stats: sub.stats.clone(),
+    }
+}
+
+priv fn install_subscription(mut c: Client, opts: SubscriptionOptions) -> u64 fails { Error } {
+    let sid = start_subscription(mut c, opts.subject, opts.queue, opts.auto_limit)?
+    errdefer retire(mut c, sid)
+    if opts.limits is .Some(limits) { set_pending_limits(mut c, sid, limits)? }
+    sid
+}
+
+pub fn subscribe_with(mut c: Client, opts: SubscriptionOptions) -> u64 needs { Network } fails { Error } {
+    let sid = install_subscription(mut c, opts)?
+    errdefer forget(mut c, sid)
+    send_pending(mut c)?
+    event(mut c, Event { kind: .SubscriptionActive, sid })
+    sid
+}
+
+/// Wait for the server before invoking the callback. On an error the local
+/// subscription is retired immediately and UNSUB is left for the next write.
+@inline
+pub fn with_subscription<R>(mut c: Client, opts: SubscriptionOptions, body: (mut Client, u64) -> R fails E)
+    -> R needs { Network } fails { Error, E } {
+    let sid = subscribe_with(mut c, opts)?
+    errdefer retire(mut c, sid)
+    flush(mut c)?
+    if subscription_stats(c, sid)?.denied { fail denied_error() }
+    let value = body(mut c, sid)?
+    if is_subscribed(c, sid) { unsubscribe(mut c, sid)? }
+    value
+}

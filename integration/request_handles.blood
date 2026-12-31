@@ -1,0 +1,87 @@
+namespace verify
+
+priv fn buffered_requests() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "buffered")?
+    let headers = nats.Headers {}
+    headers.add("Original", "yes")?
+    let a = nats.request_buffered(mut c, "buffered", headers, "a", 1500)?
+    let b = nats.request_buffered(mut c, "buffered", headers, "b", 1500)?
+    expect(nats.buffered(c) > 0, "buffered request forced an immediate write")?
+    let first = nats.next_for(mut c, sid, 1000)?
+    let second = nats.next_for(mut c, sid, 1000)?
+    expect(first.headers.get("Original") == "yes" && second.text()? == "b", "buffered request headers")?
+    nats.respond(mut c, second, "two")?
+    nats.respond(mut c, first, "one")?
+    expect(nats.finish_request(mut c, a)?.text()? == "one", "first response")?
+    expect(nats.finish_request(mut c, b)?.text()? == "two", "second response")?
+    let third = nats.request_buffered(mut c, "buffered", headers, "c", 1000)?
+    nats.cancel_request(mut c, third)?
+    expect(nats.next_for(mut c, sid, 1000)?.text()? == "c", "retracted buffered publication")?
+    expect((try nats.finish_request(mut c, third)).is_err(), "wait after cancellation")?
+    nats.unsubscribe(mut c, sid)?
+    let silent = nats.request_buffered(mut c, "buffered", headers, "x", 1000)?
+    let missing = try nats.finish_request(mut c, silent)
+    expect(missing is .Err(nats.Error { kind: .NoResponders, .. }), "buffered no responders")?
+    expect(nats.num_subscriptions(c) == 0, "buffered SID leak")?
+}
+
+priv fn async_order(bus: nats.SharedClient, sid: u64) needs { std.sys.Clock } fails { nats.Error } {
+    let headers = nats.Headers {}
+    headers.set("Correlation", "first")?
+    let a = bus.request_async("jobs", headers, "one", 2000)?
+    defer nats.release_shared_request(bus, move a)
+    let b = bus.request_async_msg(nats.Message.new("jobs", "two"), 2000)?
+    defer nats.release_shared_request(bus, move b)
+    let first = bus.next_for(sid, 500)?
+    let second = bus.next_for(sid, 500)?
+    expect(first.headers.get("Correlation") == "first" && second.text()? == "two", "request order")?
+    expect(!a.ready() && a.wait_timeout(bus, 0)?.is_none(), "false readiness")?
+    expect(a.wait_timeout(bus, 10)?.is_none() && !a.finished(), "short wait changed deadline")?
+    bus.respond(second, "second")?
+    bus.flush()?
+    let .Some(reply) = b.wait_timeout(bus, 200)? else { fail invalid("lost fast reply") }
+    expect(reply.text()? == "second" && b.finished() && !a.ready(), "out of order response")?
+    bus.respond(first, "first")?
+    expect(a.wait(bus)?.text()? == "first" && a.finished(), "lost slow reply")?
+    expect((try a.wait(bus)) is .Err(nats.Error { kind: .Closed, .. }), "response returned twice")?
+}
+
+priv fn async_abandon(bus: nats.SharedClient, sid: u64) needs { std.sys.Clock } fails { nats.Error } {
+    let a = bus.request_async("jobs", nats.Headers {}, "a", 2000)?
+    defer nats.release_shared_request(bus, move a)
+    let b = bus.request_async("jobs", nats.Headers {}, "b", 2000)?
+    let first = try bus.next_for(sid, 1000)
+    let second = try bus.next_for(sid, 1000)
+    nats.release_shared_request(bus, move b)
+    a.cancel(bus)?
+    a.cancel(bus)?
+    let .Ok(one) = first else { fail invalid("first request missing") }
+    let .Ok(two) = second else { fail invalid("second request missing") }
+    bus.respond(one, "late-a")?
+    bus.respond(two, "late-b")?
+    let c = bus.request_async("jobs", nats.Headers {}, "c", 2000)?
+    defer nats.release_shared_request(bus, move c)
+    let third = bus.next_for(sid, 500)?
+    bus.respond(third, "fresh")?
+    expect(c.wait(bus)?.text()? == "fresh", "received a stale response")?
+    let expires = bus.request_async("jobs", nats.Headers {}, "timeout", 35)?
+    defer nats.release_shared_request(bus, move expires)
+    let _ = bus.next_for(sid, 500)?
+    let result = try expires.wait_timeout(bus, 200)
+    expect(result is .Err(nats.Error { kind: .Timeout, .. }) && expires.finished(), "missing deadline")?
+}
+
+priv fn shared_futures(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    let sid = bus.subscribe("jobs")?
+    async_order(bus, sid)?
+    async_abandon(bus, sid)?
+    bus.unsubscribe(sid)?
+    let request = bus.request_async("jobs", nats.Headers {}, "", 500)?
+    defer nats.release_shared_request(bus, move request)
+    expect((try request.wait(bus)) is .Err(nats.Error { kind: .NoResponders, .. }), "expected status 503")?
+    bus.flush()?
+    let state = bus.snapshot()?
+    expect(state.waiting_calls == 0 && state.subscriptions == 0, "pending async request leak")?
+}

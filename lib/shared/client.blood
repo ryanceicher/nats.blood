@@ -1,0 +1,137 @@
+namespace nats
+
+/// Submit without waiting for the driver. Capacity is checked immediately.
+/// Use flush for a server round trip and next_event for asynchronous errors.
+pub fn SharedClient.post_msg(bus: SharedClient, move m: Message) fails { Error } {
+    validate_subject(m.subject, false)?
+    if !m.reply.is_empty() { validate_subject(m.reply, false)? }
+    submit(bus, Command { job: .Publish(m), deadline: std.u64.MAX, sender: .None })?
+}
+
+pub fn SharedClient.post(bus: SharedClient, subject: str, data: [u8]) fails { Error } {
+    bus.post_msg(Message.new(subject, data))?
+}
+
+pub fn SharedClient.publish_msg(bus: SharedClient, move m: Message) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .Publish(m), bus.timeout_ms)?
+}
+
+pub fn SharedClient.publish(bus: SharedClient, subject: str, data: [u8]) needs { std.sys.Clock } fails { Error } {
+    bus.publish_msg(Message.new(subject, data))?
+}
+
+pub fn SharedClient.respond(bus: SharedClient, m: Message, data: [u8]) needs { std.sys.Clock } fails { Error } {
+    check_reply(m)?
+    bus.publish(m.reply, data)?
+}
+
+pub fn SharedClient.request_msg(bus: SharedClient, move m: Message, timeout_ms: u64) -> Message
+    needs { std.sys.Clock } fails { Error } {
+    let .Message(msg) = call_driver(bus, .Request(m), timeout_ms)? else { fail driver_closed() }
+    msg
+}
+
+pub fn SharedClient.request(bus: SharedClient, subject: str, data: [u8], timeout_ms: u64) -> Message
+    needs { std.sys.Clock } fails { Error } {
+    bus.request_msg(Message.new(subject, data), timeout_ms)?
+}
+
+pub fn SharedClient.queue_subscribe(bus: SharedClient, subject: str, queue: str) -> u64
+    needs { std.sys.Clock } fails { Error } {
+    let job = Job.Subscribe(SubscriptionOptions { subject: subject.clone(), queue: queue.clone() })
+    let .Sid(sid) = call_driver(bus, move job, bus.timeout_ms)? else { fail driver_closed() }
+    sid
+}
+
+pub fn SharedClient.subscribe(bus: SharedClient, subject: str) -> u64 needs { std.sys.Clock } fails { Error } {
+    bus.queue_subscribe(subject, "")?
+}
+
+pub fn SharedClient.unsubscribe(bus: SharedClient, sid: u64) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .Unsubscribe(sid), bus.timeout_ms)?
+}
+
+pub fn SharedClient.auto_unsubscribe(bus: SharedClient, sid: u64, limit: u64) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .Auto { sid, limit }, bus.timeout_ms)?
+}
+
+pub fn SharedClient.next_for(bus: SharedClient, sid: u64, timeout_ms: u64) -> Message
+    needs { std.sys.Clock } fails { Error } {
+    if sid == 0 { fail no_subscription() }
+    let .Message(msg) = call_driver(bus, .Next(sid), timeout_ms)? else { fail driver_closed() }
+    check_responder(msg)?
+    msg
+}
+
+pub fn SharedClient.flush(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .Flush, bus.timeout_ms)?
+}
+
+pub fn SharedClient.stats(bus: SharedClient) -> Stats needs { std.sys.Clock } fails { Error } {
+    let .Stats(value) = call_driver(bus, .Stats, bus.timeout_ms)? else { fail driver_closed() }
+    value
+}
+
+pub fn SharedClient.subscription_stats(bus: SharedClient, sid: u64) -> SubscriptionStats
+    needs { std.sys.Clock } fails { Error } {
+    let .Subscription(value) = call_driver(bus, .SubStats(sid), bus.timeout_ms)? else { fail driver_closed() }
+    value
+}
+
+pub fn SharedClient.server_info(bus: SharedClient) -> ServerInfo needs { std.sys.Clock } fails { Error } {
+    let .Info(value) = call_driver(bus, .Info, bus.timeout_ms)? else { fail driver_closed() }
+    value.take()
+}
+
+pub fn SharedClient.next_event(bus: SharedClient) -> Option<Event> { bus.events.try_recv().ok() }
+
+/// Wait for the first connection or recovery without forcing a dial,
+/// shortening backoff or sending a PING. The timeout includes queueing.
+/// Success describes the driver's state when it answered. Use flush to
+/// confirm a round trip and handle disconnects on subsequent operations.
+pub fn SharedClient.wait_connected(bus: SharedClient, timeout_ms: u64) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .AwaitConnection, timeout_ms)?
+}
+
+pub fn SharedClient.force_reconnect(bus: SharedClient, timeout_ms: u64) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .Reconnect, timeout_ms)?
+}
+
+pub fn SharedClient.inbox(bus: SharedClient) -> str needs { std.sys.Clock } fails { Error } {
+    let .Inbox(subject) = call_driver(bus, .Inbox, bus.timeout_ms)? else { fail driver_closed() }
+    subject
+}
+
+/// Read the earliest pending delivery across public subscriptions.
+pub fn SharedClient.next_timeout(bus: SharedClient, timeout_ms: u64) -> Message
+    needs { std.sys.Clock } fails { Error } {
+    let .Message(msg) = call_driver(bus, .Next(0), timeout_ms)? else { fail driver_closed() }
+    msg
+}
+
+pub fn SharedClient.publish_headers(bus: SharedClient, subject: str, reply: str, headers: Headers, data: [u8])
+    needs { std.sys.Clock } fails { Error } {
+    let m = Message.new(subject, data)
+    m.headers = headers.clone()
+    m.reply = reply.clone()
+    bus.publish_msg(move m)?
+}
+
+pub fn SharedClient.publish_request(bus: SharedClient, subject: str, reply: str, data: [u8])
+    needs { std.sys.Clock } fails { Error } {
+    bus.publish_headers(subject, reply, Headers {}, data)?
+}
+
+pub fn SharedClient.respond_msg(bus: SharedClient, request: Message, move reply: Message)
+    needs { std.sys.Clock } fails { Error } {
+    if request.reply.is_empty() { fail invalid("message has no reply subject") }
+    reply.subject = request.reply.clone()
+    bus.publish_msg(move reply)?
+}
+
+pub fn SharedClient.request_headers(bus: SharedClient, subject: str, headers: Headers, data: [u8], timeout_ms: u64)
+    -> Message needs { std.sys.Clock } fails { Error } {
+    let m = Message.new(subject, data)
+    m.headers = headers.clone()
+    bus.request_msg(move m, timeout_ms)?
+}

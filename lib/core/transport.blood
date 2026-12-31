@@ -1,0 +1,303 @@
+namespace nats
+
+// One owner for all kernel resources. Reconnect swaps the whole Wire, so
+// neither partial protocol frames nor readiness events survive a session.
+priv linear struct Socket {
+    fd: Option<std.os.Fd>,
+    remote: Option<std.sys.SocketAddr>,
+    local: str,
+    multipath: Option<bool> = .None,
+    in_process: bool = false,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent> = [],
+    writable: bool = false,
+    may_have_written: bool = false,
+    establishing: bool = false,
+    interruptible: bool = false,
+    notified: bool = false,
+    no_wait: bool = false,
+}
+
+priv linear struct StreamSocket {
+    socket: Socket,
+    tls: u64 = 0,
+    tls_state: Option<TlsState> = .None,
+    ciphertext: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv linear struct Wire {
+    stream: StreamSocket,
+    ws: WebSocket = WebSocket {},
+    rx: std.bytes.Bytes,
+    pos: u64 = 0,
+    read_size: u64,
+    partial: Fragment = Fragment {},
+}
+
+priv fn deadline_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    deadline_from_ms(std.sys.Clock.now(), ms)
+}
+
+priv fn deadline_from_ms(now: u64, ms: u64) -> u64 {
+    if ms > (std.u64.MAX - now) / 1000000 { return std.u64.MAX }
+    now + ms * 1000000
+}
+
+priv fn remaining(end_ns: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= end_ns { fail timed_out() }
+    end_ns - now
+}
+
+priv fn remaining_ms(deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let ns = remaining(deadline)?
+    1 + (ns - 1) / 1000000
+}
+
+priv fn network_error(e: std.sys.IoError) -> Error {
+    if e.kind == .TimedOut { return timed_out() }
+    Error { kind: .Disconnected, reason: "NATS I/O error: ${e.kind}" }
+}
+
+priv fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    if (try std.sys.Poll.close(mut p)) is .Err(_) { return }
+}
+
+priv fn close_wire(move wire: Wire) needs { Network } {
+    close_ws(mut wire)
+    let Wire { stream, .. } = wire
+    close_tls(mut stream)
+    let StreamSocket { socket, .. } = stream
+    let Socket { fd, poller, .. } = socket
+    close_poll(mut poller)
+    if move fd is .Some(sock) { std.sys.Net.close_quiet(move sock) }
+}
+
+// An initial retry owns the same queues as a reconnect, with no connected
+// descriptor. Creating the poller now lets stop and cancellation use the
+// normal driver lifecycle even before the first successful handshake.
+priv fn waiting_wire(size: u64) -> Wire needs { std.sys.Poll } fails { Error } {
+    let poller = std.sys.Poll.open() catch { e => fail network_error(e) }
+    let socket = Socket { fd: .None, remote: .None, local: "", poller }
+    Wire { stream: StreamSocket { socket }, rx: std.bytes.Bytes.new(), read_size: size }
+}
+
+priv fn watch_socket(move connected: Dialed, size: u64) -> Wire
+    needs { Network } fails { std.sys.IoError } {
+    let Dialed { fd, remote, multipath, in_process } = connected
+    errdefer std.sys.Net.close_quiet(move fd)
+    let local = socket_name(fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    errdefer close_poll(mut poller)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let stream = StreamSocket { socket: Socket { fd: .Some(fd), remote: .Some(remote), local, poller, multipath, in_process } }
+    Wire { stream, rx: std.bytes.Bytes.with_capacity(size), read_size: size }
+}
+
+priv fn dial(ep: Endpoint, options: Options, deadline: u64) -> Wire needs { Network } fails { Error } {
+    if options.provider is .Some(provider) { return provided_wire(ep, options, provider, deadline)? }
+    let policy = policy_for(options, 0)
+    let until = if policy.timeout_ms == 0 { deadline } else { std.num.min(deadline, deadline_ms(policy.timeout_ms)) }
+    // The dialer can outlive a single shared driver. Keep polling here,
+    // in the scope that owns this driver's ConnectionAttempt and wake slot.
+    let connection = if Dialer.routes(ep.host, ep.port, until, options.multipath)? is .Some(routes) {
+        connect_routes(routes.targets, until, policy.fallback_delay_ms, routes.multipath)?
+    } else {
+        Dialer.configured(ep.host, ep.port, until, policy, options.multipath)?
+    }
+    watch_socket(move connection, options.read_buffer) catch { e => fail network_error(e) }
+}
+
+priv fn wait_io(mut w: Socket, write: bool, deadline: u64) needs { Network } fails { Error } {
+    if !write && w.interruptible && (w.notified || w.no_wait) {
+        w.notified = false
+        fail timed_out()
+    }
+    if w.writable != write {
+        let interest = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let .Some(fd) = w.fd else { fail Error { kind: .Disconnected, reason: "no socket" } }
+        std.sys.Poll.modify_fd(mut w.poller, fd.borrow(), std.sys.Token { raw: 1 }, interest) catch { e => fail network_error(e) }
+        w.writable = write
+    }
+    loop {
+        // A normal command cannot interrupt a record. An explicit stop
+        // may abandon a blocked write because this socket will be retired.
+        if (w.establishing || write) && ConnectionAttempt.stopped() { fail driver_closed() }
+        let ns = remaining(deadline)?
+        let count = std.sys.Poll.wait(mut w.poller, mut w.events, .Some(ns)) catch { e => fail network_error(e) }
+        if count == 0 {
+            // Native Poll wakes on scope cancellation even if no file
+            // descriptor is ready. Do not wait again until the deadline.
+            if std.tasks.scope_cancelled() { fail caller_cancelled() }
+            if w.interruptible { fail timed_out() }
+            continue
+        }
+        for i in 0..count {
+            if w.events[i].token.raw == DRIVER_WAKE { w.notified = true }
+        }
+        if !write && w.interruptible && w.notified {
+            w.notified = false
+            fail timed_out()
+        }
+        return
+    }
+}
+
+// A failed synchronous Winsock send can report a reset after the peer
+// received a prefix. Only WouldBlock is safe to retry on that socket.
+priv fn socket_send_failure(mut w: Socket, e: std.sys.IoError) -> Error {
+    if std.os.target() is .Windows { w.may_have_written = true }
+    network_error(e)
+}
+
+priv fn write_socket(mut w: Socket, data: std.bytes.Bytes, deadline: u64) needs { Network } fails { Error } {
+    let offset: u64 = 0
+    while offset < data.len() {
+        // Credential and proxy header providers can exhaust the budget
+        // before the first byte. Recheck after every readiness wait too.
+        // A connected session may still need to send UNSUB or delete an
+        // ephemeral consumer after its surrounding task has been cancelled.
+        if w.establishing {
+            if std.tasks.scope_cancelled() { fail caller_cancelled() }
+            if ConnectionAttempt.stopped() { fail driver_closed() }
+        }
+        let _ = remaining(deadline)?
+        let .Some(fd) = w.fd else { fail Error { kind: .Disconnected, reason: "no socket" } }
+        let sent = std.sys.Net.send_from(fd, data, offset) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_io(mut w, true, deadline)?
+                continue
+            },
+            e => fail socket_send_failure(mut w, e),
+        }
+        if sent == 0 { fail Error { kind: .Disconnected, reason: "short socket write" } }
+        w.may_have_written = true
+        offset += sent
+    }
+}
+
+// Complete both slices, even if the kernel stops partway through either.
+priv fn write_pair(mut w: Socket, first: [u8], second: [u8], deadline: u64) needs { Network } fails { Error } {
+    let offset: u64 = 0
+    while offset < first.len() + second.len() {
+        let _ = remaining(deadline)?
+        let a = std.num.min(offset, first.len())
+        let b = offset - a
+        let .Some(fd) = w.fd else { fail Error { kind: .Disconnected, reason: "no socket" } }
+        let n = std.sys.Net.send_vectored2(fd, first[a..first.len()], second[b..second.len()]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_io(mut w, true, deadline)?
+                continue
+            },
+            e => fail socket_send_failure(mut w, e),
+        }
+        if n == 0 { fail Error { kind: .Disconnected, reason: "short socket write" } }
+        w.may_have_written = true
+        offset += n
+    }
+}
+
+priv fn write_record(mut w: Wire, prefix: std.bytes.Bytes, tail: [u8], deadline: u64)
+    needs { Network } fails { Error } {
+    if tail.len() == 0 { return write_wire(mut w, prefix, deadline)? }
+    if tail.len() < 16384 { fail invalid("direct payload requires a large publication") }
+    // The framing and encryption paths already chunk input. Avoid keeping
+    // a second full copy of the caller's data in the connection write buffer.
+    if w.ws.active {
+        write_ws(mut w, prefix.view_of(), deadline)?
+        write_ws(mut w, tail, deadline)?
+        return write_ws(mut w, "\r\n", deadline)?
+    }
+    if w.stream.tls != 0 {
+        write_tls(mut w.stream, prefix.view_of(), deadline, prefix.len() <= 512)?
+        write_tls(mut w.stream, tail, deadline, true)?
+        return write_tls(mut w.stream, "\r\n", deadline)?
+    }
+    // A large plaintext PUB can use the caller's bytes directly. Keep a
+    // full block for the final write so CRLF doesn't need its own packet.
+    let split = tail.len() - 16384
+    write_pair(mut w.stream.socket, prefix.view_of(), tail[0..split], deadline)?
+    write_pair(mut w.stream.socket, tail[split..tail.len()], "\r\n", deadline)?
+}
+
+priv fn read_socket(mut w: Socket, mut dst: std.bytes.Bytes, size: u64, deadline: u64) needs { Network } fails { Error } {
+    loop {
+        if w.establishing && ConnectionAttempt.stopped() { fail driver_closed() }
+        let _ = remaining(deadline)?
+        let .Some(fd) = w.fd else { fail Error { kind: .Disconnected, reason: "no socket" } }
+        let n = std.sys.Net.recv_upto(fd, mut dst, size) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_io(mut w, false, deadline)?
+                continue
+            },
+            e => fail network_error(e),
+        }
+        if n == 0 { fail Error { kind: .Disconnected, reason: "server closed the connection" } }
+        return
+    }
+}
+
+priv fn write_wire(mut w: Wire, data: std.bytes.Bytes, deadline: u64) needs { Network } fails { Error } {
+    if w.ws.active { return write_ws(mut w, data.view_of(), deadline)? }
+    write_stream(mut w.stream, data, deadline)?
+}
+
+priv fn read_wire(mut w: Wire, deadline: u64) needs { Network } fails { Error } {
+    if w.ws.active { return read_ws(mut w, deadline)? }
+    read_stream(mut w.stream, mut w.rx, w.read_size, deadline)?
+}
+
+priv fn decode_wire(mut w: Wire, limit: u64, mut m: Message) -> Option<Frame> fails { Error } {
+    if w.partial.total != 0 { return .None }
+    w.partial.enabled = true
+    decode_limited(w.rx.view_of(), mut w.pos, limit, mut m, mut w.partial)?
+}
+
+// TCP and TLS can read a known byte count directly into the destination.
+// Include the CRLF and stop exactly there, leaving the next frame untouched.
+priv fn finish_fragment(mut w: Wire, deadline: u64, mut m: Message) needs { Network } fails { Error } {
+    let total = w.partial.total
+    while w.partial.message.data.len() < total {
+        let needed = total - w.partial.message.data.len()
+        if w.ws.active {
+            append_ws_fragment(mut w, needed, deadline)?
+        } else {
+            read_stream(mut w.stream, mut w.partial.message.data, std.num.min(w.read_size, needed), deadline)?
+        }
+    }
+    let bytes = w.partial.message.data.view_of()
+    if bytes[total - 2] != '\r' || bytes[total - 1] != '\n' {
+        fail Error { reason: "bad MSG trailer" }
+    }
+    w.partial.message.data.truncate(total - 2)
+    w.partial.total = 0
+    m = std.mem.replace(mut w.partial.message, Message.empty())
+}
+
+priv fn frame_before(mut w: Wire, deadline: u64, limit: u64, mut m: Message) -> Frame
+    needs { Network } fails { Error } {
+    loop {
+        if w.partial.total == 0 && decode_wire(mut w, limit, mut m)? is .Some(frame) { return frame }
+        if w.partial.total != 0 {
+            finish_fragment(mut w, deadline, mut m)?
+            return .Delivery
+        }
+        compact_input(mut w)
+        read_wire(mut w, deadline)?
+    }
+}
+
+priv fn compact_input(mut w: Wire) {
+    let left = w.rx.len() - w.pos
+    if w.pos == 0 || w.pos < left { return }
+    if w.rx.cap() > 524288 && w.rx.cap() > 4 * w.read_size && left < w.read_size {
+        let smaller = std.bytes.Bytes.with_capacity(w.read_size)
+        if left > 0 { smaller.push_bytes(w.rx.view_range(w.pos, w.rx.len())) }
+        w.rx = smaller
+    } else {
+        if left > 0 { w.rx.copy_within(0, w.pos, left) }
+        w.rx.truncate(left)
+    }
+    w.pos = 0
+}

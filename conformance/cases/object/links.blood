@@ -1,0 +1,105 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn check_object_link(info: ObjectInfo, bucket: str, name: str) fails { Error } {
+    let .Some(link) = info.meta.options.link else { fail invalid("not an object link") }
+    check(link.bucket == bucket && link.name == name && !info.nuid.is_empty() &&
+          info.mtime != "0001-01-01T00:00:00Z", "link to $bucket/$name")?
+}
+
+// @go jetstream/test/object.TestObjectLinks reject-js
+// @go test/object.TestObjectLinks reject-js
+priv fn object_link_cases() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let root = test_store(mut c, "ROOT")?
+    let _ = root.put_bytes(mut c, "A", "AAA")?
+    let _ = root.put_bytes(mut c, "B", "BBB")?
+    let a = root.info(mut c, "A")?
+    let link = root.add_link(mut c, "LA", a)?
+    check_object_link(link, "ROOT", "A")?
+    want_error(try root.add_link(mut c, "LALA", link), .Invalid)?
+    let dir = test_store(mut c, "DIR")?
+    let _ = dir.put_bytes(mut c, "DIR/A", "DIR-AAA")?
+    let _ = dir.put_bytes(mut c, "DIR/B", "DIR-BBB")?
+    let other = dir.info(mut c, "DIR/B")?
+    let foreign = root.add_link(mut c, "DBL", other)?
+    check_object_link(foreign, "DIR", "DIR/B")?
+    let bucket = root.add_bucket_link(mut c, "dir", dir)?
+    check(reader_error(mut c, root, bucket.meta.name)?.kind == .Invalid, "read bucket as object")?
+    check_object_link(bucket, "DIR", "")?
+    check(root.get_string(mut c, "LA")? == "AAA" && root.get_string(mut c, "DBL")? == "DIR-BBB", "link contents")?
+    let b = root.info(mut c, "B")?
+    check_object_link(root.info(mut c, "LA")?, "ROOT", "A")?
+    check_object_link(root.add_link(mut c, "LA", b)?, "ROOT", "B")?
+    check_object_link(root.info(mut c, "dir")?, "DIR", "")?
+    check_object_link(root.add_bucket_link(mut c, "dir", root)?, "ROOT", "")?
+    want_error(try root.add_link(mut c, "", b), .Invalid)?
+    want_error(try root.add_link(mut c, "A", b), .Conflict)?
+    type_rejected("nil_object_link", "type_mismatch")?
+    let .Err(absent) = try root.link<ObjectInfo>(mut c, "Nil Object", .None) else { fail invalid("linked missing object") }
+    check(absent.kind == .Invalid && absent.reason == "object required", "missing object diagnostic")?
+    b.meta.name = ""
+    want_error(try root.add_link(mut c, "Empty Info Name", b), .Invalid)?
+    want_error(try root.add_link(mut c, "Link To Link", foreign), .Invalid)?
+    want_error(try root.add_bucket_link(mut c, "", root), .Invalid)?
+    type_rejected("nil_bucket_link", "type_mismatch")?
+    let .Err(missing) = try root.link<ObjectStore>(mut c, "Nil Bucket", .None) else { fail invalid("linked missing bucket") }
+    check(missing.kind == .Invalid && missing.reason == "bucket required", "missing bucket diagnostic")?
+    root.delete(mut c, "A")?
+    let _ = root.add_link(mut c, "ToDeletedStale", a)?
+    let fresh = root.info_including_deleted(mut c, "A")?
+    want_error(try root.add_link(mut c, "ToDeletedFresh", fresh), .Invalid)?
+}
+
+priv fn linked_stores(mut c: Client, root: ObjectStore, dir: ObjectStore) needs { Network } fails { Error } {
+    let a = root.put_bytes(mut c, "A", "AAA")?
+    let _ = root.add_link(mut c, "SAME", a)?
+    let b = dir.put_bytes(mut c, "A", "BBB")?
+    let _ = root.add_link(mut c, "CROSS", b)?
+}
+
+// @go jetstream/test/object.TestObjectLinksShowDeleted js
+// @go test/object.TestObjectLinksShowDeleted js
+priv fn object_link_tombstones() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let root = test_store(mut c, "ROOT")?
+    let dir = test_store(mut c, "DIR")?
+    linked_stores(mut c, root, dir)?
+    root.delete(mut c, "A")?
+    dir.delete(mut c, "A")?
+    for name in ["A", "SAME", "CROSS"] {
+        check(reader_error(mut c, root, name)?.is_not_found(), "deleted target readable - $name")?
+        let r = root.open_reader_including_deleted(mut c, name)?
+        defer release_reader(mut c, move r)
+        check(r.info.deleted && r.next_chunk(mut c)?.is_none(), "expected tombstone via $name")?
+        row_ok(if name == "A" { 0 } else if name == "SAME" { 1 } else { 2 })
+    }
+}
+
+// @go test/object.TestObjectLinksContext js
+priv fn object_link_cancel() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let root = test_store(mut c, "ROOT")?
+    let dir = test_store(mut c, "DIR")?
+    linked_stores(mut c, root, dir)?
+    let errors = ""
+    let names = ["A", "SAME", "CROSS"]
+    for i in 0..names.len() {
+        let name = names[i]
+        let r = root.open_reader(mut c, name)?
+        defer release_reader(mut c, move r)
+        let data = [0u8; 1]
+        scope {
+            std.tasks.scope_token().cancel()
+            let outcome = try r.read(mut c, mut data)
+            go_row(mut errors, i, try {
+                want_error(outcome, .Cancelled)?
+                check(r.bytes_read == 0, "read data after cancellation via $name")?
+            })
+        }
+    }
+    check(errors.is_empty(), errors)?
+}

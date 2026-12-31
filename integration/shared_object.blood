@@ -1,0 +1,192 @@
+namespace verify
+
+priv fn shared_writer(o: nats.SharedObjectStore, name: str)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let meta = nats.ObjectMeta {
+        name: name.clone(), description: "streaming", options: nats.ObjectMetaOptions { max_chunk_size: 2048 },
+    }
+    let writer = o.begin_upload(meta)?
+    defer { let _ = nats.release_shared_upload(move writer) }
+    let bytes = std.bytes.Bytes.zeroed(100003)
+    for i in 0..bytes.len() / 8 { bytes.put_u64_le(i * 8, i) }
+    writer.write(name)?
+    writer.write(bytes.view_of())?
+    let info = writer.finish()?
+    expect(info.chunks == 50 && info.size == name.len() + bytes.len(), "shared chunk count")?
+    expect(writer.written() == info.size && writer.chunk_size() == 2048, "writer progress")?
+    expect((try writer.finish()) is .Err(nats.Error { kind: .Invalid, .. }), "repeated commit")?
+}
+
+priv fn shared_reader(o: nats.SharedObjectStore, name: str)
+    needs { nats.Messaging, nats.Pulls, std.sys.Random, std.sys.Clock } fails { nats.Error } {
+    let reader = o.open_reader(name)?
+    defer { let _ = nats.release_shared_reader(move reader) }
+    let prefix = [0u8; 1]
+    expect(reader.read(mut prefix)? == 1 && prefix[0] == std.bytes.of_str(name)[0], "wrong first byte")?
+    let .Some(first) = reader.next_chunk()? else { fail invalid("missing first chunk") }
+    expect(std.bytes.eq(first.view_of(), std.bytes.of_str(name)[1..]), "interleaved object chunks")?
+    let bytes = std.bytes.Bytes.zeroed(100003)
+    for i in 0..bytes.len() / 8 { bytes.put_u64_le(i * 8, i) }
+    let pos: u64 = 0
+    let chunk = [0u8; 193]
+    loop {
+        let n = reader.read(mut chunk)?
+        if n == 0 { break }
+        let end = pos + n
+        expect(std.bytes.eq(bytes.view_range(pos, end), chunk[0..n]), "wrong chunk contents")?
+        pos = end
+    }
+    expect(reader.verified && reader.chunks_read == 50 && pos == bytes.len() && reader.failure().is_none(),
+           "unverified read")?
+    expect(reader.bytes_read == bytes.len() + name.len() && reader.next_chunk()?.is_none(), "wrong delivered bytes")?
+}
+
+priv fn interrupted_shared(o: nats.SharedObjectStore)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    let meta = nats.ObjectMeta { name: "race" }
+    let w = o.begin_upload(meta)?
+    defer { let _ = nats.release_shared_upload(move w) }
+    let other = o.begin_upload(meta)?
+    defer { let _ = nats.release_shared_upload(move other) }
+    w.write("incomplete")?
+    other.write("losing")?
+    let _ = o.put_bytes("race", "first")?
+    expect((try other.finish()) is .Err(nats.Error { kind: .Conflict, .. }), "missing upload conflict")?
+}
+
+priv fn shared_pair(o: nats.SharedObjectStore)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, nats.Pulls, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { nats.Error } {
+    scope {
+        let a = fork { shared_writer(o, "one")? }
+        let b = fork { shared_writer(o, "two")? }
+        let first = std.tasks.Task.join(move a)
+        let second = std.tasks.Task.join(move b)
+        result_ok(first)?
+        result_ok(second)?
+    }
+    scope {
+        let a = fork { shared_reader(o, "one")? }
+        let b = fork { shared_reader(o, "two")? }
+        let first = std.tasks.Task.join(move a)
+        let second = std.tasks.Task.join(move b)
+        result_ok(first)?
+        result_ok(second)?
+    }
+}
+
+priv fn object_changes(o: nats.SharedObjectStore)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, nats.Pulls, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { nats.Error } {
+    let watch = o.watch(nats.WatchOptions {})?
+    defer { let _ = nats.release_shared_object_watcher(move watch) }
+    expect(watch.next(1000)? is .Ready, "empty object snapshot")?
+    shared_pair(o)?
+    let names: Vec<str> = []
+    for _ in 0..2 {
+        let .Entry(update) = watch.next(1000)? else { fail invalid("missing watch event") }
+        names.push(update.meta.name)
+    }
+    expect(names.contains("one") && names.contains("two"), "object updates")?
+    watch.stop()
+    expect(watch.is_closed(), "stopped object watch")?
+}
+
+priv fn shared_object_scenario(s: nats.SharedJetStream)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, nats.Pulls, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { nats.Error } {
+    let cfg = nats.ObjectStoreConfig { bucket: "shared", storage: .Memory }
+    let o = s.create_object_store(cfg)?
+    cfg.description = "shared objects"
+    expect(s.update_object_store(cfg)?.status()?.config().description == cfg.description, "store update")?
+    object_changes(o)?
+    expect(o.status()?.info.state.consumer_count == 0, "object consumers leaked")?
+    let big = try o.get_bytes_limited("one", 1000)
+    expect(big is .Err(nats.Error { kind: .MaxPayload, .. }), "unbounded object read")?
+    interrupted_shared(o)?
+    expect(o.status()?.info.state.messages == 104 && o.get_string("race")? == "first", "chunk leak or overwrite")?
+    let other = s.create_or_update_object_store(nats.ObjectStoreConfig { bucket: "links" })?
+    let changed = o.update_meta("one", nats.ObjectMeta { name: "photo", description: "renamed" })?
+    let _ = other.add_link("alias", changed)?
+    expect(other.get_bytes("alias")?.len() == changed.size, "link read")?
+    let _ = other.add_bucket_link("bucket", o)?
+    expect((try other.get_bytes("bucket")) is .Err(nats.Error { kind: .Invalid, .. }), "read bucket as object")?
+    let _ = o.put_bytes("empty", "")?
+    expect(o.get_bytes("empty")?.len() == 0, "empty shared object")?
+    let _ = other.add_link("second", o.info("two")?)?
+    o.delete("two")?
+    expect(o.info_including_deleted("two")?.deleted, "object deletion")?
+    {
+        let marker = other.open_reader_including_deleted("second")?
+        defer { let _ = nats.release_shared_reader(move marker) }
+        expect(marker.info.deleted && marker.info.meta.name == "two" && marker.verified, "shared tombstone")?
+        expect(marker.next_chunk()?.is_none() && marker.failure().is_none(), "shared tombstone EOF")?
+    }
+    expect((try other.get_bytes("second")) is .Err(nats.Error { kind: .Deleted, .. }), "deleted link target")?
+    expect((try other.get_string("second")) is .Err(nats.Error { kind: .Deleted, .. }), "deleted text target")?
+    expect((try other.get_string("absent")) is .Err(nats.Error { kind: .NotFound, .. }), "missing text target")?
+    expect(o.list(false)?.len() == 3 && o.list(true)?.len() == 4, "object listing")?
+    expect(s.object_store_names()?.contains("links") && s.object_stores()?.len() == 2, "bucket listing")?
+    let meta = nats.ObjectMeta { name: "streamed", options: nats.ObjectMetaOptions { max_chunk_size: 64 } }
+    let sent: u64 = 0
+    let info = o.put_from(meta) { out, limit =>
+        if sent < 1027 {
+            expect(limit == 64 - sent % 64, "shared source limit")?
+            out.push_byte((sent % 251).to_u8())
+            sent += 1
+            1u64
+        } else { 0u64 }
+    }?
+    expect(info.chunks == 17 && info.size == sent, "unexpected shared chunks")?
+    let received: u64 = 0
+    let got = o.get_to(meta.name) { bytes =>
+        for b in bytes {
+            expect(b == (received % 251).to_u8(), "shared source mismatch")?
+            received += 1
+        }
+    }?
+    expect(got.digest == info.digest && sent == received, "shared sink verification")?
+    expect((try o.get_string(meta.name)) is .Err(nats.Error { kind: .Invalid, .. }), "accepted non-UTF-8 object")?
+    o.seal()?
+    expect(s.object_store(o.bucket())?.status()?.sealed, "object seal")?
+    s.delete_object_store(o.bucket())?
+    s.delete_object_store("links")?
+}
+
+priv fn shared_objects(bus: nats.SharedClient)
+    needs { std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } { shared_object_scenario(nats.SharedJetStream {})? }
+    expect(bus.snapshot()?.subscriptions == 0, "leaked object inbox")?
+}
+
+priv fn shared_file_roundtrip(s: nats.SharedJetStream)
+    needs { nats.Messaging, nats.Inboxes, nats.ConnectionInfo, nats.Pulls, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { nats.Error, std.sys.IoError } {
+    let store = s.create_object_store(nats.ObjectStoreConfig { bucket: "files", storage: .Memory })?
+    let source = std.sys.Env.var("TEST_SOURCE") ?? ""
+    let target = std.sys.Env.var("TEST_TARGET") ?? ""
+    let info = store.put_file(nats.ObjectMeta { name: "file" }, source)?
+    let saved = store.get_file("file", target)?
+    expect(saved.digest == info.digest, "shared file digest")?
+    info.digest = "SHA-256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    let opts = nats.PublishOptions { rollup: "sub" }
+    let _ = s.publish_with(r"$O.files.M.ZmlsZQ==", std.json.encode(info), opts)?
+    let caught = false
+    try {
+        let _ = store.get_file("file", "$target.keep")?
+    } catch {
+        nats.Error { kind: .DigestMismatch, .. } => { caught = true },
+        _ => ?,
+    }
+    expect(caught, "corrupt shared file accepted")?
+}
+
+priv fn shared_files(bus: nats.SharedClient)
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        shared_file_roundtrip(nats.SharedJetStream {}) catch {
+            std.sys.IoError { kind, .. } => fail invalid("file I/O: $kind"),
+            _ => ?,
+        }
+    }
+}

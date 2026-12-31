@@ -1,0 +1,171 @@
+namespace verify
+
+priv layer Prefer(target: str, mode: str): nats.ReconnectPolicy {
+    fn choose(servers: Vec<nats.Server>, previous: nats.ServerInfo, attempt: u64, suggested: nats.ReconnectChoice)
+        -> nats.ReconnectChoice fails { nats.Error } {
+        expect(!previous.id.is_empty() && attempt == 1 && suggested.index == 0, "unexpected retry context")?
+        expect(servers.len() == 3, "missing candidates")?
+        let index = std.u64.MAX
+        for i in 0..servers.len() {
+            expect(!servers[i].url.contains("@"), "policy exposed credentials")?
+            if servers[i].url == target { index = i }
+        }
+        expect(index != std.u64.MAX && index != suggested.index, "policy did not see intended target")?
+        if mode == "retry-invalid" { return nats.ReconnectChoice { index: 1000 } }
+        if mode == "retry-delay" { return nats.ReconnectChoice { index, delay_ms: 5000 } }
+        if mode == "retry-stop" { fail nats.Error { kind: .Cancelled, reason: "cancel reconnect" } }
+        nats.ReconnectChoice { index, delay_ms: 15 }
+    }
+}
+
+priv fn retry_policy(opts: nats.Options, mode: str, target: str) needs { nats.Network } fails { nats.Error } {
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let start = std.sys.Clock.now()
+    let outcome = try nats.force_reconnect(mut c, 1000)
+    if mode == "retry-delay" {
+        expect(outcome is .Err(nats.Error { kind: .Timeout, .. }), "policy ignored deadline")?
+    } else if mode == "retry-stop" {
+        expect(outcome is .Err(nats.Error { kind: .Cancelled, .. }), "policy ignored cancellation")?
+    } else if mode == "retry-invalid" {
+        result_ok(outcome)?
+        expect(nats.connected_url(c) == nats.servers(c)[1], "invalid server fallback")?
+        let seen = false
+        while nats.next_event(mut c) is .Some(e) { if e.kind == .ReconnectFailed { seen = true } }
+        expect(seen, "invalid selection not reported")?
+    } else {
+        result_ok(outcome)?
+        expect(std.sys.Clock.now() - start >= 14000000, "policy delay skipped")?
+        expect(nats.connected_url(c) == target, "wrong policy endpoint")?
+        nats.flush(mut c)?
+    }
+}
+
+priv layer RotateToken(first: str, count: std.sync.Atomic<u64>): nats.Login {
+    fn read(_identity: nats.Identity, url: str) -> nats.LoginValue fails { nats.Error } {
+        if url == first { return .Token("first") }
+        let n = count.fetch_add(1, .AcqRel)
+        if n < 2 { return .Token("expired") }
+        .Token("updated")
+    }
+}
+
+priv fn retry_login(opts: nats.Options, target: str) needs { nats.Network } fails { nats.Error } {
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    nats.set_server_pool(mut c, [target.clone()])?
+    let outcome = try nats.force_reconnect(mut c, 2000)
+    if opts.ignore_auth_error_abort {
+        result_ok(outcome)?
+        expect(nats.connected_url(c) == target, "rotation did not connect")?
+        nats.flush(mut c)?
+    } else {
+        expect(outcome is .Err(nats.Error { kind: .Authentication, .. }), "expected authentication failure")?
+        expect(nats.server_pool(c)[0].reconnects == 2, "expected two matching rejections")?
+    }
+}
+
+priv fn try_rotation(opts: nats.Options, target: str, first: str, count: std.sync.Atomic<u64>)
+    needs { nats.Network } fails { nats.Error } {
+    provide { RotateToken("nats://$first", count) } { retry_login(opts, target)? }
+}
+
+priv fn retry_scenarios(mode: str) needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let first = std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL
+    let target = "nats://${std.sys.Env.var("NATS_NEXT") ?? ""}"
+    let opts = nats.Options {
+        servers: [first.clone()], randomize: false, max_reconnect: 5,
+        reconnect_wait_ms: 2, reconnect_jitter_ms: 0,
+    }
+    if mode.starts_with("retry-auth") {
+        let count = std.sync.Atomic.new<u64>(0)
+        defer { let _ = std.sync.Atomic.into_inner(move count) }
+        opts.identity = .Login("dynamic")
+        opts.ignore_auth_error_abort = mode == "retry-auth-rotate"
+        try_rotation(opts, target, first, count)?
+    } else {
+        provide { Prefer(target, mode) } { retry_policy(opts, mode, target)? }
+    }
+}
+
+priv fn shared_replace(bus: nats.SharedClient, target: str) needs { std.sys.Clock } fails { nats.Error } {
+    let sid = bus.subscribe("restored")?
+    bus.flush()?
+    let start = std.sys.Clock.now()
+    loop {
+        if std.sys.Clock.now() - start > 1500000000 { fail invalid("driver never entered backoff") }
+        if bus.next_event() is .Some(e) && e.kind == .ReconnectFailed { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    bus.publish("restored", "queued")?
+    let offline = try bus.wait_connected(15)
+    expect(offline is .Err(nats.Error { kind: .Timeout, .. }), "recovery was not waiting")?
+    bus.set_server_pool([target.clone()])?
+    bus.wait_connected(1200)?
+    expect(bus.next_for(sid, 1200)?.text()? == "queued", "failed to resume offline buffer")?
+    expect(bus.stats()?.reconnects == 1, "pool replacement during backoff")?
+}
+
+priv fn max_subscriptions() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let first = nats.subscribe(mut c, "allowed")?
+    let _ = nats.subscribe(mut c, "excess")?
+    let result = try nats.flush(mut c)
+    expect(result is .Err(nats.Error { kind: .MaxSubscriptions, .. }), "wrong server subscription limit error")?
+    expect(nats.status(c) == .Connected, "subscription limit broke connection")?
+    nats.publish(mut c, "allowed", "ok")?
+    expect(nats.next_for(mut c, first, 500)?.text()? == "ok", "allowed subscription after limit")?
+}
+
+
+// Replace the seed while the driver is waiting after its first failure.
+// A secure URL must still govern a replacement with a plain scheme.
+priv fn startup_pool() needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let seed = std.sys.Env.var("NATS_ADDR") ?? ""
+    let replacement = std.sys.Env.var("NATS_NEXT") ?? ""
+    let opts = nats.Options { servers: [seed.clone()], retry_on_failed_connect: true, reconnect_wait_ms: 30000 }
+    nats.with_shared(opts, nats.SharedOptions {}) { bus =>
+        expect(bus.snapshot()?.status == .Disconnected, "expected an initial connection failure")?
+        test_readiness(bus, replacement)?
+        bus.flush()?
+        let state = bus.snapshot()?
+        expect(state.status == .Connected && state.tls.is_some(), "startup replacement lost TLS")?
+        let websocket = seed.starts_with("wss://")
+        let expected = if websocket { "wss://" } else { "tls://" }
+        expect(state.url.starts_with(expected), "startup replacement changed transport")?
+        let other = if websocket { "nats://127.0.0.1" } else { "ws://127.0.0.1" }
+        let change = try bus.set_server_pool([other.clone()])
+        expect(change is .Err(nats.Error { kind: .Invalid, .. }), "allowed transport family switch")?
+    }?
+}
+
+priv fn test_readiness(bus: nats.SharedClient, target: str)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    for limit in [0u64, 15] {
+        let early = try bus.wait_connected(limit)
+        expect(early is .Err(nats.Error { kind: .Timeout, .. }), "expected readiness timeout")?
+    }
+    await_active(bus, 0, 0)?
+    scope {
+        let cancelled = fork { bus.wait_connected(30000)? }
+        let ready = try await_active(bus, 1, 0)
+        std.tasks.Task.cancel(move cancelled)
+        result_ok(ready)?
+    }
+    await_active(bus, 0, 0)?
+    scope {
+        let first = fork { bus.wait_connected(3000)? }
+        let second = fork { bus.wait_connected(3000)? }
+        let ready = try await_active(bus, 2, 0)
+        let update = try bus.set_server_pool([target.clone()])
+        let a = std.tasks.Task.join(move first)
+        let b = std.tasks.Task.join(move second)
+        result_ok(ready)?
+        result_ok(update)?
+        result_ok(a)?
+        result_ok(b)?
+    }
+    await_active(bus, 0, 0)?
+    bus.wait_connected(1000)?
+}

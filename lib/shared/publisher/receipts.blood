@@ -1,0 +1,76 @@
+namespace nats
+
+// Linear response ports live in the dense vector. A wire ticket is local
+// to this pipeline. Public tickets are assigned earlier by the producers.
+priv struct PublicationTargets {
+    ports: Vec<PublicationTarget> = [],
+    positions: Map<u64, u64> = Map.new(),
+    terminal: Option<Error> = .None,
+}
+
+// A publisher inbox is scoped to a single connection epoch. Retiring the
+// queue on a stale send also covers reconnects while the queue was idle.
+priv fn check_publication_error(mut slots: PublicationTargets, e: Error) {
+    if e.kind == .Disconnected || e.kind == .Closed || e.kind == .Cancelled {
+        slots.terminal = .Some(e.clone())
+    }
+}
+
+priv fn add_publication(mut slots: PublicationTargets, wire: u64, move target: PublicationTarget) {
+    target.wire_id = wire
+    slots.positions.insert(wire, slots.ports.len())
+    slots.ports.push(move target)
+}
+
+priv fn take_target(mut slots: PublicationTargets, wire: u64) -> Option<PublicationTarget> {
+    let .Some(i) = slots.positions.remove(wire) else { return .None }
+    let result = try slots.ports.swap_remove(i)
+    let .Ok(target) = move result else { return .None }
+    if i < slots.ports.len() { slots.positions.insert(slots.ports[i].wire_id, i) }
+    .Some(target)
+}
+
+priv fn resolve_publication(q: PublishQueue, move target: PublicationTarget, move value: PublishResult,
+                            observe: PublishResult -> ()) {
+    let PublicationTarget { id, bytes, port, .. } = target
+    value.ticket = id
+    release_publication(q, bytes)
+    observe(value)
+    let _ = answer(move port, .Ok(.Published(std.Box.new(move value))))
+}
+
+priv fn failed_submission(q: PublishQueue, move item: QueuedPublication, e: Error, observe: PublishResult -> ()) {
+    let QueuedPublication { message, target, .. } = item
+    let result = PublishResult { ticket: target.id, result: .Err(e.clone()) }
+    if q.context.retain_published { result.saved = .Some(std.Box.new(move message)) }
+    resolve_publication(q, move target, move result, observe)
+}
+
+priv fn finish_publications(q: PublishQueue, observe: PublishResult -> ()) {
+    q.close()
+    let failure = q.failure() ?? caller_cancelled()
+    loop {
+        let result = q.commands.try_recv()
+        let .Ok(next) = move result else { break }
+        failed_submission(q, move next, failure) { item => observe(item) }
+    }
+    detach_publish_watch(q)
+    q.done.notify_all()
+}
+
+/// The owner must first join the task running the queue. Futures are
+/// independent and can still receive Cancelled if run was never started.
+pub fn release_publish_queue(move q: PublishQueue) {
+    if !q.finished() { finish_publications(q) { _ => () } }
+    let PublishQueue { commands, state, started, abort, done, watch, .. } = q
+    if move watch is .Some(w) {
+        let PublishConnection { events, .. } = w
+        release_listener(move events)
+    }
+    std.sync.Channel.close_drain(move commands) { move cmd => reject_publication(move cmd) }
+    let PublishGauge { space, .. } = std.sync.Mutex.into_inner(move state)
+    release_signal(move space)
+    let _ = std.sync.Atomic.into_inner(move started)
+    std.sync.WaitFlag.close(move abort)
+    std.sync.WaitFlag.close(move done)
+}

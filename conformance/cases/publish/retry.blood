@@ -1,0 +1,82 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn delayed_stream(o: Options) needs { Network } fails { Error } {
+    wait_ms(300)?
+    let c = connect_with(o)?
+    defer close(move c)
+    let _ = test_stream(mut c, "TEST", "foo")?
+}
+
+priv fn retry_publish_row(i: u64, legacy: bool) needs { TestHost } fails { Error } {
+    let o = opts()?
+    let c = connect_with(o)?
+    defer close(move c)
+    let js = if legacy { JetStream.legacy() } else { JetStream {} }
+    js.max_pending = 1
+    defer { let _ = try js.delete_stream(mut c, "TEST") }
+    let opts = PublishOptions {}
+    if i < 2 {
+        opts.retry_attempts = .Some(if i == 0 { 10 } else { 2 })
+        opts.retry_wait_ms = .Some(if i == 0 { 100 } else { 50 })
+    } else if !legacy { opts.retry_attempts = .Some(0) }
+    let p = js.publisher(mut c)?
+    defer release_publisher(mut c, move p)
+    if i == 3 {
+        let msg = Message.new("foo", "hello")
+        invalid_publish_parameter(mut p, mut c, mut msg, "negative_retries", PublishParameters { retry_attempts: .Some(-1) })?
+        return
+    }
+    let ticket = p.publish_wait(mut c, "foo", "hello", opts, 1) { move _ => fail invalid("unexpected previous ack") }?
+    scope {
+        let creator = fork { delayed_stream(o)? }
+        let ack = try p.wait_ack(mut c, ticket)
+        let outcome = std.tasks.Task.join(move creator)
+        joined(move outcome)?
+        if i == 0 {
+            let got = joined(move ack)?
+            check(got.seq == 1 && got.stream == "TEST", "retry did not reach the stream")?
+        } else { want_error(ack, .NoResponders)? }
+        check(p.pending() == 0, "retry retained the slot")?
+    }
+}
+
+// @go jetstream/test/publish.TestPublishAsyncRetry js
+// @go test/js.TestPublishAsyncRetry reject-js
+priv fn js_async_publish_retry() needs { TestHost } fails { Error } {
+    let errors = ""
+    let legacy = legacy_test()
+    for i in 0..3 { go_row(mut errors, i, try retry_publish_row(i, legacy)) }
+    if legacy { go_row(mut errors, 3, try retry_publish_row(3, true)) }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn stalled_publish(mut c: Client, mut p: AsyncPublisher, subject: str, wait: u64) needs { Network } fails { Error } {
+    let before = p.pending()
+    let result = try p.publish_wait(mut c, subject, "hello", PublishOptions {}, wait) { move _ =>
+        fail invalid("unexpected ack during stall")
+    }
+    want_error(result, .Timeout)?
+    check(p.pending() == before, "stall changed pending count")?
+}
+
+// @go jetstream/test/publish.TestPublishAsyncClearStall js
+// @go test/js.TestPublishAsyncClearStall js
+priv fn js_timeout_clears_stall() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { ack_timeout_ms: .Some(500), max_pending: 100 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "foo", subjects: ["FOO.*"], no_ack: true })?
+    let p = js.publisher(mut c)?
+    defer release_publisher(mut c, move p)
+    for _ in 0..100 {
+        let _ = p.publish_wait(mut c, "FOO.A", "hello", PublishOptions {}, 1) { move _ => fail invalid("early ack") }?
+    }
+    stalled_publish(mut c, mut p, "FOO.A", 50)?
+    let end = deadline_ms(2000)
+    let completed = p.complete(mut c)?
+    check(std.sys.Clock.now() <= end && completed.len() == 100 && p.pending() == 0, "timeout did not clear stall")?
+    for r in completed { want_error(r.result, .Timeout)? }
+    let _ = p.publish(mut c, "FOO.A", "hello")?
+    check(p.pending() == 1, "expected one new pending ack")?
+}

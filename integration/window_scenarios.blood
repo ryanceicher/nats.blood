@@ -1,0 +1,87 @@
+namespace verify
+
+priv fn stall_scenario(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let opts = js.clone()
+    opts.max_pending = 1
+    let p = opts.publisher(mut c)?
+    defer nats.release_publisher(mut c, move p)
+    let sid = nats.subscribe(mut c, "delayed")?
+    let ticket = p.publish(mut c, "delayed", "first")?
+    let request = nats.next_for(mut c, sid, 500)?
+    let count: u64 = 0
+    let stall = try p.publish_wait(mut c, "immediate", "second", nats.PublishOptions {}, 25) { move _result =>
+        count += 1
+    }
+    expect(stall is .Err(nats.Error { kind: .Timeout, .. }) && count == 0, "stall timeout was ignored")?
+    expect(p.pending() == 1 && p.outstanding() == 1, "caller deadline removed pending ticket")?
+    nats.respond(mut c, request, r#"{"stream":"OTHER","seq":42}"#)?
+    let result = p.next_ack_timeout(mut c, 500)?
+    expect(result.ticket == ticket && result.ack()?.seq == 42, "timeout lost acknowledgment")?
+    let abandoned = p.publish(mut c, "delayed", "late")?
+    let late = nats.next_for(mut c, sid, 500)?
+    let dropped = p.cancel_pending()
+    expect(dropped.len() == 1 && dropped[0].ticket == abandoned, "failed to cancel ticket")?
+    expect(dropped[0].result is .Err(nats.Error { kind: .Cancelled, .. }), "cancellation result")?
+    expect(p.pending() == 0 && p.retained_bytes() == 0, "cancellation leak")?
+    nats.respond(mut c, late, r#"{"stream":"OTHER","seq":77}"#)?
+    let current = p.publish_msg(mut c, nats.Message.new("immediate", "now"))?
+    expect(current > abandoned && p.wait_ack(mut c, current)?.stream == "FAST", "misrouted stale acknowledgment")?
+    nats.unsubscribe(mut c, sid)?
+}
+
+priv fn scenario_window(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    individual_retries(mut c)?
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "FAST", subjects: ["immediate"], storage: .Memory })?
+    let opts = js.clone()
+    opts.max_pending = 4
+    opts.retry_wait_ms = 500
+    opts.max_retry_bytes = 72
+    let p = opts.publisher(mut c)?
+    defer nats.release_publisher(mut c, move p)
+    let slow = p.publish(mut c, "future", "waiting")?
+    nats.flush(mut c)?
+    let good = p.publish(mut c, "immediate", "one")?
+    let first = p.next_ack_timeout(mut c, 250)?
+    expect(first.ticket == good && first.ack()?.seq == 1, "retry blocked a healthy stream")?
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "LATE", subjects: ["future"], storage: .Memory })?
+    expect(p.wait_ack(mut c, slow)?.stream == "LATE", "missing scheduled retry")?
+    let handled: u64 = 0
+    for i in 0..100 {
+        let _ = p.publish_wait(mut c, "immediate", "payload-$i", nats.PublishOptions {}, 500) { move result =>
+            let ack = result.ack()?
+            expect(ack.stream == "FAST" && ack.seq == handled + 2, "callback acknowledgment order")?
+            handled += 1
+        }?
+        expect(p.pending() <= 4 && p.retained_bytes() <= 72, "publish_wait exceeded limits")?
+    }
+    expect(handled > 95, "backpressure did not collect acknowledgments")?
+    p.complete_with(mut c) { move result =>
+        let _ = result.ack()?
+        handled += 1
+    }?
+    expect(handled == 100 && p.pending() == 0 && p.retained_bytes() == 0, "missing window callbacks")?
+    stall_scenario(js, mut c)?
+    expect(js.stream_info(mut c, "FAST")?.state.messages == 102, "stalled publication was sent")?
+}
+
+
+// A zero-retry publication must not reserve payload storage, even when
+// the context normally retries. A specific ticket can opt back in.
+priv fn individual_retries(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let js = nats.JetStream { timeout_ms: 1500, retry_wait_ms: 5000, max_retry_bytes: 20 }
+    let disabled = nats.PublishOptions { retry_attempts: .Some(0) }
+    let missing = try js.publish_with(mut c, "nothing", "", disabled)
+    expect(missing is .Err(nats.Error { kind: .NoResponders, .. }), "sync retry override ignored")?
+    let p = js.publisher(mut c)?
+    defer nats.release_publisher(mut c, move p)
+    let slow = p.publish(mut c, "missing", "slow")?
+    let none = p.publish_wait(mut c, "nothing", "very long unretained payload", disabled, 50) { move _ => () }?
+    let fast = p.publish_with(mut c, "missing", "ok",
+                              nats.PublishOptions { retry_wait_ms: .Some(25), retry_attempts: .Some(1) })?
+    expect(p.retained_bytes() == 20, "per-ticket retry reservation")?
+    expect((try p.wait_ack(mut c, none)) is .Err(nats.Error { kind: .NoResponders, .. }), "async retry override ignored")?
+    let value = p.next_ack_timeout(mut c, 750)?
+    expect(value.ticket == fast && value.result is .Err(nats.Error { kind: .NoResponders, .. }), "long timer blocked retry")?
+    let left = p.cancel_pending()
+    expect(left.len() == 1 && left[0].ticket == slow && p.retained_bytes() == 0, "unreleased retry payload")?
+}

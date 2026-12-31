@@ -1,0 +1,58 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv struct BackoffCase {
+    attempts: u64 = 0,
+    initial: u64 = 100,
+    factor: u64 = 2,
+    max: u64 = 60000,
+    skip_first: bool = false,
+    custom: Vec<u64> = [],
+    succeed: u64 = 0,
+    cancel: u64 = 0,
+    deadline: u64 = 200,
+    fails_expected: bool = false,
+    count: u64,
+}
+
+priv fn run_backoff_case(row: BackoffCase) needs { TestHost } fails { Error } {
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let last = 0u64
+    let end = deadline_ms(row.deadline)
+    scope {
+        let cancel = fork {
+            if row.cancel != 0 { wait_ms(row.cancel)?; stop.notify_all() }
+        }
+        let opts = BackoffOptions {
+            attempts: row.attempts, initial_ms: row.initial, factor: row.factor,
+            max_ms: row.max, skip_initial: row.skip_first, intervals_ms: row.custom.clone(),
+        }
+        let status = try retry_with_backoff(opts, stop) { i =>
+            last = i
+            if row.succeed == i + 1 { RetryDecision.Complete }
+            else { RetryDecision.Retry(Error { kind: .Server, reason: "error $i" }) }
+        }
+        let r = std.tasks.Task.join(move cancel)
+        joined(move r)?
+        check(status.is_err() == row.fails_expected && last == row.count - 1 && std.sys.Clock.now() < end,
+              "last attempt $last, error ${status.is_err()}")?
+    }
+}
+
+// @go jetstream/jetstream.TestRetryWithBackoff unit
+priv fn js_retry_backoff() needs { TestHost } fails { Error } {
+    let rows = [
+        BackoffCase { attempts: std.u64.MAX, initial: 10, max: 60, succeed: 5, count: 5 },
+        BackoffCase { attempts: std.u64.MAX, initial: 10, max: 60, succeed: 5, skip_first: true, deadline: 250, count: 5 },
+        BackoffCase { attempts: 5, initial: 10, max: 60, count: 5, fails_expected: true },
+        BackoffCase { custom: [10, 20, 30, 40, 50], initial: 2000, max: 100, succeed: 4, deadline: 150, count: 4 },
+        BackoffCase { attempts: std.u64.MAX, factor: 1, cancel: 150, count: 2 },
+        BackoffCase { custom: [100, 100, 100], cancel: 150, count: 1 },
+        BackoffCase { factor: 1, count: 1, deadline: 1000, fails_expected: true },
+        BackoffCase { custom: [100, 100, 100], attempts: 5, count: 1, deadline: 1000, fails_expected: true },
+    ]
+    let errors = ""
+    for i in 0..rows.len() { go_row(mut errors, i, try run_backoff_case(rows[i])) }
+    check(errors.is_empty(), errors)?
+}

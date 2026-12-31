@@ -1,0 +1,200 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn ws_random_data(size: u64, seed: u64) -> std.bytes.Bytes {
+    let rng = std.rand.seeded(seed)
+    let data = std.bytes.Bytes.with_capacity(size)
+    for _ in 0..size { data.push_byte((65 + rng.below(26)).to_u8()) }
+    data
+}
+
+priv fn ws_roundtrip(o: Options, size: u64, compressed: bool) needs { Network } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    check(server_info(c).websocket && server_info(c).compression == compressed, "compression negotiation")?
+    let sid = subscribe(mut c, "foo")?
+    let rng = std.rand.seeded(11342)
+    let messages: Vec<std.bytes.Bytes> = []
+    for i in 0..100 {
+        let msg = if size == 0 { ws_random_data(rng.below(70000), i + 1) }
+                  else { let b = std.bytes.Bytes.new(); b.push_str(repeated("A", size)); b }
+        messages.push(msg)
+    }
+    for data in messages {
+        let before = data.clone()
+        publish(mut c, "foo", data.view_of())?
+        check(std.bytes.eq(data.view_of(), before.view_of()), "masking changed user bytes")?
+    }
+    for i in 0..100 {
+        let msg = next_for(mut c, sid, 1000)?
+        check(std.bytes.eq(msg.data.view_of(), messages[i].view_of()), "message $i")?
+    }
+}
+
+// @go test/ws.TestWSBasic core-ws
+priv fn ws_basic() needs { TestHost } fails { Error } {
+    ws_roundtrip(Options { servers: [setting("PORT_WS")?] }, 0, false)?
+}
+
+// @go test/ws.TestWSCompression ws-plain
+priv fn ws_compression() needs { TestHost } fails { Error } {
+    let rng = std.rand.seeded(28751)
+    let size = rng.below(40000)
+    let index = 0u64
+    let errors = ""
+    for server in [false, true] {
+        for client in [false, true] {
+            let o = opts()?
+            if server { o.servers = [setting("PORT_COMPRESSED")?] }
+            o.websocket.compression = client
+            go_row(mut errors, index, try ws_roundtrip(o, size, client && server))
+            index += 1
+        }
+    }
+    check(errors.is_empty(), errors)?
+}
+
+// @go test/ws.TestWsWithCustomHeaders core-ws
+priv fn ws_custom_headers() needs { TestHost } fails { Error } {
+    provide { PortWsHeaders } {
+        let o = Options { servers: [setting("PORT_WS")?] }
+        o.websocket.headers = upgrade_headers(false)?
+        o.websocket.header_provider = "auth"
+        check(connect_failure(o)?.kind == .Invalid, "expected conflicting headers")?
+        o.websocket.header_provider = ""
+        row_ok(0)
+        ws_roundtrip(o, 100, false)?
+        row_ok(1)
+        o.websocket.headers = Headers {}
+        o.websocket.header_provider = "auth"
+        ws_roundtrip(o, 100, false)?
+        row_ok(2)
+    }
+}
+
+// @go test/ws.TestWSWithTLS ws-secure Verification uses the fixture CA. Blood has no insecure verification switch.
+priv fn ws_secure() needs { TestHost } fails { Error } {
+    for compressed in [false, true] {
+        let url = if compressed { setting("PORT_COMPRESSED")? } else { setting("NATS_ADDR")? }
+        let ep = parse_url(url)?
+        let o = Options { servers: ["ws://${authority(ep)}"] }
+        o.websocket.compression = compressed
+        let _ = connect_failure(o)?
+        o.servers = [url.clone()]
+        let untrusted = connect_failure(o)?
+        check(untrusted.kind == .Tls && untrusted.reason.contains("verification failed") &&
+              (untrusted.reason.contains("issuer") || untrusted.reason.contains("self-signed") ||
+               untrusted.reason.contains("unable to verify") || untrusted.reason.contains("not trusted")),
+              "expected an untrusted certificate, got ${untrusted.reason}")?
+        o.tls.ca_file = "ca.crt"
+        o.tls.server_name = "wrong.invalid"
+        let mismatch = connect_failure(o)?
+        check(mismatch.kind == .Tls && mismatch.reason.contains("hostname mismatch"), "trusted CA hid a wrong name")?
+        o.tls.server_name = ""
+        tls_echo(o, "hello")?
+        ws_roundtrip(o, 32, compressed)?
+        row_partial(if compressed { 1 } else { 0 })
+    }
+}
+
+// @go test/ws.TestWSWithTLSCustomDialer ws-secure
+priv fn ws_custom_dialer() needs { TestHost } fails { Error } {
+    let o = opts()?
+    let ep = parse_url(o.servers[0])?
+    o.connect_timeout_ms = 2000
+    provide { PortDial(2000, .None, "") } {
+        let plain = o.clone()
+        plain.servers = ["ws://${authority(ep)}"]
+        let _ = connect_failure(plain)?
+        o.tls.ca_file = "ca.crt"
+        tls_echo(o, "hello")?
+        provide { PortTransport } {
+            o.provider = .Some(.Custom("tcp"))
+            o.require_provider_tls = true
+            let err = connect_failure(o)?
+            check(err.kind == .Tls && err.reason.contains("provider"), "accepted a missing provider handshake")?
+            o.require_provider_tls = false
+            tls_echo(o, "hello")?
+            o.require_provider_tls = true
+            o.provider = .Some(.Custom("tls-first"))
+            tls_echo(o, "hello")?
+        }
+    }
+}
+
+// @go test/ws.TestWSNoDeadlockOnAuthFailure ws-auth
+priv fn ws_auth_failure() needs { TestHost } fails { Error } {
+    let end = deadline_ms(3000)
+    check(connect_failure(opts()?)?.kind == .Authentication, "expected authentication failure")?
+    check(std.sys.Clock.now() < end, "auth failure hung")?
+}
+
+priv fn ws_client_worker(url: str, i: u64) needs { Network } fails { Error } {
+    let c = connect_url(url)?
+    defer close(move c)
+    let subject = "client.$i"
+    let sid = subscribe(mut c, subject)?
+    publish(mut c, subject, "here")?
+    check(next_for(mut c, sid, 1000)?.text()? == "here", "connection $i")?
+}
+
+// @go test/ws.TestWSConcurrentConns core-ws
+priv fn ws_client_fanout() needs { TestHost } fails { Error } {
+    let url = setting("PORT_WS")?
+    let jobs: Vec<u64> = []
+    for i in 0..50 { jobs.push(i) }
+    let results = std.tasks.par_map(jobs) { i => try ws_client_worker(url, i) }
+    check(results.len() == 50, "missing worker")?
+    for result in results { if result is .Err(e) { fail e.clone() } }
+}
+
+// @go test/ws.TestWSGossipAndReconnect ws-cluster
+priv fn ws_gossip() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.servers = [setting("PORT_WS_0")?]
+    o.reconnect_wait_ms = 50
+    let next = setting("PORT_WS_1")?
+    with_test_driver(o) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        wait_pool(bus, 2)?
+        control("stop 0")?
+        let _ = await_kind(events, .Reconnected, 5000)?
+        bus.flush()?
+        check(bus.server_info()?.websocket, "failover lost websocket transport")?
+        let found = false
+        for server in bus.server_pool()? {
+            if server.connected && server.url == next { found = true }
+        }
+        check(found, "expected discovered WebSocket endpoint")?
+    }?
+}
+
+priv fn ws_restart_pub(o: Options, mut sub: Client) needs { TestHost } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    control("stop 0")?
+    wait_disconnected(mut c, 1000)?
+    check(has_event(mut c, .Disconnected), "missing disconnect event")?
+    wait_disconnected(mut sub, 1000)?
+    control("start 0")?
+    reconnect(mut c, 3000)?
+    reconnect(mut sub, 3000)?
+    check(has_event(mut c, .Reconnected) && has_event(mut sub, .Reconnected), "missing reconnect events")?
+    flush(mut sub)?
+    publish(mut c, "foo", "msg")?
+    flush(mut c)?
+}
+
+// @go test/ws.TestWSControlFrames ws-restart
+priv fn ws_control_restart() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.reconnect_wait_ms = 50
+    let sub = connect_with(o)?
+    defer close(move sub)
+    let sid = subscribe(mut sub, "foo")?
+    flush(mut sub)?
+    o.servers = [setting("PORT_WS_0")?]
+    ws_restart_pub(o, mut sub)?
+    check(next_for(mut sub, sid, 1000)?.text()? == "msg", "no message after restart")?
+}

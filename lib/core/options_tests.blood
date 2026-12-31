@@ -1,0 +1,84 @@
+namespace nats
+
+test "advertised server versions compare numbers including build suffixes" {
+    assert server_version_at_least("2.11.17", 2, 11, 17)
+    assert !server_version_at_least("2.11.17", 2, 11, 18)
+    assert server_version_at_least("2.11.17+custom", 2, 11, 17)
+    assert server_version_at_least("2.12.0-rc.3", 2, 12, 0)
+    assert !server_version_at_least("2.9.20", 2, 11, 0)
+    assert !server_version_at_least("dev", 2, 12, 0)
+    assert !server_version_at_least("2.12.n/a", 2, 12, 0)
+}
+
+test "NATS addresses parse userinfo and redact secrets" {
+    let ep = parse_url("nats://sam:a%40b%3A%2Fc@[::1]:1234")?
+    assert ep.user == "sam"
+    assert ep.password == "a@b:/c"
+    assert redacted(ep) == "nats://[::1]:1234"
+    assert parse_url("localhost")?.port == 4222
+    assert parse_url("tls://tok%2Ben@host")?.token == "tok+en"
+    assert parse_url("wss://host/nats")?.path == "/nats"
+    assert parse_url("ws://host")?.port == 80
+    assert parse_url("a:")?.port == 4222
+    assert parse_url("wss://[::1]:/nats")?.port == 443
+    for s in ["", "udp://bad", "a:0", ":42", "a::", "nats://x/y", "a:65536", "nats://[bad", "a b", "ws://x/z\r\nGET"] {
+        let ep_result = try parse_url(s)
+        assert ep_result.is_err()
+    }
+}
+
+test "bad options rejected before connection" {
+    validate_options(Options {})?
+    let bad_auth = try validate_options(Options { user: "a", password: "b", token: "t" })
+    let bad_inbox = try validate_options(Options { inbox_prefix: "app.>" })
+    let bad_timeout = try validate_options(Options { timeout_ms: 0 })
+    assert bad_auth.is_err()
+    assert bad_inbox.is_err()
+    assert bad_timeout.is_err()
+}
+
+test "CONNECT negotiates features and escapes credentials" {
+    let info = parse_info(r#"{"max_payload":1234,"proto":1,"headers":true,"connect_urls":["a:123","b:456"]}"#, ServerInfo {})?
+    assert info.max_payload == 1234
+    assert info.connect_urls.len() == 2
+    let update = parse_info(r#"{"ldm":true}"#, info)?
+    assert update.lame_duck
+    assert update.max_payload == 1234
+    let ep = parse_url("nats://localhost")?
+    let opts = Options { user: "a\"b", password: "pw\r\n\t", name: "test", no_echo: true }
+    let cmd = connect_command(opts, info, auth_fields(ep, opts))?
+    let j = std.json.Cursor.new(cmd[8..cmd.len()])
+    assert j.field("user")?.as_str()? == opts.user
+    assert j.field("pass")?.as_str()? == opts.password
+    assert !j.field("echo")?.as_bool()?
+    assert j.field("headers")?.as_bool()?
+    assert j.field("no_responders")?.as_bool()?
+    let malformed = try parse_info("{}", ServerInfo {})
+    assert malformed.is_err()
+}
+
+test "INFO accepts one JSON object and rejects malformed updates" {
+    let previous = parse_info(r#"{"max_payload":1234,"proto":1}"#, ServerInfo {})?
+    for text in [
+        "{}{}", "[]", "{\"max_payload\":9000} garbage", "{\"ldm\":true", "{\"unused\":[1,]}", "{\"max_payload\":0}",
+        r#"{"ldm":true,"unused":[{}x]}"#, r#"{"unused":["ok"x]}"#, r#"{"unused":[[]x]}"#,
+    ] {
+        let change = try parse_info(text, previous)
+        assert change is .Err(Error { kind: .Protocol, .. })
+    }
+    let next = parse_info(" \t{\"future\":{\"ok\":true,\"nested\":[{},\"ok\",[]]},\"headers\":true}  ", previous)?
+    assert next.headers && !next.lame_duck && next.max_payload == previous.max_payload
+}
+
+test "INFO iterates advertised servers and distinguishes an omitted list from an empty list" {
+    let raw = r#"{"max_payload":512,"connect_urls":["u:p@first:4222","bad/route","second:4223","[::1]:4224"]}"#
+    let initial = parse_info(raw, ServerInfo {})?
+    assert initial.connect_urls.len() == 3
+    assert initial.connect_urls[0] == "first:4222"
+    assert initial.connect_urls[1] == "second:4223"
+    assert initial.connect_urls[2] == "[::1]:4224"
+    let kept = parse_info(r#"{"headers":true}"#, initial)?
+    assert kept.connect_urls == initial.connect_urls
+    let cleared = parse_info(r#"{"connect_urls":[]}"#, kept)?
+    assert cleared.connect_urls.is_empty() && cleared.topology_changed
+}

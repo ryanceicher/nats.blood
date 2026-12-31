@@ -1,0 +1,115 @@
+namespace verify
+
+priv fn take_text(output: std.sync.Channel<nats.Message>) -> str fails { nats.Error } {
+    let .Ok(item) = output.try_recv() else { fail invalid("channel empty") }
+    item.text()?
+}
+
+priv fn direct_channels() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let output = std.sync.Channel.new<nats.Message>(2)
+    defer std.sync.Channel.release(move output)
+    let closed = std.sync.Channel.new<nats.Message>(1)
+    defer std.sync.Channel.release(move closed)
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let a = nats.channel_queue_subscribe(mut c, "jobs.a", "q", output)?
+    let b = nats.channel_subscribe(mut c, "jobs.b", output)?
+    expect(nats.subscription_info(c, b)?.kind == .Channel, "channel type")?
+    let gone = nats.channel_subscribe(mut c, "closed", closed)?
+    closed.close()
+    expect((try nats.channel_subscribe(mut c, "x", closed)).is_err(), "closed channel accepted")?
+    expect((try nats.set_pending_limits(mut c, a, nats.PendingLimits {})).is_err(), "channel has its own capacity")?
+    expect((try nats.next_for(mut c, b, 500)) is .Err(nats.Error { kind: .NoSubscription, .. }), "unexpected receiver")?
+    nats.publish(mut c, "jobs.a", "one")?
+    nats.publish(mut c, "jobs.b", "two")?
+    for _ in 0..4 { nats.publish(mut c, "jobs.a", "dropped")? }
+    nats.flush(mut c)?
+    let stats = nats.subscription_stats(c, a)?
+    expect(stats.channel && stats.delivered == 1 && stats.dropped == 4 && stats.queued == 0, "direct channel stats")?
+    nats.unsubscribe(mut c, a)?
+    // Removing the first channel moves the last into its slot.
+    nats.publish(mut c, "closed", "retire")?
+    nats.flush(mut c)?
+    expect(!nats.is_subscribed(c, gone) && nats.num_subscriptions(c) == 1, "closed channel retained")?
+    expect(!output.is_closed() && take_text(output)? == "one", "unsub closed other sender")?
+    nats.auto_unsubscribe(mut c, b, 2)?
+    nats.force_reconnect(mut c, 2000)?
+    nats.publish(mut c, "jobs.b", "three")?
+    nats.flush(mut c)?
+    expect(output.is_closed() && nats.num_subscriptions(c) == 0, "last sender not retired")?
+    expect(take_text(output)? == "two" && take_text(output)? == "three", "reconnect lost channel messages")?
+}
+
+priv fn shared_channels(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    let output = std.sync.Channel.new<nats.Message>(1)
+    defer std.sync.Channel.release(move output)
+    let a = bus.channel_queue_subscribe("jobs.a", "q", output)?
+    let b = bus.channel_subscribe("jobs.b", output)?
+    expect(bus.subscription_info(b)?.kind == .Channel, "shared channel type")?
+    let normal = bus.subscribe("normal")?
+    let events = bus.watch_events(nats.EventFilter { sid: a })?
+    defer nats.release_listener(move events)
+    for i in 0..5 { bus.post("jobs.a", "$i")? }
+    bus.post("normal", "independent")?
+    bus.flush()?
+    expect(bus.next_timeout(500)?.sid == normal && bus.subscription_stats(a)?.dropped == 4, "channel blocked driver")?
+    expect_event(events, .SlowConsumer, a)?
+    expect(bus.subscription_status(a) == .SlowConsumer, "channel status missed slow consumer")?
+    expect(take_text(output)? == "0", "expected oldest item")?
+    bus.force_reconnect(1500)?
+    bus.publish("jobs.a", "resumed")?
+    bus.drain_subscription(a)?
+    expect_event(events, .SubscriptionActive, a)?
+    expect_event(events, .SubscriptionDraining, a)?
+    expect_event(events, .SubscriptionClosed, a)?
+    expect(!output.is_closed() && take_text(output)? == "resumed", "drain lost channel message")?
+    bus.publish("jobs.b", "last")?
+    bus.drain_subscription(b)?
+    expect(output.is_closed() && take_text(output)? == "last", "last channel sender remained live")?
+    bus.unsubscribe(normal)?
+    expect(bus.snapshot()?.subscriptions == 0 && bus.queued_bytes() == 0, "channel leaked state")?
+}
+
+// A managed push channel uses a private SID. Pressure is observable, but
+// recovery must not register it as a user subscription that never closes.
+priv fn push_channel_pressure() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let js = nats.JetStream {}
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "PRESSURE", subjects: ["events"], storage: .Memory })?
+    let events = nats.watch_events(c, nats.EventFilter { kinds: [.SlowConsumer, .SubscriptionActive] })?
+    defer nats.release_listener(move events)
+    let sid = overflow_push_channel(js, mut c)?
+    expect_event(events, .SlowConsumer, sid)?
+    let watch = try nats.watch_events(c, nats.EventFilter { sid })
+    if move watch is .Ok(observer) {
+        nats.release_listener(move observer)
+        fail invalid("released push channel still registered as an active subscription")
+    }
+    expect(events.pending() == 0 && nats.subscription_status(c, sid) == .Closed, "unexpected public channel lifecycle")?
+}
+
+priv fn overflow_push_channel(js: nats.JetStream, mut c: nats.Client) -> u64 needs { nats.Network } fails { nats.Error } {
+    let output = std.sync.Channel.new<nats.Message>(1)
+    defer std.sync.Channel.release(move output)
+    let cfg = nats.ConsumerConfig { filter_subject: "events", ack_policy: .None }
+    let sub = js.channel_push(mut c, "PRESSURE", cfg, output)?
+    defer nats.release_push(mut c, move sub)
+    let _ = js.publish(mut c, "events", "first")?
+    let _ = js.publish(mut c, "events", "full")?
+    wait_received(mut c, sub.sid, 2)?
+    expect(nats.subscription_stats(c, sub.sid)?.dropped == 1 && take_text(output)? == "first", "channel overflow")?
+    let _ = js.publish(mut c, "events", "resumed")?
+    wait_received(mut c, sub.sid, 3)?
+    expect(take_text(output)? == "resumed", "channel did not resume")?
+    sub.sid
+}
+
+priv fn wait_received(mut c: nats.Client, sid: u64, n: u64) needs { nats.Network } fails { nats.Error } {
+    let start = std.sys.Clock.now()
+    while nats.subscription_stats(c, sid)?.received < n {
+        expect(std.sys.Clock.now() - start < 2000000000, "missing channel delivery")?
+        nats.flush(mut c)?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}

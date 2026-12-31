@@ -1,0 +1,42 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Same point as nats.go's connection filter, before the pending queue.
+// A fixed random sequence makes repeated loss and SID races reproducible.
+priv struct LossPlan {
+    pattern: str,
+    last: u64 = 0,
+    seen: u64 = 0,
+    lost: u64 = 0,
+    malformed: bool = false,
+}
+
+priv fn loss_candidate(m: Message, plan: LossPlan) -> bool fails { Error } {
+    if plan.pattern == "first" { return m.metadata_view()?.consumer_seq == 1 }
+    if plan.pattern == "last" { return m.metadata_view()?.stream_seq >= plan.last - 1 }
+    if plan.pattern == "fifth" { return plan.seen == 5 && !m.headers.get("data").is_empty() }
+    let rng = std.rand.seeded(plan.seen * 3719)
+    if plan.pattern == "race" { return rng.below(2) == 0 }
+    !m.headers.get("data").is_empty() && rng.below(100) <= 10
+}
+
+priv fn port_accept_delivery(m: Message, mut plan: LossPlan) -> bool {
+    if plan.pattern == "none" || m.headers.status == 100 { return true }
+    if plan.lost > 0 && plan.pattern != "multi" && plan.pattern != "race" { return true }
+    plan.seen += 1
+    let .Ok(drop) = try loss_candidate(m, plan) else { plan.malformed = true; return true }
+    if drop { plan.lost += 1 }
+    !drop
+}
+
+priv layer PortLoss(plan: std.sync.Mutex<LossPlan>): MessageFilter {
+    fn accept(message: Message) -> bool {
+        plan.with { mut state => port_accept_delivery(message, mut state) }
+    }
+}
+
+priv fn loss_count(plan: std.sync.Mutex<LossPlan>) -> u64 fails { Error } {
+    let (count, error) = plan.with { mut state => (state.lost, state.malformed) }
+    check(!error, "missing metadata in delivery filter")?
+    count
+}

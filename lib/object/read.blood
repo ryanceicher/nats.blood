@@ -1,0 +1,50 @@
+namespace nats
+
+// Hash complete wire chunks exactly once. An application may alternate
+// bounded reads and taking ownership of the unconsumed part of a chunk.
+priv struct ReadBuffer {
+    chunk: std.bytes.Bytes = std.bytes.Bytes.new(),
+    offset: u64 = 0,
+    received: u64 = 0,
+    last: bool = false,
+    failure: Option<Error> = .None,
+}
+
+priv fn check_read(buf: ReadBuffer) fails { Error } {
+    if buf.failure is .Some(e) { fail e.clone() }
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+}
+
+priv fn load_chunk(mut buf: ReadBuffer, mut check: ChunkCheck, info: ObjectInfo, mut count: u64,
+                   move delivery: Result<Message, Error>) fails { Error } {
+    let result = try {
+        let m = match move delivery { .Ok(m) => m, .Err(e) => fail e }
+        buf.last = verify_chunk(mut check, info, mut buf.received, mut count, m.subject, m.data.view_of())?
+        buf.chunk = m.data
+    }
+    if result is .Err(e) {
+        buf.failure = .Some(e.clone())
+        fail e
+    }
+}
+
+priv fn take_chunk(mut buf: ReadBuffer, mut delivered: u64, mut verified: bool) -> std.bytes.Bytes {
+    let bytes = std.mem.replace(mut buf.chunk, std.bytes.Bytes.new())
+    bytes.consume(buf.offset)
+    buf.offset = 0
+    delivered += bytes.len()
+    verified = buf.last
+    bytes
+}
+
+priv fn copy_chunk(mut buf: ReadBuffer, mut delivered: u64, mut verified: bool, mut dst: [u8]) -> u64 {
+    let n = std.slice.copy_bytes(mut dst, buf.chunk.view_range(buf.offset, buf.chunk.len()))
+    delivered += n
+    buf.offset += n
+    if buf.offset == buf.chunk.len() {
+        buf.chunk = std.bytes.Bytes.new()
+        buf.offset = 0
+        verified = buf.last
+    }
+    n
+}

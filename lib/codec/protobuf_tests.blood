@@ -1,0 +1,42 @@
+namespace nats
+
+test "protobuf preserves fixed fields, full width signed integers and nested records" {
+    let values: Vec<i64> = [std.i64.MIN, -123456, -1, 0, 1, 127, 128, std.i64.MAX]
+    for n in values {
+        let child = ProtoMessage {}
+        child.add_int(1, n)
+        child.add_sint(2, n)
+        child.add_uint(30000, std.u64.MAX)
+        child.fields.push(ProtoField { number: 3, value: .Fixed32(4321) })
+        child.fields.push(ProtoField { number: 4, value: .Fixed64(std.u64.MAX) })
+        let outer = ProtoMessage {}
+        outer.add_bytes(2, "gone")
+        let text = std.bytes.Bytes.new()
+        for _ in 0..256 { text.push_str("long") }
+        outer.add_bytes(2, text.view_of())
+        outer.add_message(10, child)?
+        let raw = outer.encode()?
+        let copy = ProtoMessage.decode(raw.view_of())?
+        assert copy.fields.len() == 3 && copy.text(2)?.len() == 1024
+        let inner = copy.child(10)?
+        assert inner.int(1)? == n && inner.sint(2)? == n
+        assert inner.uint(30000)? == std.u64.MAX && inner.uint(9)? == 0
+        assert std.bytes.eq(copy.encode()?.view_of(), raw.view_of())
+    }
+}
+
+test "protobuf refuses corrupt and truncated records before allocating their declared lengths" {
+    let bad: Vec<Vec<u8>> = [
+        [0], [8], [9, 1], [10, 10, 32], [12], [13, 1, 2, 3], [14],
+        [128, 128, 128, 128, 16, 1],
+        [8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2],
+        [10, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1],
+    ]
+    for data in bad { assert (try ProtoMessage.decode(data.view_of())) is .Err(Error { kind: .Decode, .. }) }
+    let p = ProtoMessage.decode([10u8, 1u8, 255u8])?
+    assert (try p.text(1)) is .Err(Error { kind: .Decode, .. })
+    assert (try p.uint(1)) is .Err(Error { kind: .Decode, .. })
+    let msg = ProtoMessage {}
+    msg.add_uint(0, 3)
+    assert (try msg.encode()) is .Err(Error { kind: .Invalid, .. })
+}

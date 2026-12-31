@@ -1,0 +1,224 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Go's in-process provider in this case dials the same fake TCP peer,
+// ignoring the URL. Inject a dialer which also ignores its host and port.
+priv layer PortFixedDial(endpoint: Endpoint): Dialer needs { std.sys.Clock, std.sys.Net, std.sys.Dns } {
+    fn connect(_host: str, _port: u16, deadline: u64) -> Dialed fails { Error } {
+        let connected = dial_tcp(endpoint.host, endpoint.port, deadline)?
+        connected.in_process = true
+        connected
+    }
+}
+
+priv fn tls_refusal(mode: u64, plain: str) needs { TestHost } fails { Error } {
+    let o = Options { servers: [plain.clone()] }
+    match mode {
+        0 => o.tls.ca_file = "ca.crt",
+        1 => o.tls.credentials = "roots",
+        2 => o.tls.credentials = "leaf",
+        3 => o.tls.enabled = true,
+        4 => o.tls = TlsOptions { enabled: true, ca_file: "ca.crt" },
+        5 => o.tls.ca_files = ["ca.crt"],
+        6 => o.tls = TlsOptions { cert_file: "client.crt", key_file: "client.key" },
+        7 => o.tls.credentials = "both",
+        8 => o.servers = ["tls://alice:s3cret@$plain"],
+        _ => { o.servers = []; o.tls.enabled = true },
+    }
+    provide { PortCertificate } {
+        let e = if mode == 9 {
+            provide { PortFixedDial(parse_url(plain)?) } { connect_failure(o)? }
+        } else { connect_failure(o)? }
+        check(e.kind == .Tls && !e.reason.contains("s3cret"), "wrong or unredacted TLS error")?
+        let source = if mode == 9 { "in-process" } else { plain.clone() }
+        let cause = if mode == 8 { "the URL tls://$plain" }
+                    else if mode == 1 || mode == 2 || mode == 7 { "the TLS credential provider" }
+                    else { "the TLS configuration" }
+        check(e.reason.contains(source) && e.reason.contains("$cause asks for TLS"), "missing refusal source - ${e.reason}")?
+    }
+}
+
+// @go test/conn.TestTLSConfigAsksForTLS wire.tls-settings
+priv fn tls_requested_by_options() needs { TestHost } fails { Error } {
+    let plain = setting("PORT_PLAIN")?
+    let issues = ""
+    for mode in 0..9 { go_row(mut issues, mode, try tls_refusal(mode, plain)) }
+    go_row(mut issues, 9, try tls_refusal(9, plain))
+    go_row(mut issues, 10, try {
+        let secure = connect_with(tls_opts()?)?
+        defer close(move secure)
+        verified(secure)?
+    })
+    check(issues.is_empty(), issues)?
+}
+
+priv fn rejected_downgrade(o: Options, mode: str, plain: str) needs { Network } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    if mode == "replace" {
+        set_server_pool(mut c, ["tls://$plain"])?
+        check((try force_reconnect(mut c, 2000)).is_err(), "accepted plaintext after pool upgrade")?
+    } else {
+        verified(c)?
+        flush(mut c)?
+        if mode == "discover" {
+            check(discovered_servers(c) == ["tls://$plain"], "advertised peer lost its TLS requirement")?
+        }
+        check((try pump(mut c, deadline_ms(2000))).is_err(), "expected secure server to disconnect")?
+        check((try reconnect(mut c, 2000)).is_err(), "accepted plaintext after reconnect")?
+    }
+    let attempts = 0u64
+    for peer in server_pool(c) {
+        if peer.url == "tls://$plain" { attempts = peer.reconnects }
+    }
+    check(attempts >= 1, "plaintext-only test peer was never attempted")?
+    if mode != "seed" {
+        check(attempts >= 2, "TLS required and no plaintext CONNECT, but only $attempts dial instead of a retry")?
+    }
+}
+
+// @go test/conn.TestTLSConfigAsksForTLSOnReconnect wire.tls-fallback
+// @go test/conn.TestTLSConfigAsksForTLSWithDiscoveredServer wire.tls-gossip
+// @go test/reconnect.TestSetServerPoolTLSURLNoPlaintextConnect wire.set-tls
+priv fn no_plaintext_fallback() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    let plain = setting("PORT_PLAIN")?
+    o.reconnect_wait_ms = 10
+    o.max_reconnect = 3
+    let mode = if port_id().contains("SetServerPool") { "replace" }
+               else if port_id().contains("Discovered") { "discover" } else { "seed" }
+    if mode != "replace" { o.tls.ca_file = "ca.crt" }
+    if mode == "seed" { o.servers.push(plain.clone()) }
+    rejected_downgrade(o, mode, plain)?
+}
+
+priv layer CheckPreviousInfo: ReconnectPolicy {
+    fn choose(_servers: Vec<Server>, previous: ServerInfo, _attempt: u64, suggested: ReconnectChoice)
+        -> ReconnectChoice fails { Error } {
+        check(previous.name == "good", "failed attempt replaced server info")?
+        suggested
+    }
+}
+
+priv fn failed_info_case(o: Options) needs { Network } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    check(server_info(c).name == "good", "initial INFO")?
+    check((try pump(mut c, deadline_ms(2000))).is_err(), "expected disconnect")?
+    reconnect(mut c, 3000)?
+    check(has_event(mut c, .ReconnectFailed), "expected failed attempt")?
+    check(!has_event(mut c, .LameDuck) && server_info(c).name == "good", "accepted INFO from failed attempt")?
+}
+
+// @go test/reconnect.TestFailedAttemptInfoNotKept wire.failed-info
+priv fn info_after_failed_retry() needs { TestHost } fails { Error } {
+    let failures = ""
+    for i in 0..3 {
+        let o = quick_options()?
+        o.reconnect_wait_ms = 10
+        o.max_reconnect = 3
+        if i != 0 { o.servers = [setting("PORT_EXTRA_$i")?] }
+        if i != 2 { o.tls.ca_file = "ca.crt" }
+        provide { CheckPreviousInfo } {
+            go_row(mut failures, i, try failed_info_case(o))
+        }
+    }
+    check(failures.is_empty(), failures)?
+}
+
+priv fn check_gossip(c: Client, expected: str) fails { Error } {
+    let discovered = discovered_servers(c)
+    if expected.is_empty() { check(discovered.is_empty(), "untrusted INFO leaked into pool")? }
+    else {
+        check(discovered.len() == 1 && discovered[0].ends_with("://$expected"), "missing advertised $expected")?
+    }
+}
+
+priv layer PortTransport: TransportProvider needs { Network } {
+    fn open(req: DialRequest) -> ProvidedTransport fails { Error } {
+        let socket = dial_tcp(req.host, req.port, req.deadline_ns)?
+        if req.provider == .Custom("tls-first") { return req.secure(move socket)? }
+        req.attach(move socket)?
+    }
+}
+
+priv fn tls_discovery_variant(variant: str, seed: Options, fallback: str) needs { Network } fails { Error } {
+    let x = "127.0.0.1:11222"
+    let y = "127.0.0.1:11223"
+    let o = seed.clone()
+    if !variant.starts_with("plain") && variant != "untrusted" { o.tls.ca_file = "ca.crt" }
+    if variant == "untrusted" {
+        o.user = "alice"
+        o.password = "s3cret"
+        check(connect_failure(o)?.kind == .Tls, "expected untrusted certificate")?
+        return
+    }
+    if variant == "tls-fallback" { o.servers.push(fallback.clone()) }
+    if variant == "first" { o.tls.handshake_first = true }
+    if variant == "custom-first" {
+        o.provider = .Some(.Custom("tls-first"))
+        o.require_provider_tls = true
+    }
+    if variant == "late" { o.connect_timeout_ms = 300 }
+    if variant == "ignore" { o.ignore_discovered = true }
+    let start = std.sys.Clock.now()
+    let c = connect_with(o)?
+    defer close(move c)
+    let elapsed = std.sys.Clock.now() - start
+    match variant {
+        "plain" | "first" | "custom-first" => check_gossip(c, x)?,
+        "plain-failed" => check(connected_addr(c) == fallback, "failed handshake ignored good plaintext gossip")?,
+        "old" | "custom" | "ignore" => {
+            check_gossip(c, "")?
+            check(elapsed <= 1000000000, "waited for unneeded INFO")?
+        },
+        "tls-fallback" => {
+            check(connected_addr(c) == fallback, "failed to select second TLS server")?
+            check_gossip(c, "")?
+        },
+        "new" | "ping" => check_gossip(c, y)?,
+        "late" => {
+            check(elapsed >= 300000000, "did not give post-PONG INFO time to arrive")?
+            check_gossip(c, "")?
+            let _ = poll(mut c, 2000)?
+            check_gossip(c, y)?
+        },
+        _ => fail invalid("unknown gossip test variant"),
+    }
+}
+
+priv fn real_tls_discovery() needs { TestHost } fails { Error } {
+    let o = tls_opts()?
+    o.servers = [setting("PORT_SEED")?]
+    let other = setting("PORT_PEER")?
+    let c = connect_with(o)?
+    defer close(move c)
+    if server_info(c).version_at_least(2, 12, 0) {
+        let end = deadline_ms(2000)
+        while discovered_servers(c).is_empty() { let _ = poll(mut c, remaining_ms(end)?)? }
+        check_gossip(c, other)?
+    } else { check_gossip(c, "")? }
+}
+
+// @go test/cluster.TestDiscoveredServersFromTLSInfo wire.tls-discovery
+priv fn tls_discovery_matrix() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.connect_timeout_ms = 2000
+    let fallback = setting("PORT_FALLBACK")?
+    let failures = ""
+    let variants = ["plain", "plain-failed", "old", "new", "late", "ping", "first", "custom",
+                    "custom-first", "tls-fallback", "untrusted", "ignore"]
+    for i in 0..variants.len() {
+        let variant = variants[i]
+        if variant.starts_with("custom") {
+            provide { PortDial(2000, .None, ""), PortTransport } {
+                go_row(mut failures, i, try tls_discovery_variant(variant, o, fallback))
+            }
+        } else {
+            let row = if variant == "ignore" { 12 } else { i }
+            go_row(mut failures, row, try tls_discovery_variant(variant, o, fallback))
+        }
+    }
+    go_row(mut failures, 11, try real_tls_discovery())
+    check(failures.is_empty(), failures)?
+}

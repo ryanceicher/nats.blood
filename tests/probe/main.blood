@@ -1,0 +1,46 @@
+namespace poolprobe
+
+// No client package dependency. The default case starts a single worker.
+// "shared" releases two handles to one reference-counted object in parallel.
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.tasks.PoolTasks } {
+        if (std.os.args().get(0) ?? "") == "shared" { return shared_probe() }
+        scope {
+            let task = fork { 23u8 }
+            let value = std.tasks.Task.join_ok(move task)
+            if value != 23 { return 1 }
+        }
+    }
+    0
+}
+
+priv fn shared_probe() -> u8 needs { std.tasks.Tasks } {
+    let pipe = std.sync.Channel.new<std.sync.Shared<std.sync.Atomic<u64>>>(1)
+    defer std.sync.Channel.close_drain(move pipe) { move handle => std.sync.Shared.release_atomic(move handle) }
+    let item = std.sync.Shared.new_atomic(0u64)
+    let sent = pipe.try_send(item.share())
+    if move sent is .Err(e) {
+        match move e {
+            .Closed { item: copy } => std.sync.Shared.release_atomic(move copy),
+            .Full { item: copy } => std.sync.Shared.release_atomic(move copy),
+        }
+        std.sync.Shared.release_atomic(move item)
+        return 1
+    }
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    scope {
+        let worker = fork {
+            let received = pipe.try_recv()
+            if move received is .Ok(copy) {
+                ready.notify_all()
+                std.sync.Shared.release_atomic(move copy)
+            }
+        }
+        let ok = ready.wait_timeout(1000000000)
+        std.sync.Shared.release_atomic(move item)
+        std.tasks.Task.join_ok(move worker)
+        if !ok { return 1 }
+    }
+    0
+}

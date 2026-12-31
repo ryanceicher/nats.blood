@@ -1,0 +1,4 @@
+Package {
+    name: "poolprobe"
+    entry: "poolprobe.main"
+}

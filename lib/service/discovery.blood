@@ -1,0 +1,56 @@
+namespace nats
+
+priv fn discover_one<T: std.Json>(mut c: Client, verb: ServiceVerb, name: str, id: str, timeout_ms: u64)
+    -> T needs { Network } fails { Error } {
+    let subject = control_subject(verb, name, id)?
+    let m = request(mut c, subject, "", timeout_ms)?
+    decode_discovery<T>(m)?
+}
+
+priv fn decode_discovery<T: std.Json>(m: Message) -> T fails { Error } {
+    std.json.decode_bytes<T>(m.data.view_of()) catch {
+        _ => fail Error { reason: "invalid service discovery response" },
+    }
+}
+
+pub fn service_ping(mut c: Client, name: str, id: str, timeout_ms: u64)
+    -> ServicePing needs { Network } fails { Error } {
+    discover_one(mut c, .Ping, name, id, timeout_ms)?
+}
+
+pub fn service_info(mut c: Client, name: str, id: str, timeout_ms: u64)
+    -> ServiceInfo needs { Network } fails { Error } {
+    discover_one(mut c, .Info, name, id, timeout_ms)?
+}
+
+pub fn service_stats(mut c: Client, name: str, id: str, timeout_ms: u64)
+    -> ServiceStats needs { Network } fails { Error } {
+    discover_one(mut c, .Stats, name, id, timeout_ms)?
+}
+
+priv fn discover_many<T: std.Json>(mut c: Client, verb: ServiceVerb, name: str, id: str, opts: ReplyOptions)
+    -> Vec<T> needs { Network } fails { Error } {
+    let subject = control_subject(verb, name, id)?
+    let replies = request_replies(mut c, subject, Headers {}, "", opts)?
+    defer release_replies(mut c, move replies)
+    let results: Vec<T> = []
+    while replies.next(mut c)? is .Some(m) {
+        results.push(decode_discovery<T>(m)?)
+    }
+    results
+}
+
+pub fn service_pings(mut c: Client, name: str, id: str, opts: ReplyOptions)
+    -> Vec<ServicePing> needs { Network } fails { Error } {
+    discover_many(mut c, .Ping, name, id, opts)?
+}
+
+pub fn service_infos(mut c: Client, name: str, id: str, opts: ReplyOptions)
+    -> Vec<ServiceInfo> needs { Network } fails { Error } {
+    discover_many(mut c, .Info, name, id, opts)?
+}
+
+pub fn service_stats_all(mut c: Client, name: str, id: str, opts: ReplyOptions)
+    -> Vec<ServiceStats> needs { Network } fails { Error } {
+    discover_many(mut c, .Stats, name, id, opts)?
+}

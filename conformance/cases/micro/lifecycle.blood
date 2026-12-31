@@ -1,0 +1,263 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go micro/test/service.TestAddServiceClosedConnection core
+priv fn service_on_closed_connection() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus =>
+        stop_observed(bus)?
+        let result = try bus.add_service(test_service_config())
+        match move result {
+            .Ok(s) => { release_shared_service(bus, move s); fail invalid("registered service after close") },
+            .Err(e) => check(e.kind == .Closed, "expected closed connection")?,
+        }
+    }?
+}
+
+priv fn invalid_registration(log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    provide { TestHooks(log) } {
+        with_test_driver(opts()?) { bus =>
+            let cfg = test_service_config()
+            cfg.endpoint = .Some(default_endpoint("endpoint subject"))
+            let before = bus.snapshot()?.subscriptions
+            let result = try bus.add_service(cfg)
+            match move result {
+                .Ok(s) => { release_shared_service(bus, move s); fail invalid("accepted invalid endpoint") },
+                .Err(e) => check(e.kind == .Invalid, "invalid endpoint subject")?,
+            }
+            bus.flush()?
+            check(bus.snapshot()?.subscriptions == before, "failed endpoint left subscriptions")?
+            stop_observed(bus)?
+            wait_ms(100)?
+            check(stopped_count(log) == 0, "done callback after rejected registration")?
+        }?
+    }
+}
+
+// @go micro/test/service.TestAddServiceFailedThenConnectionClosed core
+priv fn invalid_service_then_close() needs { TestHost } fails { Error } {
+    let log = std.sync.Mutex.new(HookRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    invalid_registration(log)?
+}
+
+priv fn add_variant(mode: u64, log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    provide { TestHooks(log) } {
+        let c = open_test()?
+        defer close(move c)
+        let cfg = test_service_config()
+        if mode == 9 { cfg.name = "test_service!"; return check_bad_config(mut c, cfg)? }
+        if mode == 10 { cfg.version = "abc"; return check_bad_config(mut c, cfg)? }
+        if mode == 0 { cfg.metadata.insert("basic", "metadata") }
+        if mode == 11 {
+            cfg.endpoint = .Some(default_endpoint("endpoint subject"))
+            return check_bad_config(mut c, cfg)?
+        }
+        if mode == 1 || mode == 2 {
+            let base = default_endpoint("test")
+            if mode == 1 { base.metadata.insert("basic", "endpoint_metadata") }
+            cfg.endpoint = .Some(base)
+        }
+        let events = watch_events(c, EventFilter { kinds: [.Closed, .SlowConsumer] })?
+        defer release_listener(move events)
+        let stopped = stopped_count(log)
+        let s = add_service(mut c, cfg)?
+        defer release_service(mut c, move s)
+        if mode == 2 {
+            for name in ["func1", "func2", "func3"] {
+                let _ = s.add_endpoint(mut c, EndpointConfig { name: name.clone() })?
+            }
+        } else if mode >= 3 {
+            let _ = s.add_endpoint(mut c, EndpointConfig { name: "func" })?
+        }
+        let n = if mode == 0 { 0u64 } else if mode == 2 { 4u64 } else { 1u64 }
+        check(s.info().endpoints.len() == n, "wrong endpoint count")?
+        let response = inspect_control(mut c, mut s, .Ping)?
+        let ping = response.decode_json<ServicePing>()?
+        check(ping.response_type == "io.nats.micro.v1.ping_response" && ping.identity.id == s.id &&
+              ping.identity.name == cfg.name && ping.identity.version == cfg.version, "ping response")?
+        if mode == 0 { check_metadata(ping.identity.metadata, "basic", "metadata")? }
+        else { default_identity(s, ping.identity)? }
+        if mode == 4 || mode == 5 {
+            let subject = if mode == 4 { "func" } else { r"$SRV.PING.test_service" }
+            slow_user(mut c, events, subject, subject)?
+            check(failed_count(log) == 0, "foreign subscription with same subject reached service")?
+        }
+        s.stop(mut c)?
+        check(stopped_count(log) == stopped + 1, "missing stop hook")?
+    }
+}
+
+// Go explicitly invokes the registered callbacks, without closing TCP.
+// Dispatch to all actual targets without a terminal status transition.
+priv fn invoke_handlers(bus: SharedClient, e: Event) {
+    bus.listeners.state.with_mutex { mut set =>
+        for target in set.items { send_event(target, e) }
+    }
+}
+
+priv fn close_variant_driver(bus: SharedClient, mode: u64, log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    let events = bus.watch_events(EventFilter { kinds: [.Closed, .SlowConsumer] })?
+    defer release_listener(move events)
+    let active = {
+        let s = bus.add_service(test_service_config())?
+        errdefer release_shared_service(bus, move s)
+        let _ = s.add_endpoint_shared(bus, EndpointConfig { name: "func" })?
+        move s
+    }
+    let pool = active.into_pool()
+    defer release_service_pool(bus, move pool)
+    let stopped = stopped_count(log)
+    let before = failed_count(log)
+    let observer = pool.observe(bus)?
+    defer release_service_observer(move observer)
+    scope {
+        let notices = fork { observer.run(pool, bus)? }
+        defer { observer.stop(); let _ = std.tasks.Task.join(move notices) }
+        let info = pool.info()
+        check(info.endpoints.len() == 1, "wrong endpoint count")?
+        scope {
+            let worker = fork { provide { TestEcho } { pool.serve(bus)? } }
+            defer { let _ = try pool.stop(bus); let _ = std.tasks.Task.join(move worker) }
+            let ping = bus.service_ping("test_service", info.identity.id, 1000)?
+            check(ping.response_type == "io.nats.micro.v1.ping_response" &&
+                  ping.identity.id == info.identity.id && ping.identity.name == "test_service" &&
+                  ping.identity.version == "0.1.0" && ping.identity.metadata is .Some(map) &&
+                  map.is_empty(), "ping response")?
+            invoke_handlers(bus, Event { kind: .Closed })
+            let _ = await_kind(events, .Closed, 1000)?
+            let end = deadline_ms(1000)
+            while stopped_count(log) == stopped { let _ = remaining(end)?; wait_ms(1)? }
+            check(pool.stopped() && stopped_count(log) == stopped + 1, "missing done hook on connection close")?
+        }
+    }
+    pool.stop(bus)?
+    if mode >= 6 {
+        invoke_handlers(bus, Event { kind: .Closed })
+        let _ = await_kind(events, .Closed, 1000)?
+        invoke_handlers(bus, Event { kind: .SlowConsumer, sid: 999, detail: "oops", cause: .Some(.SlowConsumer) })
+        let _ = await_kind(events, .SlowConsumer, 1000)?
+        wait_ms(50)?
+    }
+    check(stopped_count(log) == stopped + 1 && failed_count(log) == before, "duplicate service hook")?
+}
+
+priv fn close_variant(mode: u64, log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    provide { TestHooks(log) } {
+        with_test_driver(opts()?) { bus => close_variant_driver(bus, mode, log)? }?
+    }
+}
+
+// @go micro/test/service.TestAddService core
+priv fn add_service_matrix() needs { TestHost } fails { Error } {
+    let log = std.sync.Mutex.new(HookRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    let failures = ""
+    for mode in 0..12 {
+        let result = if mode == 3 || (mode >= 6 && mode <= 8) {
+            try close_variant(mode, log)
+        } else { try add_variant(mode, log) }
+        go_row(mut failures, mode, result)
+    }
+    check(failures.is_empty(), failures)?
+}
+
+priv fn sibling_stop_driver(bus: SharedClient, log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    let first = bus.add_service(ServiceConfig { name: "first", version: "0.1.0" })?
+    defer release_shared_service(bus, move first)
+    let active = {
+        let second = bus.add_service(ServiceConfig { name: "second", version: "0.1.0" })?
+        errdefer release_shared_service(bus, move second)
+        let sid = second.add_endpoint_shared(bus, limited_route("work", "second.work", 1, 0))?
+        first.stop_shared(bus)?
+        check(first.stopped() && !second.stopped(), "stopping first service stopped second")?
+        for _ in 0..5 { bus.publish_request("second.work", "rply", "")? }
+        bus.flush()?
+        let r = try second.next_shared(bus, 1000)
+        match move r {
+            .Ok(req) => { let ServiceRequest { .. } = req; fail invalid("missed service overflow") },
+            .Err(e) => check(e.kind == .SlowConsumer && e.sid == sid, "slow consumer")?,
+        }
+        check(failed_count(log) == 1, "missing second service error hook")?
+        let m = second.next_shared(bus, 1000)?
+        second.respond_shared(bus, move m, ServiceReply.new("ok"))?
+        move second
+    }
+    let pool = active.into_pool()
+    defer release_service_pool(bus, move pool)
+    let observer = pool.observe(bus)?
+    defer release_service_observer(move observer)
+    scope {
+        let notices = fork { observer.run(pool, bus)? }
+        defer { observer.stop(); let _ = std.tasks.Task.join(move notices) }
+        stop_observed(bus)?
+        wait_ms(100)?
+        check(pool.stopped() && stopped_count(log) == 2, "connection close did not stop the remaining service")?
+    }
+}
+
+priv fn sibling_stop(log: std.sync.Mutex<HookRecord>) needs { TestHost } fails { Error } {
+    provide { TestHooks(log) } {
+        with_test_driver(opts()?) { bus => sibling_stop_driver(bus, log)? }?
+    }
+}
+
+// @go micro/test/service.TestServiceStopDoesNotDetachOtherServices core
+priv fn stop_first_service() needs { TestHost } fails { Error } {
+    let log = std.sync.Mutex.new(HookRecord {})
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    sibling_stop(log)?
+}
+
+// @go micro/test/service.TestServiceStopRestoresConnectionHandlers core
+priv fn restored_connection_hooks() needs { TestHost } fails { Error } {
+    for reverse in [false, true] {
+        let c = open_test()?
+        let result = try watch_events(c, EventFilter { kinds: [.Closed, .SlowConsumer] })
+        let .Ok(events) = move result else { close(move c); fail invalid("initial watcher") }
+        defer release_listener(move events)
+        let outcome = try {
+            let a = add_service(mut c, ServiceConfig { name: "first", version: "0.1.0" })?
+            defer release_service(mut c, move a)
+            let b = add_service(mut c, ServiceConfig { name: "second", version: "0.1.0" })?
+            defer release_service(mut c, move b)
+            if reverse { b.stop(mut c)?; a.stop(mut c)? } else { a.stop(mut c)?; b.stop(mut c)? }
+            slow_user(mut c, events, "user.work", "user.work")?
+        }
+        close(move c)
+        joined(move outcome)?
+        let _ = await_kind(events, .Closed, 1000)?
+        row_ok(if reverse { 1 } else { 0 })
+    }
+}
+
+priv fn register_endpoint(pool: ServicePool, bus: SharedClient, i: u64, ready: std.sync.Atomic<u64>,
+                          gate: std.sync.WaitFlag) -> u64 needs { std.sys.Clock } fails { Error } {
+    if ready.fetch_add(1, .AcqRel) == 9 { gate.notify_all() }
+    check(gate.wait_timeout(1000000000), "missing registration task")?
+    pool.add_endpoint(bus, EndpointConfig { name: "test$i" })?
+}
+
+priv fn register_concurrently(bus: SharedClient) needs { std.sys.Random, std.sys.Clock, std.tasks.Tasks, ServiceHooks }
+    fails { Error } {
+    let pool = bus.add_service(test_service_config())?.into_pool()
+    defer release_service_pool(bus, move pool)
+    let ready = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move ready) }
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    let jobs: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let end = deadline_ms(1000)
+    let results = std.tasks.par_map(jobs) { i => try register_endpoint(pool, bus, i, ready, gate) }
+    for r in results { if r is .Err(e) { fail e.clone() } }
+    check(std.sys.Clock.now() < end, "endpoint addition stalled")?
+    let info = pool.info()
+    check(info.endpoints.len() == 10, "concurrent registration count")?
+    for i in 0..10 { let _ = endpoint_at(info, "test$i")? }
+    pool.stop(bus)?
+    want_error(try pool.add_endpoint(bus, EndpointConfig { name: "late" }), .Closed)?
+}
+
+// @go micro/test/service.TestAddEndpoint_Concurrency core
+priv fn concurrent_endpoints() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => register_concurrently(bus)? }?
+}

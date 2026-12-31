@@ -1,0 +1,214 @@
+namespace nats
+
+// Run more cases with make properties or replay one with
+// blood test -k "seeded wire" --seed N --engine native.
+test "seeded wire framing preserves binary bodies and adjacent commands" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let buf = std.bytes.Bytes.new()
+    let m = Message.empty()
+    let pos: u64 = 0
+    let partial = Fragment { enabled: true }
+    for i in 0..4 {
+        let subject = "data.${rng.next()}.Δ"
+        let sid = rng.next() | 1
+        let reply = if rng.below(2) == 0 { "" } else { "reply.${rng.next()}" }
+        let data = std.rand.stream_bytes(rng.next(), rng.below(1025))
+        let headers = Headers {}
+        if i % 2 == 0 {
+            if rng.below(2) == 0 {
+                headers.status = 100 + rng.below(900).to_u16()
+                headers.description = "status $i"
+            }
+            for field in 0..1 + rng.below(6) {
+                headers.add("Key-${field % 2}", "Δ value\t${rng.next()}")?
+            }
+        }
+        let n = headers.wire_size()
+        let total = n + data.len()
+        let op = if n == 0 { "mSg" } else { "HMSG" }
+        buf.push_str("$op\t$subject  $sid ")
+        if !reply.is_empty() { buf.push_str("$reply\t") }
+        if n > 0 { buf.push_str("$n ") }
+        buf.push_str("$total \r\n")
+        if n > 0 {
+            let block = headers.encode()?
+            assert block.len() == n
+            buf.push_bytes(block.view_of())
+        }
+        buf.push_bytes(data)
+        buf.push_str("\r\n")
+        let end = buf.len()
+        let initial = pos
+        let visible = pos
+        while visible < end {
+            assert decode_limited(buf.view_range(0, visible), mut pos, MAX_DATA, mut m, mut partial)?.is_none()
+            assert pos == initial
+            visible += 1 + rng.below(128)
+        }
+        buf.push_str("PING\r\n")
+        // Drop the previously consumed bytes as compact_input would do.
+        let offset: u64 = 0
+        let rest = buf.view_range(pos, buf.len())
+        assert decode_limited(rest, mut offset, MAX_DATA, mut m, mut partial)? is .Some(.Delivery)
+        assert offset == end - initial
+        assert m.subject == subject && m.sid == sid && m.reply == reply
+        assert m.headers == headers && std.bytes.eq(m.data.view_of(), data)
+        assert m.size() == subject.len() + reply.len() + total
+        assert decode_limited(rest, mut offset, MAX_DATA, mut m, mut partial)? is .Some(.Ping)
+        pos += offset
+        assert pos == buf.len()
+    }
+}
+
+test "seeded wire length limits reject oversize claims before payload allocation" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let limit = rng.below(MAX_DATA)
+    let size = limit + 1 + rng.below(MAX_DATA)
+    let partial = Fragment { enabled: true }
+    let m = Message.empty()
+    for line in ["MSG events 2 $size\r\n", "HMSG events 2 reply 12 $size\r\n"] {
+        let pos: u64 = 0
+        let outcome = try decode_limited(line, mut pos, limit, mut m, mut partial)
+        assert outcome is .Err(Error { kind: .MaxPayload, .. })
+        assert pos == 0 && m.data.cap() == 0 && partial.total == 0
+    }
+}
+
+test "seeded wire JetStream metadata retains unsigned 64 bit sequence numbers" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let stream = rng.next()
+    let consumer = rng.next()
+    let time = rng.next()
+    let remaining = rng.next()
+    let suffix = "stream.cur.1.$stream.$consumer.$time.$remaining"
+    for reply in ["$$JS.ACK.$suffix", "$$JS.ACK._.account.$suffix", "$$JS.ACK.domain.account.$suffix.token"] {
+        let md = parse_metadata(reply)?
+        assert md.stream_seq == stream && md.consumer_seq == consumer
+        assert md.num_pending == remaining && md.timestamp_ns == time
+        assert md.domain == (if reply.starts_with(r"$JS.ACK.domain.") { "domain" } else { "" })
+    }
+}
+
+test "incremental decoder waits only for the bytes needed for the next step" {
+    let pos: u64 = 0
+    let m = Message.empty()
+    let partial = Fragment { enabled: true }
+    let line = "HMSG a 1 12 65548\r\n"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(line)
+    buf.push_str("NATS/1.0\r\n\r\n")
+    for i in 0..buf.len() {
+        assert decode_limited(buf.view_range(0, i), mut pos, MAX_DATA, mut m, mut partial)?.is_none()
+        assert pos == 0 && partial.total == 0 && partial.message.data.cap() == 0
+        if i < line.len() {
+            assert partial.scanned == i && partial.needed == 0
+        } else {
+            assert partial.scanned == 0 && partial.needed == buf.len()
+        }
+    }
+    assert decode_limited(buf.view_of(), mut pos, MAX_DATA, mut m, mut partial)?.is_none()
+    assert pos == buf.len() && partial.message.sid == 1 && partial.total == 65538
+    assert partial.scanned == 0 && partial.needed == 0
+}
+
+test "incremental decoder still checks the prefix, line limit and trailer" {
+    for raw in ["MSGx", "MSG a 1 2\r\nok!!", "HMSG a 1 12 12\r\nNATS/1.0\r\n\r\n!\n"] {
+        let pos: u64 = 0
+        let m = Message.empty()
+        let partial = Fragment { enabled: true }
+        let bytes: [u8] = raw
+        for i in 0..bytes.len() {
+            assert decode_limited(bytes[0..i], mut pos, MAX_DATA, mut m, mut partial)?.is_none()
+        }
+        assert (try decode_limited(bytes, mut pos, MAX_DATA, mut m, mut partial)).is_err()
+    }
+    let pos: u64 = 0
+    let m = Message.empty()
+    let partial = Fragment { enabled: true }
+    let line = std.bytes.Bytes.new()
+    line.push_str("INFO ")
+    line.resize(MAX_LINE, 'x')
+    assert decode_limited(line.view_of(), mut pos, MAX_DATA, mut m, mut partial)?.is_none()
+    line.push_byte('x')
+    assert (try decode_limited(line.view_of(), mut pos, MAX_DATA, mut m, mut partial)).is_err()
+}
+
+test "a repeated control line still owns fresh data and obeys framing and size limits" {
+    let partial = Fragment { enabled: true }
+    let m = Message.empty()
+    let line = "MSG orders.Δ 982 3\r\n"
+    let pos = 0u64
+    assert decode_limited("${line}one\r\n", mut pos, 3, mut m, mut partial)? is .Some(.Delivery)
+    assert m.text()? == "one" && m.sid == 982 && m.subject == "orders.Δ"
+    let retained = m.clone()
+    m.subject = "other"
+    m.reply = "inbox"
+    m.headers.add("Old", "value")?
+    m.header_bytes = 42
+    m.acked = true
+    m.ack_disabled = true
+    let frame = "${line}two\r\n"
+    let bytes: [u8] = frame
+    pos = 0
+    for i in 0..bytes.len() {
+        assert decode_limited(bytes[0..i], mut pos, 3, mut m, mut partial)?.is_none()
+        assert pos == 0
+    }
+    assert decode_limited(bytes, mut pos, 3, mut m, mut partial)? is .Some(.Delivery)
+    assert pos == bytes.len() && partial.scanned == 0 && partial.needed == 0
+    assert m.text()? == "two" && retained.text()? == "one"
+    assert m.subject == "orders.Δ" && m.sid == 982 && m.reply == ""
+    assert m.headers.is_empty() && m.header_bytes == 0 && !m.acked && !m.ack_disabled
+    pos = 0
+    assert (try decode_limited(bytes, mut pos, 2, mut m, mut partial)) is .Err(Error { kind: .MaxPayload, .. })
+    assert (try decode_limited("${line}bad!!", mut pos, 3, mut m, mut partial)).is_err()
+    assert pos == 0
+    assert decode_limited("MSG orders.Δ 983 3\r\nnew\r\n", mut pos, 3, mut m, mut partial)? is .Some(.Delivery)
+    assert m.sid == 983 && m.text()? == "new"
+}
+
+test "resampling different inbox lengths keeps both old and new subjects intact" {
+    let partial = Fragment { enabled: true }
+    let m = Message.empty()
+    let first = "_INBOX.orders.fulfilled.customer.abcdefghijklmnop"
+    let pos = 0u64
+    assert decode_limited("MSG $first 8 1\r\na\r\n", mut pos, 1, mut m, mut partial)? is .Some(.Delivery)
+    let retained = m.clone()
+    for subject in ["_INBOX.orders.Δ.confirmation.abcdef", "end", first.clone()] {
+        let frame = "MSG $subject 9 1\r\nb\r\n"
+        // Cross the cooldown after each miss and take more than one hit.
+        for _ in 0..40 {
+            pos = 0
+            m.subject = "unrelated"
+            assert decode_limited(frame, mut pos, 1, mut m, mut partial)? is .Some(.Delivery)
+            assert m.subject == subject && m.sid == 9 && m.text()? == "b"
+            assert pos == frame.len()
+        }
+        assert partial.last.len != 0 && partial.last.subject == subject
+        assert retained.subject == first && retained.text()? == "a"
+    }
+}
+
+test "an identical HMSG envelope never supplies a previous header or hides malformed fields" {
+    let partial = Fragment { enabled: true }
+    let m = Message.empty()
+    let pos = 0u64
+    let prefix = "HMSG work 7 18 19\r\nNATS/1.0\r\n"
+    assert decode_limited("${prefix}X: 1\r\n\r\na\r\n", mut pos, 19, mut m, mut partial)? is .Some(.Delivery)
+    assert m.headers.get("X") == "1" && m.header_bytes == 18 && m.text()? == "a"
+    let retained = m.clone()
+    let frame = "${prefix}Y: 2\r\n\r\nb\r\n"
+    let bytes: [u8] = frame
+    pos = 0
+    for i in 0..bytes.len() {
+        assert decode_limited(bytes[0..i], mut pos, 19, mut m, mut partial)?.is_none()
+        assert pos == 0
+    }
+    assert decode_limited(bytes, mut pos, 19, mut m, mut partial)? is .Some(.Delivery)
+    assert m.headers.get("X").is_empty() && m.headers.get("Y") == "2" && m.text()? == "b"
+    assert m.header_bytes == 18 && m.sid == 7 && retained.headers.get("X") == "1"
+    pos = 0
+    assert (try decode_limited("${prefix}bad!\r\n\r\nc\r\n", mut pos, 19, mut m, mut partial)).is_err()
+    assert pos == 0
+    assert (try decode_limited(bytes, mut pos, 18, mut m, mut partial)) is .Err(Error { kind: .MaxPayload, .. })
+}

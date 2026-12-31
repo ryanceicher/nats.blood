@@ -1,0 +1,51 @@
+namespace nats
+
+/// Process pull or ordered deliveries. Acknowledgments are explicit. An
+/// application error returns immediately, leaving the iterator resumable.
+pub fn Messages.consume(mut feed: Messages, mut c: Client, idle_ms: u64,
+                        handle: (mut Client, mut Message) -> Flow fails E)
+    -> u64 needs { Network } fails { Error, E } {
+    let count: u64 = 0
+    let msg = Message.empty()
+    while next_continuous(mut feed, mut c, mut msg, idle_ms, true)? {
+        count += 1
+        match handle(mut c, mut msg)? {
+            .Continue => {},
+            .Drain => feed.drain(mut c)?,
+            .Stop => { feed.stop(mut c); break },
+        }
+    }
+    send_pending(mut c)?
+    count
+}
+
+pub fn PushSubscription.consume(mut sub: PushSubscription, mut c: Client, idle_ms: u64,
+                                handle: (mut Client, mut Message) -> Flow fails E)
+    -> u64 needs { Network } fails { Error, E } {
+    let count: u64 = 0
+    let msg = Message.empty()
+    while sub.next_into(mut c, mut msg, idle_ms)? {
+        count += 1
+        let action = handle(mut c, mut msg)?
+        if sub.auto_ack && !msg.acked && !sub.ack_none { msg.ack_buffered(mut c)? }
+        if std.tasks.scope_cancelled() {
+            sub.unsubscribe(mut c)?
+            fail caller_cancelled()
+        }
+        match action {
+            .Continue => {},
+            .Drain => sub.drain(mut c)?,
+            .Stop => { sub.unsubscribe(mut c)?; break },
+        }
+    }
+    send_pending(mut c)?
+    count
+}
+
+pub fn JetStream.consume(js: JetStream, mut c: Client, key: Consumer, options: ConsumeOptions,
+                         idle_ms: u64, handle: (mut Client, mut Message) -> Flow fails E)
+    -> u64 needs { Network } fails { Error, E } {
+    let feed = js.messages(mut c, key, options)?
+    defer release_messages(mut c, move feed)
+    feed.consume(mut c, idle_ms, handle)?
+}

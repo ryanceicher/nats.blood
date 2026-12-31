@@ -1,0 +1,51 @@
+namespace nats
+
+/// Connection-level service notification state. A subscription group
+/// appears here only after all its control routes are installed.
+@derive(Copy)
+pub struct ServiceNotifications {
+    services: u64,
+    on_close: bool,
+    on_error: bool,
+}
+
+priv fn register_service(listeners: Listeners, anchor: u64) fails { Error } {
+    let ok = listeners.state.with_mutex { mut set =>
+        if set.status == .Closed { false }
+        else {
+            if set.services.is_empty() { set.service_errors = true }
+            set.services.insert(anchor, true)
+            true
+        }
+    }
+    if !ok { fail Error { kind: .Closed, reason: "connection closed during service registration" } }
+}
+
+priv fn unregister_service(listeners: Listeners, anchor: u64) {
+    listeners.state.with_mutex { mut set =>
+        let _ = set.services.remove(anchor)
+        if set.services.is_empty() { set.service_errors = false }
+    }
+}
+
+priv fn notification_status(listeners: Listeners) -> ServiceNotifications {
+    listeners.state.with_mutex { mut set =>
+        ServiceNotifications { services: set.services.len(), on_close: !set.services.is_empty(), on_error: set.service_errors }
+    }
+}
+
+pub fn service_notifications(c: Client) -> ServiceNotifications { notification_status(c.listeners) }
+pub fn SharedClient.service_notifications(bus: SharedClient) -> ServiceNotifications { notification_status(bus.listeners) }
+
+priv fn forward_service_errors(listeners: Listeners, enabled: bool) {
+    listeners.state.with_mutex { mut set => set.service_errors = enabled && !set.services.is_empty() }
+}
+
+/// Disable asynchronous service error notifications while retaining the
+/// ordinary connection listeners and errors on the next service read.
+/// Registering another instance preserves this setting until the last
+/// service on the connection retires.
+pub fn set_service_error_notifications(c: Client, enabled: bool) { forward_service_errors(c.listeners, enabled) }
+pub fn SharedClient.set_service_error_notifications(bus: SharedClient, enabled: bool) {
+    forward_service_errors(bus.listeners, enabled)
+}

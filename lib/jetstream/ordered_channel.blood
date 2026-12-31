@@ -1,0 +1,78 @@
+namespace nats
+
+/// Route an ordered cursor through a bounded channel. A capacity of zero
+/// accepts a message only while the reader is waiting. Use the cursor's
+/// next or consume methods so recovery and sequence checks stay in order.
+pub fn OrderedPush.use_channel(mut p: OrderedPush, mut c: Client, capacity: u64) fails { Error } {
+    if p.owner != c.inbox_id { fail invalid("ordered push belongs to another connection") }
+    let sid = p.sid()
+    let i = subscription_index(c, sid)?
+    if p.sub.draining || p.channel.is_some() || c.subs.values_view()[i].output != 0 {
+        fail invalid("cannot change an active or draining channel")
+    }
+    let ch = MessageChannel.new(std.num.max(1u64, capacity))
+    attach_channel(mut c, sid, ch.queue.sink(), true)
+    let previous = std.mem.replace(mut p.channel, .Some(ch))
+    if move previous is .Some(old) { release_message_channel(move old) }
+    p.capacity = capacity
+    let subs = c.subs.values_view_mut()
+    subs[i].rendezvous = capacity == 0
+    forward_queued_push(mut c, sid)
+}
+
+priv fn forward_queued_push(mut c: Client, sid: u64) {
+    // Consumer creation can race the first delivery. Preserve any
+    // messages received while the API request was outstanding.
+    while (try subscription_index(c, sid)) is .Ok(j) {
+        // Keep the SID through the final send, even at an auto-unsubscribe
+        // limit. The channel retires it and counts successful deliveries.
+        let subs = c.subs.values_view_mut()
+        let .Some(m) = take_pending(mut subs[j], mut c.stats) else { break }
+        subs[j].stats.delivered -= 1
+        if m.headers.status == 100 && m.data.is_empty() && route_push_control(mut c, j, mut m) { continue }
+        let slot = c.subs.values_view()[j].output
+        route_channel(mut c, j, sid, slot, move m)
+    }
+}
+
+priv fn set_receiving(mut c: Client, sid: u64, value: bool) {
+    let .Ok(i) = try c.subs.index_of(sid) else { return }
+    let subs = c.subs.values_view_mut()
+    subs[i].receiving = value
+}
+
+priv fn channel_push_until(mut sub: PushSubscription, mut c: Client, channel: MessageChannel,
+                           mut m: Message, deadline: u64, expected: u64) -> bool needs { Network } fails { Error } {
+    if sub.heartbeat_deadline <= std.sys.Clock.now() { sub.heartbeat_deadline = heartbeat_deadline(sub.heartbeat_ms) }
+    loop {
+        if channel.queue.try_recv() is .Ok(msg) {
+            if delivery_kind(msg)? != .Data { fail failure_status(msg.headers) }
+            sub.heartbeat_deadline = heartbeat_deadline(sub.heartbeat_ms)
+            m = msg
+            m.ack_disabled = true
+            return true
+        }
+        let .Ok(i) = try c.subs.index_of(sub.sid) else { return false }
+        let subs = c.subs.values_view_mut()
+        if subs[i].stats.denied { fail denied_error() }
+        if subs[i].stats.dropped != 0 { fail Error { kind: .SlowConsumer, reason: "ordered channel delivery dropped" } }
+        if subs[i].last_consumer > expected { fail push_gap() }
+        if subs[i].pulse {
+            subs[i].pulse = false
+            sub.heartbeat_deadline = heartbeat_deadline(sub.heartbeat_ms)
+        }
+        let until = std.num.min(sub.heartbeat_deadline, deadline)
+        pump(mut c, until) catch {
+            Error { kind: .Timeout, .. } if until < deadline => fail missed_heartbeat(),
+            e => fail e,
+        }
+    }
+}
+
+priv fn ordered_has_room(p: OrderedPush, c: Client) -> bool {
+    if c.stats.dropped == 0 || p.sub.draining || p.order.opts.max_recoveries == 0 { return false }
+    let .Some(sub) = c.subs.get_view(p.sub.sid) else { return false }
+    if sub.stats.dropped == 0 || sub.stats.draining { return false }
+    if p.channel is .Some(ch) { return p.capacity > 0 && ch.queue.len() <= p.capacity / 2 }
+    room_after_drop(sub.stats)
+}

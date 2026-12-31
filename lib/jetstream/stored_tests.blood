@@ -1,0 +1,21 @@
+namespace nats
+
+test "stored message headers respect wire limits before and after base64 decoding" {
+    let block = std.bytes.Bytes.new()
+    block.push_str("NATS/1.0\r\nName: ")
+    block.resize(MAX_HEADER - 4, 'b')
+    block.push_str("\r\n\r\n")
+    let stored = JsonStoredMessage {
+        subject: "logs", seq: 1, time: "", data: "b2s=",
+        hdrs: std.enc.base64_str(block.view_of(), .Standard),
+    }
+    assert decode_stored(stored)?.text()? == "ok"
+    block.push_byte('x')
+    // Same encoded length as the valid case, different padding.
+    stored.hdrs = std.enc.base64_str(block.view_of(), .Standard)
+    assert (try decode_stored(stored)) is .Err(Error { kind: .MaxPayload, .. })
+    stored.hdrs.push("!!!!")
+    assert (try decode_stored(stored)) is .Err(Error { kind: .MaxPayload, .. })
+    stored.hdrs = "!!!!"
+    assert (try decode_stored(stored)) is .Err(Error { kind: .Protocol, .. })
+}

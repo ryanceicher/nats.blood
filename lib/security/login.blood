@@ -1,0 +1,45 @@
+namespace nats
+
+/// Supply the username/password or token for the current endpoint. The URL
+/// passed to a layer contains only scheme, host and port.
+pub enum LoginValue {
+    User { name: str, password: str },
+    Token(str),
+}
+
+pub shareable service Login default Login.Files {
+    fn read(identity: Identity, url: str) -> LoginValue fails { Error };
+}
+
+pub layer Login.Files: Login needs { std.sys.Fs } {
+    fn read(identity: Identity, _url: str) -> LoginValue fails { Error } {
+        let .TokenFile(path) = identity else { fail auth_error("external login requires a Login layer") }
+        let data = std.bytes.Bytes.with_capacity(MAX_CREDENTIAL_SIZE + 1)
+        defer data.zeroize()
+        read_identity(path, mut data)?
+        let raw = std.bytes.trim_ascii(data.view_of())
+        let .Ok(token) = try std.text.from_utf8_slice(raw) else { fail auth_error("invalid token text") }
+        .Token(token)
+    }
+}
+
+priv fn login_fields(ep: Endpoint, o: Options, json: str) -> str needs { Login, Signer, std.sys.Fs } fails { Error } {
+    if !ep.user.is_empty() || !ep.token.is_empty() { return auth_fields(ep, o) }
+    match o.identity {
+        .None => auth_fields(ep, o),
+        .Login(_) | .TokenFile(_) => {
+            let login = Login.read(o.identity, redacted(ep))?
+            match login {
+                .Token(token) => {
+                    if token.is_empty() { fail auth_error("empty login token") }
+                    ",\"auth_token\":${std.json.encode(token)}"
+                },
+                .User { name, password } => {
+                    if name.is_empty() { fail auth_error("empty username") }
+                    ",\"user\":${std.json.encode(name)},\"pass\":${std.json.encode(password)}"
+                },
+            }
+        },
+        _ => identity_fields(o.identity, json)?,
+    }
+}

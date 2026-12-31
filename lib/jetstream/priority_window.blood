@@ -1,0 +1,70 @@
+namespace nats
+
+// A broker can alternate between two pulls in the same priority group.
+// Waiting on only one of the SIDs can leave the other inbox full until
+// the first request expires. The queue's connection-wide order includes
+// control frames. Keep each pull's counters and timers with its own SID.
+priv fn pair_index(c: Client, first: u64, second: u64) -> Option<u64> {
+    let .Some(a) = pending_index(c, first) else { return pending_index(c, second) }
+    let .Some(b) = pending_index(c, second) else { return .Some(a) }
+    let queues = c.subs.values_view()
+    if queues[a].pending.front() is .Some(x) && queues[b].pending.front() is .Some(y) &&
+       y.order < x.order { return .Some(b) }
+    .Some(a)
+}
+
+priv fn pair_deadline(a: FetchProgress, b: FetchProgress, deadline: u64) -> (u64, bool) {
+    let hb = std.num.min(a.heartbeat_deadline, b.heartbeat_deadline)
+    let end = std.num.min(a.deadline, b.deadline)
+    let until = std.num.min(deadline, std.num.min(hb, end))
+    (until, until == hb && hb < end)
+}
+
+// A local timer belongs to a specific pull. The last delivery can
+// come from the younger request, so the expiring one may be second.
+// Never discard a live sibling or treat a caller's timeout as expiry.
+priv fn lost_priority_pull(first: FetchProgress, second: FetchProgress, err: Error,
+                           deadline: u64, strict_heartbeat: bool) -> Option<u64> {
+    let a = if err.kind == .Timeout { first.deadline }
+        else if err.kind == .MissedHeartbeat && !strict_heartbeat { first.heartbeat_deadline }
+        else { return .None }
+    let b = if err.kind == .Timeout { second.deadline } else { second.heartbeat_deadline }
+    if std.num.min(a, b) >= deadline { return .None }
+    if a <= b { .Some(0) } else { .Some(1) }
+}
+
+priv fn select_pull(mut s: Messages, mut c: Client, sid: u64) {
+    if sid == s.active.sid { return }
+    let .Some(f) = move s.ahead.take() else { return }
+    let previous = std.mem.replace(mut s.active, move f)
+    let empty = std.mem.replace(mut s.ahead, .Some(previous))
+    match move empty {
+        .None => {},
+        .Some(unused) => release_fetch(mut c, move unused),
+    }
+}
+
+priv fn read_feed(mut s: Messages, mut c: Client, mut m: Message, deadline: u64)
+    -> bool needs { Network } fails { Error } {
+    if s.opts.fetch.group.is_empty() || s.ahead.is_none() {
+        return fetch_until(mut s.active, mut c, mut m, deadline)?
+    }
+    loop {
+        let .Some(other) = s.ahead else { fail no_subscription() }
+        if c.status == .Disconnected || s.active.epoch != c.stats.reconnects || other.epoch != c.stats.reconnects {
+            fail Error { kind: .Disconnected, reason: "priority pulls lost their connection" }
+        }
+        if pair_index(c, s.active.sid, other.sid) is .Some(i) && take_queued_at(mut c, i) is .Some(item) {
+            m = item
+            select_pull(mut s, mut c, m.sid)
+            return accept_delivery(mut s.active, mut c, m)?
+        }
+        check_delivery(c, s.active.sid, s.active.reply)?
+        check_delivery(c, other.sid, other.reply)?
+        let (until, heartbeat) = pair_deadline(s.active.progress, other.progress, deadline)
+        pump(mut c, until) catch {
+            Error { kind: .Timeout, .. } if heartbeat => fail missed_heartbeat(),
+            e => fail e,
+        }
+    }
+}

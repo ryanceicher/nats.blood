@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NATS client performance</title>
+<style>
+:root {
+  color-scheme:light dark;
+  --ink:var(--foreground,light-dark(#152132,#e1e6eb));
+  --subtle:var(--muted-foreground,light-dark(#596373,#a3acb8));
+  --rule:var(--border,light-dark(#d9dfe6,#343d46));
+  --focus:var(--ring,light-dark(#027064,#6dccc0));
+  --blood:var(--chart-2,light-dark(#007d75,#41c5bb));
+  --other:var(--chart-4,light-dark(#626b8a,#a1acd3));
+  --numbers:var(--font-mono,ui-monospace,monospace);
+}
+* {box-sizing:border-box}
+body {margin:0 auto;max-width:940px;color:var(--ink);font:13px/1.42 var(--font-sans,system-ui,sans-serif)}
+header {display:grid;grid-template-columns:1fr 1.6fr .92fr;gap:10px}
+label {display:block;min-width:0;font-size:12px;color:var(--subtle)}
+select {
+  font:inherit;font-size:13px;color:var(--ink);background:var(--card,Canvas);
+  padding:6px 5px;display:block;margin-top:4px;width:100%;border-radius:var(--radius,6px);
+  border:1px solid var(--rule);text-overflow:ellipsis;cursor:pointer;
+}
+select:focus-visible {outline:2px solid var(--focus);outline-offset:2px}
+#summary {margin:19px 0 4px;display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+strong {font-weight:640}
+#verdict {font-size:16px;letter-spacing:-.025em}
+small,footer {font-size:12px;color:var(--subtle)}
+#chart {height:204px}
+.row {display:grid;grid-template-columns:81px 1fr 89px;gap:12px;align-items:center;height:51px}
+.label {display:flex;gap:5px;align-items:baseline}
+.number {font:13px var(--numbers);text-align:right;font-variant-numeric:tabular-nums}
+.track {position:relative;height:26px;border-left:1px solid var(--rule)}
+.track::before {content:"";position:absolute;inset:0;background:linear-gradient(to left,var(--rule) 1px,transparent 1px) 0 0 / 25% 100%;opacity:.56}
+.fill {position:absolute;left:0;top:5px;height:16px;border-radius:0 3px 3px 0;background:var(--other);opacity:.72}
+.row:first-child .fill {background:var(--blood);opacity:1}
+.range {position:absolute;top:9px;height:8px;min-width:1px;border-inline:1px solid var(--ink)}
+.range::before {content:"";position:absolute;left:0;right:0;top:3.5px;border-top:1px solid var(--ink)}
+#foot {display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--rule);padding-top:10px}
+.key {display:flex;align-items:center;gap:6px}
+.swatch {width:18px;height:8px;background:var(--blood);border-radius:2px}
+.key .range {position:relative;top:0;display:inline-block;width:20px;margin-left:6px}
+p {margin:7px 0 0;line-height:1.45}
+@media (max-width:580px) {
+  header {grid-template-columns:1fr 1fr;gap:8px}
+  label:nth-child(2) {grid-column:1/-1;grid-row:2}
+  .row {grid-template-columns:72px 1fr 74px;gap:7px}
+  .number {font-size:12px}
+  #summary {margin-top:14px;gap:3px}
+  #verdict {font-size:15px}
+  #foot {gap:4px}
+}
+</style>
+</head>
+<body>
+<header>
+  <label>Connection and storage<select id="profile"></select></label>
+  <label>Workload and payload<select id="workload"></select></label>
+  <label>Metric<select id="metric">
+    <option>Throughput</option><option>CPU cost</option><option>Peak RSS</option>
+    <option>p50 latency</option><option>p99 latency</option>
+  </select></label>
+</header>
+<div id="summary" aria-live="polite"><strong id="verdict"></strong><small id="units"></small></div>
+<div id="chart" role="figure" aria-label="Client medians and full ranges"></div>
+<footer>
+  <div id="foot">
+    <span class="key"><span class="swatch"></span>Median<span class="range"></span>Full range</span>
+    <span id="count"></span>
+  </div>
+  <p id="detail"></p>
+</footer>
+<script>
+"use strict";
+const profiles = /*BENCHMARK_DATA*/;
+const get = id => document.getElementById(id);
+const profile = get("profile"), workload = get("workload"), metric = get("metric");
+const tasks = {
+  core:"Core pub/sub", rpc:"Request/reply", parallel:"Shared RPC", pub:"JetStream publish",
+  pull:"JetStream pull", round:"JetStream round trip", "kv-get":"KV read", "kv-cas":"KV compare-and-set",
+  "kv-put":"KV write", "obj-get":"Object read", "obj-put":"Object upload"
+};
+const unit = ["ops/s", "ns/op", "MiB", "µs", "µs"];
+const descriptions = {
+  core:"Each operation publishes and verifies one delivery on the same connection.",
+  rpc:"One outstanding request, with a separate Go echo responder.",
+  parallel:"Each caller keeps one request outstanding on a shared connection.",
+  pub:"Every publish waits for a server acknowledgment, individually or in a window.",
+  pull:"Each delivery is checked and acknowledged. Timed throughput excludes preloading.",
+  round:"One operation includes publish, broker acknowledgment, fetch, validation and consumer ACK.",
+  "kv-cas":"Each update checks the previous revision. Only one writer operates on the key.",
+  "kv-put":"Each write waits for a new key revision.",
+  "kv-get":"Every read checks the value and revision.",
+  "obj-get":"One operation reads and checks an entire object, using 128 KiB chunks.",
+  "obj-put":"One operation replaces an entire object, using 128 KiB chunks."
+};
+const fmt = (v, digits=0) => v.toLocaleString("en-US", {minimumFractionDigits:digits,maximumFractionDigits:digits});
+const bytes = n => n >= 1048576 ? fmt(n/1048576)+" MiB" : n % 1024 ? fmt(n)+" B" : fmt(n/1024)+" KiB";
+const key = row => row.slice(0,3).join("/");
+function choose() {
+  const old = workload.value;
+  const options = profiles[profile.value].map(row => {
+    const [task, size, width] = row;
+    const suffix = task === "parallel" ? " · "+width+(width === 1 ? " caller" : " callers") :
+                   width > 1 ? " · batch "+width : "";
+    return new Option(tasks[task]+" · "+bytes(size)+suffix, key(row));
+  });
+  workload.replaceChildren(...options);
+  workload.value = options.some(o=>o.value === old) ? old : "pub/128/128";
+  if (workload.selectedIndex < 0) workload.selectedIndex = 0;
+  draw();
+}
+function draw() {
+  const [task, , width, data] = profiles[profile.value][workload.selectedIndex];
+  const latency = width === 1 || task === "parallel";
+  for (let i=3;i<5;i++) metric.options[i].disabled = !latency;
+  if (metric.selectedIndex >= 3 && !latency) metric.selectedIndex = 0;
+  const m = metric.selectedIndex, lower = m !== 0;
+  const digits = m === 2 ? 1 : (m >= 3 ? 2 : 0);
+  const rows = data.map(([name,n,metrics]) => ({name, n, span:metrics[m]}));
+  const total = Math.max(...rows.map(r => r.span?.[2] || 0));
+  const lengths = new Set(rows.map(r => r.n));
+  const best = rows.slice(1).filter(r => r.n).sort((a,b) => (lower ? 1 : -1)*(a.span[1]-b.span[1]))[0];
+  let comparison = "Insufficient trial data";
+  if (best && rows[0].n) {
+    const delta = (rows[0].span[1]/best.span[1]-1)*100;
+    const change = fmt(Math.abs(delta),1)+"%";
+    if (Math.abs(delta)<.05) {
+      comparison = "Blood is within 0.05% of "+best.name;
+    } else if (m === 0) {
+      comparison = "Blood "+(delta>0 ? "leads " : "trails ")+best.name+" by "+change;
+    } else {
+      const measure = ["", "CPU cost", "peak RSS", "p50", "p99"][m];
+      comparison = "Blood’s "+measure+" is "+change+(delta>0 ? " higher" : " lower")+" than "+best.name+"’s";
+    }
+  }
+  get("verdict").textContent = comparison;
+  get("units").textContent = unit[m]+" · "+(lower ? "lower" : "higher")+" is better";
+  const bars = rows.map(({name,n,span}) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    const label = document.createElement("strong"), track = document.createElement("div"), value = document.createElement("div");
+    label.textContent = name;
+    label.className = "label";
+    if (lengths.size>1) {
+      const count = document.createElement("small");
+      count.textContent = "("+n+")";
+      label.append(count);
+    }
+    track.className = "track";
+    value.className = "number";
+    value.textContent = "—";
+    if (span) {
+      const [lo,mid,hi] = span;
+      const bar = document.createElement("div"), line = document.createElement("div");
+      bar.className = "fill";
+      bar.style.width = mid/total*100+"%";
+      line.className = "range";
+      line.style.left = lo/total*100+"%";
+      line.style.width = (hi-lo)/total*100+"%";
+      track.append(bar,line);
+      value.textContent = fmt(mid,digits);
+      row.title = name+" · "+n+" runs · "+fmt(lo,digits)+" to "+fmt(hi,digits)+" "+unit[m];
+      row.setAttribute("aria-label",row.title+" · median "+value.textContent);
+    }
+    row.append(label,track,value);
+    return row;
+  });
+  get("chart").replaceChildren(...bars);
+  get("count").textContent = "Linux loopback · "+(lengths.size === 1 ? rows[0].n+" runs per client" : "run counts in parentheses");
+  const replicated = profile.value.startsWith("3 replicas");
+  const note = replicated ? "Three local servers, TCP and file storage. Entry role uses the final leader. Compare routes separately." :
+               task === "core" || task === "rpc" || task === "parallel" ? "Core traffic uses no stream storage." :
+               profile.value.endsWith("file") ? "File storage uses the broker’s default sync policy." : "Single broker, memory storage.";
+  const timing = m === 1 || m === 2 ? " Client cost includes setup"+(task === "pull" ? " and preload" : "")+"." :
+                 m >= 3 ? " Percentiles are per trial." : "";
+  get("detail").textContent = descriptions[task]+" "+note+timing;
+}
+profile.replaceChildren(...Object.keys(profiles).map(label=>new Option(label,label)));
+profile.addEventListener("change",choose);
+workload.addEventListener("change",draw);
+metric.addEventListener("change",draw);
+choose();
+</script>
+</body>
+</html>

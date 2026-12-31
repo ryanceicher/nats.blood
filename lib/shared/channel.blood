@@ -1,0 +1,312 @@
+namespace nats
+
+/// Thread-safe facade for one connection. Start exactly one run() in a
+/// scoped task, call stop() before joining it, then release_shared().
+pub struct SharedClient {
+    priv commands: std.sync.Channel<Command>,
+    priv events: std.sync.Channel<Event>,
+    priv listeners: Listeners,
+    priv wake: std.sync.Mutex<Option<std.sys.Waker>>,
+    priv signal: std.sync.Atomic<u32>,
+    priv startup: std.sync.Atomic<u32>,
+    priv stop_connect: std.sync.WaitFlag,
+    // The broker inbox is assigned after dialing. Callers can enqueue and
+    // cancel requests before run() gets scheduled, so identify this queue
+    // independently for its entire lifetime.
+    priv queue_id: u64,
+    priv owner: std.sync.Atomic<u64>,
+    priv reply_epoch: std.sync.Atomic<u64>,
+    priv retiring: std.sync.Atomic<bool>,
+    priv cancelled: std.sync.Atomic<bool>,
+    priv releases: std.sync.Mutex<RetirementQueue>,
+    priv used: std.sync.Atomic<u64>,
+    priv full_rejections: std.sync.Atomic<u64>,
+    priv byte_rejections: std.sync.Atomic<u64>,
+    priv driver_busy: std.sync.Atomic<u64>,
+    priv max_bytes: u64,
+    priv terminal: std.sync.Mutex<Option<Error>>,
+    priv capacity: u64,
+    priv timeout_ms: u64,
+}
+
+priv enum Job {
+    Publish(Message),
+    ReportError(Error),
+    Acks(Vec<str>),
+    PublishBatch { box: Option<DeliveryInbox>, messages: Vec<Message> },
+    Request(Message),
+    Gather { message: Message, limit: u64 },
+    Window { base: str, limit: u64, deep: bool },
+    SendOn { box: DeliveryInbox, subject: str, reply: str, headers: Headers, data: std.bytes.Bytes },
+    Listen { subject: str, queue: str, group: Option<DeliveryInbox>, limits: Option<PendingLimits> },
+    PushInbox { subject: str, queue: str, limit: u64 },
+    NextGroup(DeliveryInbox),
+    DrainGroup(DeliveryInbox),
+    Receive(DeliveryInbox),
+    ReceivePair { first: DeliveryInbox, second: DeliveryInbox, poll: bool },
+    PollInbox(DeliveryInbox),
+    DrainInbox { box: DeliveryInbox, second: Option<DeliveryInbox> },
+    Pull(std.Box<PullCommand>),
+    Subscribe(SubscriptionOptions),
+    SubInfo(u64),
+    Unsubscribe(u64),
+    Auto { sid: u64, limit: u64 },
+    Next(u64),
+    NextBatch { sid: u64, limit: u64, inbox: Option<DeliveryInbox> },
+    Claim(u64),
+    CallbackNext(u64),
+    Barrier,
+    Inbox,
+    SetLimits { sid: u64, limits: PendingLimits },
+    ClearMax(u64),
+    DrainSub(u64),
+    StartDrain,
+    FinishDrain,
+    Snapshot,
+    Pool,
+    SetPool(Vec<str>),
+    Flush,
+    Stats,
+    SubStats(u64),
+    Info,
+    AwaitConnection,
+    Reconnect,
+}
+
+priv enum Answer {
+    Done,
+    Batch(MessageBatch),
+    Sid(u64),
+    Claimed(u64),
+    Opened(DeliveryInbox),
+    Started(std.Box<RemotePull>),
+    Message(Message),
+    Deliveries(Vec<Message>),
+    Stats(Stats),
+    Subscription(SubscriptionStats),
+    SubInfo(std.Box<SubscriptionInfo>),
+    Info(std.Box<ServerInfo>),
+    Snapshot(std.Box<ConnectionState>),
+    Published(std.Box<PublishResult>),
+    Pool(Vec<Server>),
+    Inbox(str),
+}
+
+priv linear struct Command {
+    job: Job,
+    charge: u64 = 0,
+    deadline: u64,
+    sender: Option<ReplyPort>,
+    output: Option<std.sync.Sink<Message>> = .None,
+}
+
+pub fn SharedClient.new(capacity: u64, timeout_ms: u64) -> SharedClient fails { Error } {
+    SharedClient.with_options(SharedOptions { capacity, timeout_ms })?
+}
+
+pub fn SharedClient.with_options(opts: SharedOptions) -> SharedClient fails { Error } {
+    let capacity = opts.capacity
+    let timeout_ms = opts.timeout_ms
+    if opts.max_queued_bytes == 0 { fail invalid("shared byte budget must be positive") }
+    if capacity == 0 || capacity > 65536 || timeout_ms == 0 || timeout_ms > 86400000 {
+        fail invalid("invalid command queue capacity or timeout")
+    }
+    SharedClient {
+        commands: std.sync.Channel.new<Command>(capacity),
+        events: std.sync.Channel.new<Event>(256),
+        listeners: new_listeners(),
+        wake: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+        signal: std.sync.Atomic.new<u32>(DRIVING),
+        startup: std.sync.Atomic.new<u32>(DRIVER_IDLE),
+        stop_connect: std.sync.WaitFlag.new(),
+        queue_id: std.sync.next_unique_id(),
+        owner: std.sync.Atomic.new<u64>(0),
+        reply_epoch: std.sync.Atomic.new<u64>(0),
+        retiring: std.sync.Atomic.new<bool>(false),
+        cancelled: std.sync.Atomic.new<bool>(false),
+        releases: std.sync.Mutex.new<RetirementQueue>(RetirementQueue {}),
+        terminal: std.sync.Mutex.new<Option<Error>>(.None),
+        full_rejections: std.sync.Atomic.new<u64>(0),
+        byte_rejections: std.sync.Atomic.new<u64>(0),
+        driver_busy: std.sync.Atomic.new<u64>(0),
+        used: std.sync.Atomic.new<u64>(0), max_bytes: opts.max_queued_bytes,
+        capacity, timeout_ms,
+    }
+}
+
+priv fn release_waker(move value: Option<std.sys.Waker>) {
+    if move value is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+// Coalesce signals while the driver is active. Producers only touch the
+// poller when it has been armed, and the first signal disarms it.
+priv const DRIVING: u32 = 0
+priv const POLLING: u32 = 1
+priv const NOTIFIED: u32 = 2
+
+priv fn arm_driver(bus: SharedClient) -> bool {
+    let (_, armed) = bus.signal.compare_exchange(DRIVING, POLLING, .AcqRel, .Acquire)
+    armed
+}
+
+// Retain under the mutex, perform the wake after unlocking. A server
+// handover may change the poller while producers are between these steps.
+priv fn notify_driver(bus: SharedClient) {
+    if bus.signal.swap(NOTIFIED, .AcqRel) == POLLING { wake_driver(bus) }
+}
+
+priv fn wake_driver(bus: SharedClient) {
+    let value = bus.wake.with { mut slot =>
+        if slot is .Some(w) { Option.Some(w.share()) } else { Option.None }
+    }
+    if move value is .Some(w) {
+        w.wake()
+        std.sys.Waker.release(move w)
+    }
+}
+
+priv fn install_waker(bus: SharedClient, mut c: Client) fails { Error } {
+    install_poll_waker(bus, mut c.wire.stream.socket.poller)?
+}
+
+priv fn install_poll_waker(bus: SharedClient, mut poller: std.sys.Poller) fails { Error } {
+    let token = std.sys.Token { raw: DRIVER_WAKE }
+    let w = poller.waker(token) catch { e => fail network_error(e) }
+    defer std.sys.Waker.release(move w)
+    let prev = bus.wake.with { mut slot => std.mem.replace(mut slot, .Some(w.share())) }
+    release_waker(move prev)
+}
+
+priv fn driver_closed() -> Error { Error { kind: .Closed, reason: "shared client stopped" } }
+priv fn busy() -> Error { Error { kind: .Busy, reason: "shared client at capacity" } }
+
+/// The error that ended run(), if any. stop() leaves it empty.
+pub fn SharedClient.failure(bus: SharedClient) -> Option<Error> {
+    bus.terminal.with { mut slot => slot.clone() }
+}
+
+// A cancelled driver is a closed handle to subsequent callers. Preserve
+// broker and transport failures so startup errors reach waiting clients.
+priv fn stopped(bus: SharedClient) -> Error {
+    if bus.failure() is .Some(e) && e.kind != .Cancelled { return e }
+    driver_closed()
+}
+
+priv fn remember_failure(bus: SharedClient, e: Error) {
+    bus.terminal.with { mut slot => slot = .Some(e.clone()) }
+}
+
+priv fn drop_command(move cmd: Command) {
+    let Command { sender, output, .. } = cmd
+    release_output(move output)
+    if move sender is .Some(sink) { release_port(move sink) }
+}
+
+priv fn release_output(move output: Option<std.sync.Sink<Message>>) {
+    if move output is .Some(sink) { std.sync.Sink.release(move sink) }
+}
+
+// Whichever operation claims startup owns the one terminal sweep. A
+// scheduled run() can arrive after stop() has closed an unused client.
+priv const DRIVER_IDLE: u32 = 0
+priv const DRIVER_CLAIMED: u32 = 1
+priv const STOPPED_EARLY: u32 = 2
+
+/// Close admission and wake the driver. A blocked socket write may be
+/// abandoned, even after a partial send. Drain and flush before stopping
+/// when the application needs confirmation of accepted work.
+pub fn SharedClient.stop(bus: SharedClient) {
+    bus.commands.close()
+    bus.stop_connect.notify_all()
+    let (_, idle) = bus.startup.compare_exchange(DRIVER_IDLE, STOPPED_EARLY, .AcqRel, .Acquire)
+    if idle {
+        finish_driver(bus)
+        return
+    }
+    // An in-progress handshake is outside the driver's command loop.
+    // Wake it even when ordinary command notifications are coalesced.
+    let _ = bus.signal.swap(NOTIFIED, .AcqRel)
+    wake_driver(bus)
+}
+
+pub fn SharedClient.is_closed(bus: SharedClient) -> bool { bus.commands.is_closed() }
+
+pub fn release_shared(move bus: SharedClient) {
+    let SharedClient { commands, events, listeners, wake, startup, stop_connect, releases, terminal, .. } = bus
+    std.sync.WaitFlag.close(move stop_connect)
+    broadcast(listeners, Event { kind: .Closed })
+    release_listeners(move listeners)
+    std.sync.Channel.close_drain(move commands) { move cmd => drop_command(move cmd) }
+    std.sync.Channel.release(move events)
+    release_waker(std.sync.Mutex.into_inner(move wake))
+    let _ = std.sync.Atomic.into_inner(move startup)
+    let RetirementQueue { barriers, .. } = std.sync.Mutex.into_inner(move releases)
+    std.Vec.drain_with(move barriers) { move entry =>
+        let Waiter { sink, .. } = entry
+        release_port(move sink)
+    }
+    let _ = std.sync.Mutex.into_inner(move terminal)
+}
+
+priv fn submit(bus: SharedClient, move cmd: Command) fails { Error } {
+    let amount = job_charge(cmd.job)
+    if !reserve_job(bus, amount) {
+        drop_command(move cmd)
+        if bus.is_closed() { fail stopped(bus) }
+        let _ = bus.byte_rejections.fetch_add(1, .Relaxed)
+        fail Error { kind: .Busy, reason: "cannot reserve $amount bytes in ${bus.max_bytes} byte command queue" }
+    }
+    cmd.charge = amount
+    errdefer release_job(bus, amount)
+    let result = bus.commands.try_send(move cmd)
+    match move result {
+        .Ok(_) => notify_driver(bus),
+        .Err(.Closed { item }) => { drop_command(move item); fail stopped(bus) },
+        .Err(.Full { item }) => {
+            let _ = bus.full_rejections.fetch_add(1, .Relaxed)
+            drop_command(move item)
+            fail busy()
+        },
+    }
+}
+
+priv fn call_driver(bus: SharedClient, move job: Job, timeout_ms: u64) -> Answer
+    needs { std.sys.Clock } fails { Error } {
+    if timeout_ms == 0 { fail timed_out() }
+    call_before(bus, move job, deadline_ms(timeout_ms))?
+}
+
+priv fn call_before(bus: SharedClient, move job: Job, deadline: u64) -> Answer
+    needs { std.sys.Clock } fails { Error } {
+    let _ = remaining(deadline)?
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    submit_call(bus, move job, deadline, .None)?
+}
+
+priv fn submit_call(bus: SharedClient, move job: Job, deadline: u64, move output: Option<std.sync.Sink<Message>>)
+    -> Answer needs { std.sys.Clock } fails { Error } {
+    let reply = begin_call(bus, move job, deadline, move output)?
+    defer release_port(move reply)
+    finish_call(bus, reply, deadline)?
+}
+
+priv fn begin_call(bus: SharedClient, move job: Job, deadline: u64, move output: Option<std.sync.Sink<Message>>)
+    -> ReplyPort fails { Error } {
+    let reply = new_port()
+    errdefer release_port(move reply)
+    let port = ReplyPort { cell: reply.cell.share() }
+    submit(bus, Command { job, deadline, sender: .Some(port), output })?
+    reply
+}
+
+priv fn finish_call(bus: SharedClient, reply: ReplyPort, deadline: u64)
+    -> Answer needs { std.sys.Clock } fails { Error } {
+    match await_reply(bus, reply, remaining(deadline) ?? 0) {
+        .Some(.Ok(value)) => value,
+        .Some(.Err(e)) => fail e,
+        .None => {
+            if std.tasks.scope_cancelled() { fail caller_cancelled() }
+            fail timed_out()
+        },
+    }
+}

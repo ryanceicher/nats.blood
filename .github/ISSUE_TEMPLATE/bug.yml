@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a reproducible problem in the client, CLI or examples
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security reports, follow SECURITY.md. Remove secrets, identifying subjects, broker addresses and production data from all examples and logs.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the Git revision, blood --version, OS, CPU architecture, NATS Server version, transport and client mode.
+      placeholder: Linux x86-64, Blood 0.0.28, NATS Server 2.15.4, TLS, SharedClient
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Share a small program or commands, using a disposable server. Include relevant options and timeouts.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed behavior
+      description: Include sanitized errors. For intermittent problems, give the number of attempts and failures.
+    validations:
+      required: true

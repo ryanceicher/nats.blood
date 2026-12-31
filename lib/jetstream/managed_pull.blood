@@ -1,0 +1,50 @@
+namespace nats
+
+/// Create or bind a subscription-style pull consumer. Empty waiting batches
+/// signal Timeout. No-wait fetches retain normal empty-batch semantics.
+pub fn JetStream.managed_pull(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig)
+    -> PullConsumer needs { Network } fails { Error } {
+    managed_pull_selected(js, mut c, stream, cfg, RequestedPolicies {}, false)?
+}
+
+priv fn managed_pull_selected(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig,
+                              requested: RequestedPolicies, bind: bool)
+    -> PullConsumer needs { Network } fails { Error } {
+    if !cfg.deliver_subject.is_empty() { fail invalid("cannot pull from a push consumer") }
+    let source = subscription_stream(js, mut c, stream, cfg)?
+    let created = false
+    let info = if lookup_subscription(js, mut c, source, cfg, requested)? is .Some(existing) {
+        existing
+    } else {
+        if bind { fail Error { kind: .NotFound, code: 404, err_code: 10014, reason: "consumer not found" } }
+        created = true
+        let chosen = subscription_defaults(c, cfg)?
+        js.create_consumer(mut c, source, chosen)?
+    }
+    let p = js.bind_pull(move info)?
+    p.subscription = true
+    if created { p.route_until = deadline_ms(1000) }
+    p
+}
+
+pub fn Stream.managed_pull(s: Stream, mut c: Client, cfg: ConsumerConfig)
+    -> PullConsumer needs { Network } fails { Error } {
+    s.js.managed_pull(mut c, s.cache.config.name, cfg)?
+}
+
+pub fn PullConsumer.start_fetch(p: PullConsumer, mut c: Client, opts: FetchOptions)
+    -> Fetch needs { Network } fails { Error } {
+    p.js.start_fetch(mut c, p.key, pin_options(p, opts)?)?
+}
+
+/// Prevent new requests through this handle. Each outstanding Fetch owns
+/// its private inbox and may still drain already-delivered messages.
+pub fn PullConsumer.drain(mut p: PullConsumer) {
+    if p.ended.is_none() { p.ended = .Some(.Closed) }
+}
+
+/// Retire this handle without deleting the server's durable state.
+pub fn PullConsumer.stop(mut p: PullConsumer) { p.ended = .Some(.NoSubscription) }
+
+pub fn PullConsumer.is_closed(p: PullConsumer) -> bool { p.ended.is_some() }
+

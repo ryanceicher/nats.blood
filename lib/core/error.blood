@@ -1,0 +1,132 @@
+namespace nats
+
+/// Stable categories for handling failures without parsing server text.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// The peer supplied malformed data or an unexpected protocol response.
+    Protocol,
+    /// The caller supplied an invalid option, argument or handle.
+    Invalid,
+    /// A local queue, byte budget or operation limit is full. Reduce concurrency before retrying.
+    Busy,
+    /// An operation timed out. A write or request may already have reached the server.
+    Timeout,
+    /// No responder was available for a request. Check service availability and routing.
+    NoResponders,
+    /// The session is offline or was interrupted. Check the connection and recovery policy.
+    Disconnected,
+    /// The handle or operation is closed. Further work may need a fresh handle.
+    Closed,
+    /// The server rejected credentials. Check the identity and any rotation in progress.
+    Authentication,
+    /// An authenticated operation was denied. Check subject or account permissions.
+    Permission,
+    /// The TLS setup, handshake, certificate verification or encrypted transport failed.
+    Tls,
+    /// A server error that has no more specific category. Inspect the diagnostic.
+    Server,
+    /// A bounded delivery queue lost work. Inspect drop counters and reconcile missing data.
+    SlowConsumer,
+    /// The peer stopped answering heartbeat probes or reported a stale connection.
+    StaleConnection,
+    /// The subscription ID is missing, retired or invalid for this operation.
+    NoSubscription,
+    /// The message, headers or input exceed a size limit.
+    MaxPayload,
+    /// The broker or account connection limit was reached.
+    MaxConnections,
+    /// The broker's subscription limit was reached.
+    MaxSubscriptions,
+    /// The operation requires a capability unavailable in the current configuration.
+    Unsupported,
+    /// A JetStream operation failed. Inspect code and err_code when supplied.
+    JetStream,
+    /// The requested resource or record was not found.
+    NotFound,
+    /// A revision, configuration, ownership or other precondition did not match. Read the current state.
+    Conflict,
+    /// The resource was removed or its last entry is a tombstone.
+    Deleted,
+    /// The object or backup failed its length, chunk count or digest check. Discard the result.
+    DigestMismatch,
+    /// The caller or driver was cancelled. An operation in flight may still have taken effect.
+    Cancelled,
+    /// The offline publication buffer cannot admit the next frame or batch.
+    ReconnectBuffer,
+    /// A final acknowledgment was already issued on this message.
+    AlreadyAcked,
+    /// A JetStream consumer missed a heartbeat. Check consumer and stream progress.
+    MissedHeartbeat,
+    /// A sequence check failed. Resume from a confirmed cursor if the data is still available.
+    SequenceMismatch,
+    /// The codec could not interpret the value using the expected schema.
+    Decode,
+    /// The service returned an application error or could not produce a response.
+    Service,
+    /// The request context's deadline elapsed. A new attempt needs a live context.
+    DeadlineExceeded,
+}
+
+/// A server status or JetStream error retains both the HTTP-style code and
+/// the more specific JetStream err_code. Locally detected errors use zero.
+@derive(Eq)
+pub struct Error {
+    /// Diagnostic text. It may contain data supplied by a peer. Avoid parsing or logging it verbatim.
+    reason: str,
+    /// Stable local category for programmatic handling.
+    kind: ErrorKind = .Protocol,
+    /// Protocol or service status when present. Zero if unavailable.
+    code: u64 = 0,
+    /// Specific JetStream API error code when present. Zero otherwise.
+    err_code: u64 = 0,
+    /// The owning subscription when known. Zero means connection-wide.
+    sid: u64 = 0,
+}
+
+priv fn invalid(reason: str) -> Error {
+    Error { reason: reason.clone(), kind: .Invalid }
+}
+
+priv fn timed_out() -> Error {
+    Error { reason: "NATS operation timed out", kind: .Timeout }
+}
+
+/// Return the diagnostic without the NATS -ERR envelope. The parser
+/// retains the complete line in reason for wire logging and diagnostics.
+pub fn Error.normalized_reason(e: Error) -> str {
+    let line = e.reason.trim()
+    if line.len() < 4 || !std.bytes.eq_ignore_ascii_case(line, 0, 4, "-ERR") { return line }
+    let content = line[4..line.len()].trim()
+    let start: u64 = if content.starts_with("'") { 1 } else { 0 }
+    let end = content.len()
+    if end > start && content.ends_with("'") { end -= 1 }
+    content[start..end].clone()
+}
+
+priv fn server_error(line: str) -> Error {
+    let detail = std.text.ascii_lower_str(line)
+    let kind: ErrorKind = if detail.contains("permission") {
+        .Permission
+    } else if detail.contains("maximum subscriptions") {
+        .MaxSubscriptions
+    } else if detail.contains("maximum connections") || detail.contains("maximum account active connections") {
+        .MaxConnections
+    } else if detail.contains("auth") || detail.contains("credentials") {
+        .Authentication
+    } else if detail.contains("stale connection") {
+        .StaleConnection
+    } else if detail.contains("maximum payload") {
+        .MaxPayload
+    } else {
+        .Server
+    }
+    Error { kind, reason: line.clone() }
+}
+
+pub fn Error.is_timeout(e: Error) -> bool { e.kind == .Timeout || e.kind == .DeadlineExceeded }
+pub fn Error.is_not_found(e: Error) -> bool { e.kind == .NotFound || e.kind == .Deleted }
+pub fn Error.is_conflict(e: Error) -> bool { e.kind == .Conflict }
+
+priv fn caller_cancelled() -> Error {
+    Error { kind: .Cancelled, reason: "NATS operation cancelled" }
+}

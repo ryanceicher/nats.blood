@@ -1,0 +1,234 @@
+namespace natscli
+
+// One application task and one socket driver. Each pair builds the same
+// owned messages and checks the same sequence and byte pattern.
+priv struct SharedWork {
+    mode: str,
+    subject: str,
+    total: u64,
+    size: u64,
+    batch: u64,
+    warmup: u64,
+    bulk: bool,
+    storage: nats.Storage,
+}
+
+priv fn make_group(w: SharedWork, mut data: std.bytes.Bytes, first: u64, count: u64) -> Vec<nats.Message> {
+    let out: Vec<nats.Message> = Vec.with_capacity(count)
+    for seq in first..first + count {
+        data.put_u64_le(0, seq)
+        out.push(nats.Message.new(w.subject, data.view_of()))
+    }
+    out
+}
+
+priv fn check_body(m: nats.Message, mut data: std.bytes.Bytes, seq: u64) fails { nats.Error } {
+    data.put_u64_le(0, seq)
+    if !std.bytes.eq(m.data.view_of(), data.view_of()) { fail invalid("invalid payload at $seq") }
+}
+
+priv fn driver_core(bus: nats.SharedClient, sid: u64, w: SharedWork,
+                    mut data: std.bytes.Bytes, first: u64, count: u64)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let items = make_group(w, mut data, first, count)
+    if w.bulk {
+        bus.publish_batch(move items)?
+        let done: u64 = 0
+        while done < count {
+            let group = bus.next_batch(sid, count - done, 5000)?
+            for m in group {
+                if m.sid != sid || m.subject != w.subject { fail invalid("wrong bulk subscription") }
+                check_body(m, mut data, first + done)?
+                done += 1
+            }
+        }
+    } else {
+        for m in move items { bus.publish_msg(move m)? }
+        for seq in first..first + count {
+            let m = bus.next_for(sid, 5000)?
+            if m.sid != sid || m.subject != w.subject { fail invalid("wrong subscription") }
+            check_body(m, mut data, seq)?
+        }
+    }
+}
+
+priv fn driver_pub(w: SharedWork, mut p: nats.SharedAsyncPublisher,
+                   mut data: std.bytes.Bytes, first: u64, count: u64)
+    needs { nats.Inboxes, std.sys.Clock } fails { nats.Error } {
+    let items = make_group(w, mut data, first, count)
+    let tickets = if w.bulk {
+        p.publish_batch(move items)?
+    } else {
+        let ids: Vec<u64> = Vec.with_capacity(count)
+        for m in items { ids.push(p.publish_msg(m)?) }
+        ids
+    }
+    if tickets.len() != count { fail invalid("missing publish tickets") }
+    for i in 0..count {
+        let ack = p.wait_ack(tickets[i])?
+        if ack.duplicate || ack.seq != first + i { fail invalid("shared publish sequence mismatch") }
+    }
+}
+
+priv fn queued_group(q: nats.PublishQueue, w: SharedWork, mut data: std.bytes.Bytes, first: u64, count: u64)
+    fails { nats.Error } {
+    let futures: Vec<nats.PubAckFuture> = Vec.with_capacity(count)
+    defer std.Vec.drain_with(move futures) { move f => nats.release_pub_ack(move f) }
+    for m in move make_group(w, mut data, first, count) {
+        futures.push_linear(q.publish_msg(move m)?)
+    }
+    for i in 0..count {
+        let ack = futures[i].wait_ack(5000)?
+        if ack.duplicate || ack.seq != first + i { fail invalid("publish queue sequence mismatch") }
+    }
+}
+
+priv fn timed_queue(bus: nats.SharedClient, js: nats.SharedJetStream, w: SharedWork)
+    -> u64 needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let q = js.publish_queue()?
+    defer nats.release_publish_queue(move q)
+    scope {
+        let worker = fork { q.run(bus)? }
+        let result = try timed_groups(w) { data, first, n => queued_group(q, w, mut data, first, n)? }
+        q.close()
+        let joined = std.tasks.Task.join(move worker)
+        if joined is .Err(e) { fail e }
+        if q.pending() != 0 || q.pending_bytes() != 0 { fail invalid("outstanding queue tickets") }
+        match result { .Ok(n) => n, .Err(e) => fail e }
+    }
+}
+
+priv fn driver_rpc(bus: nats.SharedClient, w: SharedWork, mut data: std.bytes.Bytes, first: u64, count: u64)
+    needs { std.sys.Clock } fails { nats.Error } {
+    let requests: Vec<nats.SharedRequest> = Vec.with_capacity(count)
+    defer std.Vec.drain_with(move requests) { move r => nats.release_shared_request(bus, move r) }
+    for seq in first..first + count {
+        data.put_u64_le(0, seq)
+        requests.push_linear(bus.request_async(w.subject, nats.Headers {}, data.view_of(), 5000)?)
+    }
+    for i in 0..count {
+        let m = requests[i].wait(bus)?
+        check_body(m, mut data, first + i)?
+    }
+}
+
+priv fn timed_groups(w: SharedWork, group: (mut std.bytes.Bytes, u64, u64) -> () fails E)
+    -> u64 fails { E } {
+    let data = std.bytes.Bytes.new()
+    data.resize(w.size, 120)
+    let done: u64 = 0
+    while done < w.warmup {
+        let n = std.num.min(w.batch, w.warmup - done)
+        group(mut data, done + 1, n)?
+        done += n
+    }
+    done = 0
+    let begin = std.perf.now_ns()
+    while done < w.total {
+        let n = std.num.min(w.batch, w.total - done)
+        group(mut data, w.warmup + done + 1, n)?
+        done += n
+    }
+    std.perf.now_ns() - begin
+}
+
+priv fn timed_commits(js: nats.SharedJetStream, w: SharedWork, name: str, atomic: bool)
+    -> u64 needs { nats.Messaging, nats.Inboxes, std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    let conf = nats.StreamConfig { name: name.clone(), subjects: [w.subject.clone()], storage: w.storage }
+    if atomic { conf.allow_atomic = true } else { conf.allow_batched = .Some(true) }
+    let _ = js.create_stream(conf)?
+    let result = try {
+        let elapsed = timed_groups(w) { data, first, n =>
+            let items = make_group(w, mut data, first, n)
+            let ack = if atomic { js.publish_atomic(name, items)? }
+                      else { js.publish_fast(name, items, nats.FastOptions {})?.ack }
+            if ack.count != n || ack.seq != first + n - 1 { fail invalid("incorrect commit") }
+        }?
+        let last = w.warmup + w.total
+        if js.stream_info(name)?.state.messages != last { fail invalid("incorrect stream length") }
+        for seq in [w.warmup + 1, last / 2, last] {
+            let data = std.bytes.Bytes.new()
+            data.resize(w.size, 120)
+            data.put_u64_le(0, seq)
+            let stored = js.get_msg(name, seq)?
+            if !std.bytes.eq(stored.data.view_of(), data.view_of()) { fail invalid("incorrect stored bytes") }
+        }
+        elapsed
+    }
+    js.delete_stream(name)?
+    match result { .Ok(elapsed) => elapsed, .Err(e) => fail e }
+}
+
+priv fn run_groups(bus: nats.SharedClient, w: SharedWork, name: str)
+    -> u64 needs { nats.Messaging, nats.Inboxes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    if w.mode == "rpc-shared" {
+        return timed_groups(w) { data, first, n => driver_rpc(bus, w, mut data, first, n)? }?
+    }
+    if w.mode == "core" || w.mode == "core-batch" {
+        let sid = bus.subscribe(w.subject)?
+        bus.flush()?
+        let elapsed = timed_groups(w) { data, first, n => driver_core(bus, sid, w, mut data, first, n)? }?
+        bus.unsubscribe(sid)?
+        return elapsed
+    }
+    let js = nats.JetStream { publish_retries: 0, max_pending: w.batch }.shared()
+    if w.mode == "atomic" || w.mode == "fast" { return timed_commits(js, w, name, w.mode == "atomic")? }
+    if w.mode != "pub" && w.mode != "pub-batch" && w.mode != "pub-queue" { fail invalid("unknown shared benchmark") }
+    let _ = js.create_stream(nats.StreamConfig { name: name.clone(), subjects: [w.subject.clone()], storage: w.storage })?
+    let result = try {
+        let elapsed = if w.mode == "pub-queue" {
+            timed_queue(bus, js, w)?
+        } else {
+            let p = js.publisher()?
+            defer nats.release_shared_publisher(move p)
+            let ns = timed_groups(w) { data, first, n => driver_pub(w, mut p, mut data, first, n)? }?
+            if p.pending() != 0 { fail invalid("outstanding shared publishes") }
+            ns
+        }
+        if js.stream_info(name)?.state.messages != w.total + w.warmup { fail invalid("shared stream count") }
+        elapsed
+    }
+    js.delete_stream(name)?
+    match result { .Ok(elapsed) => elapsed, .Err(e) => fail e }
+}
+
+priv fn buffered_rpc(mut c: nats.Client, w: SharedWork, mut data: std.bytes.Bytes, first: u64, count: u64)
+    needs { nats.Network } fails { nats.Error } {
+    let requests: Vec<nats.Request> = Vec.with_capacity(count)
+    for seq in first..first + count {
+        data.put_u64_le(0, seq)
+        requests.push(nats.request_buffered(mut c, w.subject, nats.Headers {}, data.view_of(), 5000)?)
+    }
+    for i in 0..count {
+        let m = nats.finish_request(mut c, requests[i])?
+        check_body(m, mut data, first + i)?
+    }
+}
+
+priv fn run_with_driver(bus: nats.SharedClient, w: SharedWork, name: str)
+    -> u64 needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nats.Error } {
+    bus.flush()?
+    provide { nats.Messaging.Shared(bus) } { run_groups(bus, w, name)? }
+}
+
+priv fn benchmark_shared(opts: nats.Options, mode: str, total: u64, size: u64, batch: u64)
+    needs { nats.Network, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } fails { nats.Error, std.sys.IoError } {
+    let token = nats.new_inbox("b")?
+    let name = "BENCH_${token[2..token.len()]}"
+    let w = SharedWork {
+        storage: bench_storage(), mode: mode.clone(), total, size, batch, bulk: mode.ends_with("-batch"),
+        warmup: std.num.max(batch, std.num.min(1024, 1048576 / size) + 1),
+        subject: if mode.starts_with("rpc-") { "bench.echo" } else { "bench.$name" },
+    }
+    if mode == "rpc-direct" {
+        let c = nats.connect_with(opts)?
+        defer nats.close(move c)
+        let elapsed = timed_groups(w) { data, first, n => buffered_rpc(mut c, w, mut data, first, n)? }?
+        std.sys.Stdio.write_out("$total $elapsed 0 0\n")?
+        return
+    }
+    let elapsed = nats.with_shared(opts, nats.SharedOptions { capacity: 2 * batch + 8 }) { bus =>
+        run_with_driver(bus, w, name)?
+    }?
+    std.sys.Stdio.write_out("$total $elapsed 0 0\n")?
+}

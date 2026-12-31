@@ -1,0 +1,261 @@
+namespace nats
+
+priv fn schedule(mut c: Client, job: Job, deadline: u64, waiting: PendingJobs, capacity: u64) -> Scheduled
+    needs { Network } fails { Error } {
+    let _ = remaining(deadline)?
+    let full_queue = waiting.calls.len() + waiting.requests.len() + waiting.pulls.len() >= capacity
+    match job {
+        .ReportError(e) => {
+            let kind = if e.kind == .SlowConsumer { EventKind.SlowConsumer } else { EventKind.ServerError }
+            event(mut c, error_event(kind, e))
+            .Ready(.Done)
+        },
+        .Publish(m) => {
+            publish_headers_before(mut c, m.subject, m.reply, m.headers, m.data.view_of(), deadline)?
+            .Ready(.Done)
+        },
+        .Acks(subjects) => {
+            for reply in subjects { publish(mut c, reply, "+ACK")? }
+            .Ready(.Done)
+        },
+        .PublishBatch { box, messages } => {
+            if box is .Some(inbox) { check_inbox(c, inbox)? }
+            publish_batch_before(mut c, messages, deadline)?
+            .Ready(.Done)
+        },
+        .Pull(request) => {
+            if full_queue { fail busy() }
+            let desc = request.view()
+            let fetch = start_fetch_before(desc.js, mut c, desc.key, desc.options, deadline)?
+            if desc.stream {
+                let Fetch { sid, progress, .. } = fetch
+                let pull = RemotePull { inbox: delivery_inbox(c, sid, false), progress }
+                if desc.priority_limit is .Some(limit) {
+                    enable_priority_credit(mut c, mut pull, desc, limit)
+                }
+                .Started(pull)
+            } else { .Pull(fetch) }
+        },
+        .Gather { message, limit } => {
+            let req = gather_request(mut c, message.subject, message.headers, message.data.view_of(), limit, deadline)?
+            .Ready(.Opened(delivery_inbox(c, req.sid, false)))
+        },
+        .Window { base, limit, deep } => .Ready(.Opened(open_reply_window(mut c, base, limit, deep)?)),
+        .SendOn { box, subject, reply, headers, data } => {
+            check_inbox(c, box)?
+            publish_headers_before(mut c, subject, reply, headers, data.view_of(), deadline)?
+            .Ready(.Done)
+        },
+        .Listen { subject, queue, group, limits } => {
+            .Ready(.Opened(listen_inbox(mut c, subject, queue, group, limits)?))
+        },
+        .PushInbox { subject, queue, limit } => {
+            let sid = subscribe_push_inbox(mut c, subject, queue, limit)?
+            .Ready(.Opened(delivery_inbox(c, sid, true)))
+        },
+        .NextGroup(group) => {
+            if full_queue { fail busy() }
+            check_group_inbox(c, group)?
+            .Waiting(.Group(group))
+        },
+        .DrainGroup(group) => {
+            if full_queue { fail busy() }
+            .Waiting(.Pong(queue_group_drain(mut c, group)?))
+        },
+        .Receive(box) => {
+            if full_queue { fail busy() }
+            check_inbox(c, box)?
+            .Waiting(.Inbox { box, limit: 0 })
+        },
+        .ReceivePair { first, second, poll } => {
+            if full_queue { fail busy() }
+            check_inbox(c, first)?
+            check_inbox(c, second)?
+            if poll && pair_index(c, first.sid, second.sid).is_none() { fail timed_out() }
+            .Waiting(.Pair { box: first, other: second.sid })
+        },
+        .PollInbox(box) => {
+            if full_queue { fail busy() }
+            check_inbox(c, box)?
+            if pending_index(c, box.sid).is_none() { fail timed_out() }
+            .Waiting(.Inbox { box, limit: 0 })
+        },
+        .DrainInbox { box, second } => {
+            if full_queue { fail busy() }
+            check_inbox(c, box)?
+            let other: u64 = 0
+            if second is .Some(f) { check_inbox(c, f)?; other = f.sid }
+            .Waiting(.Pong(queue_pair_drain(mut c, box.sid, other)?))
+        },
+        .Request(m) => {
+            if full_queue { fail busy() }
+            let req = start_request(mut c, m.subject, m.headers, m.data.view_of(), deadline, .Driver)?
+            if c.options.legacy_requests { .Waiting(.Message { sid: req.sid, request: true, limit: 0 }) }
+            else { .Request(req) }
+        },
+        .SubInfo(sid) => .Ready(.SubInfo(std.Box.new(subscription_info(c, sid)?))),
+        .Subscribe(opts) => {
+            let sid = install_subscription(mut c, opts)?
+            event(mut c, Event { kind: .SubscriptionActive, sid })
+            .Ready(.Sid(sid))
+        },
+        .Unsubscribe(sid) => {
+            unsubscribe(mut c, sid)?
+            .Ready(.Done)
+        },
+        .Auto { sid, limit } => {
+            auto_unsubscribe(mut c, sid, limit)?
+            .Ready(.Done)
+        },
+        .Next(sid) => {
+            if !can_wait(c, sid) { fail no_subscription() }
+            if sid != 0 && c.callbacks.contains(sid) { fail busy() }
+            if full_queue { fail busy() }
+            .Waiting(.Message { sid, request: false, limit: 0 })
+        },
+        .NextBatch { sid, limit, inbox } => {
+            if full_queue { fail busy() }
+            if inbox is .Some(box) {
+                check_inbox(c, box)?
+                .Waiting(.Inbox { box, limit })
+            } else {
+                if sid == 0 || !can_wait(c, sid) { fail no_subscription() }
+                if c.callbacks.contains(sid) { fail busy() }
+                .Waiting(.Message { sid, request: false, limit })
+            }
+        },
+        .Claim(sid) => {
+            claim_callback(mut c, sid, waiting)?
+            .Ready(.Claimed(sid))
+        },
+        .CallbackNext(sid) => {
+            if !c.callbacks.contains(sid) || !can_wait(c, sid) { fail no_subscription() }
+            if full_queue { fail busy() }
+            callback_position(mut c, sid, 0)
+            .Waiting(.Message { sid, request: false, limit: 0 })
+        },
+        .Barrier => {
+            if c.callbacks.is_empty() { return .Ready(.Done) }
+            if full_queue { fail busy() }
+            .Waiting(.Callbacks { order: c.stats.in_msgs, generation: c.callback_id })
+        },
+        .Flush => {
+            if full_queue { fail busy() }
+            if c.initial_connect { return .Waiting(.Reconnect(0)) }
+            check_open(c)?
+            .Waiting(.Pong(queue_ping(mut c)))
+        },
+        .Inbox => .Ready(.Inbox(inbox(mut c))),
+        .Snapshot => {
+            let state = snapshot(c)
+            state.subscriptions += waiting.requests.len()
+            state.waiting_calls = waiting.calls.len() + waiting.requests.len()
+            state.waiting_pulls = waiting.pulls.len()
+            .Ready(.Snapshot(std.Box.new(move state)))
+        },
+        .Pool => .Ready(.Pool(server_pool(c))),
+        .SetPool(urls) => { set_server_pool(mut c, urls)?; .Ready(.Done) },
+        .SetLimits { sid, limits } => { set_pending_limits(mut c, sid, limits)?; .Ready(.Done) },
+        .ClearMax(sid) => { clear_max_pending(mut c, sid)?; .Ready(.Done) },
+        .DrainSub(sid) => {
+            if full_queue { fail busy() }
+            .Waiting(.Pong(queue_subscription_drain(mut c, sid)?))
+        },
+        .StartDrain => {
+            if full_queue || waiting.handover != 0 { fail busy() }
+            .Waiting(.Pong(queue_start_drain(mut c)?))
+        },
+        .FinishDrain => {
+            if full_queue || !callbacks_ready(c, c.stats.in_msgs, c.callback_id) { fail busy() }
+            .Waiting(.Pong(queue_finish_drain(mut c)?))
+        },
+        .Stats => .Ready(.Stats(c.stats.clone())),
+        .SubStats(sid) => .Ready(.Subscription(subscription_stats(c, sid)?)),
+        .Info => .Ready(.Info(std.Box.new(c.info.clone()))),
+        .AwaitConnection => {
+            if c.status == .Connected { return .Ready(.Done) }
+            if c.status != .Disconnected { fail driver_closed() }
+            if full_queue { fail busy() }
+            // Join the current recovery without forcing a switch or
+            // interrupting the backoff chosen by the connection policy.
+            .Waiting(.Reconnect(0))
+        },
+        .Reconnect => {
+            if full_queue { fail busy() }
+            if c.status == .Draining || c.status == .Closed { fail driver_closed() }
+            // Coalesce concurrent handover calls onto one PING. During
+            // backoff a fresh request interrupts the delay and retries.
+            if c.initial_connect {
+                c.retry_now = true
+                .Ready(.Done)
+            } else if c.status == .Disconnected {
+                c.pool_revision += 1
+                .Waiting(.Reconnect(0))
+            } else if waiting.handover != 0 {
+                .Waiting(.Reconnect(waiting.handover))
+            } else {
+                .Waiting(.Reconnect(queue_ping(mut c)))
+            }
+        },
+    }
+}
+
+priv fn dispatch(bus: SharedClient, mut c: Client, mut waiting: PendingJobs, move cmd: Command)
+    needs { Network } {
+    retire_inboxes(bus, mut c)
+    let Command { job, deadline, sender, charge, output } = cmd
+    defer release_output(move output)
+    if sender is .Some(port) && abandoned(port) {
+        release_job(bus, charge)
+        if move sender is .Some(dead) { release_port(move dead) }
+        return
+    }
+    let outcome = try schedule(mut c, job, deadline, waiting, bus.capacity)
+    if outcome is .Err(Error { kind: .Busy, .. }) {
+        let _ = bus.driver_busy.fetch_add(1, .Relaxed)
+    }
+    // A caller woken by answer() may immediately reuse the entire budget.
+    release_job(bus, charge)
+    let .Some(sink) = move sender else {
+        match move outcome {
+            .Err(e) => {
+                event(mut c, error_event(.ServerError, e))
+                c.last_error = .Some(e)
+            },
+            .Ok(.Pull(f)) => release_fetch(mut c, move f),
+            .Ok(.Started(pull)) => retire(mut c, pull.inbox.sid),
+            .Ok(.Request(_)) => {},
+            .Ok(.Ready(_)) => {},
+            .Ok(.Waiting(_)) => {},
+        }
+        return
+    }
+    match move outcome {
+        .Err(e) => { let _ = answer(move sink, .Err(e)) },
+        .Ok(.Ready(.Opened(box))) => {
+            if !answer(move sink, .Ok(.Opened(box))) { retire(mut c, box.sid) }
+        },
+        .Ok(.Started(pull)) => {
+            let sid = pull.inbox.sid
+            if !answer(move sink, .Ok(.Started(std.Box.new(move pull)))) { retire(mut c, sid) }
+        },
+        .Ok(.Ready(.Sid(sid))) => {
+            if output is .Some(dest) { attach_channel(mut c, sid, dest.share()) }
+            if !answer(move sink, .Ok(.Sid(sid))) { retire(mut c, sid) }
+        },
+        .Ok(.Ready(.Claimed(sid))) => {
+            if !answer(move sink, .Ok(.Done)) { release_callback(mut c, sid) }
+        },
+        .Ok(.Ready(result)) => { let _ = answer(move sink, .Ok(result)) },
+        .Ok(.Request(req)) => add_request(mut waiting, move req, move sink),
+        .Ok(.Pull(fetch)) => {
+            waiting.pulls.push(PullWaiter { fetch, sink, deadline })
+        },
+        .Ok(.Waiting(condition)) => {
+            if condition is .Reconnect(target) { waiting.handover = target }
+            let entry = Waiter { condition, deadline, generation: c.stats.reconnects, sink }
+            waiting.calls.push(move entry)
+        },
+    }
+}
+

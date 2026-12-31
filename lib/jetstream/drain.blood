@@ -1,0 +1,104 @@
+namespace nats
+
+pub fn Fetch.pending(f: Fetch, c: Client) -> u64 fails { Error } {
+    check_fetch_owner(f, c)?
+    if finished_delivery(f, c) { return 0 }
+    check_delivery(c, f.sid, f.reply)?
+    subscription_stats(c, f.sid)?.queued_data
+}
+
+pub fn Fetch.drain(mut f: Fetch, mut c: Client) needs { Network } fails { Error } {
+    check_fetch_owner(f, c)?
+    if finished_delivery(f, c) { return }
+    check_delivery(c, f.sid, f.reply)?
+    let target = queue_subscription_drain(mut c, f.sid)?
+    f.draining = true
+    disarm_progress(mut f.progress)
+    wait_drain(mut c, target)?
+}
+
+pub fn Messages.pending(s: Messages, c: Client) -> u64 fails { Error } {
+    check_fetch_owner(s.active, c)?
+    if s.stopped { return 0 }
+    let count: u64 = 0
+    if !s.draining || is_subscribed(c, s.active.sid) { count = s.active.pending(c)? }
+    if s.ahead is .Some(f) && (!s.draining || is_subscribed(c, f.sid)) { count += f.pending(c)? }
+    count
+}
+
+priv fn end_reached(s: Messages) -> bool {
+    (s.opts.stop_after != 0 && s.delivered >= s.opts.stop_after) || (s.active.progress.done && s.opts.fetch.no_wait)
+}
+
+pub fn Messages.is_closed(s: Messages, c: Client) -> bool {
+    if s.active.owner != c.inbox_id || s.stopped || end_reached(s) { return true }
+    if !s.draining { return false }
+    if !s.active.progress.done && is_subscribed(c, s.active.sid) { return false }
+    if s.ahead is .Some(f) && !f.progress.done && is_subscribed(c, f.sid) { return false }
+    true
+}
+
+/// Cancel future deliveries for both outstanding pulls in one round trip.
+/// Deliveries queued before the PONG remain available. Priority groups
+/// preserve arrival order across both outstanding pulls.
+pub fn Messages.drain(mut s: Messages, mut c: Client) needs { Network } fails { Error } {
+    check_fetch_owner(s.active, c)?
+    if s.stopped { return }
+    if end_reached(s) { s.stop(mut c); return }
+    if !s.draining {
+        check_delivery(c, s.active.sid, s.active.reply)?
+        let other: u64 = 0
+        if s.ahead is .Some(f) { check_delivery(c, f.sid, f.reply)?; other = f.sid }
+        s.drain_target = queue_pair_drain(mut c, s.active.sid, other)?
+        s.draining = true
+        disarm_progress(mut s.active.progress)
+    }
+    if c.stats.reconnects == s.active.epoch { wait_drain(mut c, s.drain_target)? }
+    s.drain_target = 0
+    if s.is_closed(c) { s.stop(mut c) }
+}
+
+priv fn drained_message(mut s: Messages, mut c: Client) -> Option<Message> needs { Network } fails { Error } {
+    if s.drain_target != 0 { s.drain(mut c)? }
+    loop {
+        if s.is_closed(c) { s.stop(mut c); return .None }
+        if s.active.progress.done || !is_subscribed(c, s.active.sid) {
+            let .Some(f) = move s.ahead.take() else { s.stop(mut c); return .None }
+            replace_pull(mut s, mut c, move f)
+        }
+        if !s.opts.fetch.group.is_empty() && s.ahead is .Some(other) &&
+           pair_index(c, s.active.sid, other.sid) is .Some(i) {
+            let sid = c.subs.keys_view()[i]
+            select_pull(mut s, mut c, sid)
+        }
+        check_delivery(c, s.active.sid, s.active.reply)?
+        let .Some(m) = take_queued(mut c, s.active.sid) else { s.active.progress.done = true; continue }
+        if !accept_delivery(mut s.active, mut c, m)? { continue }
+        if !advance_cursor(mut s, m)? {
+            fail Error { kind: .SequenceMismatch, reason: "ordered consumer sequence mismatch during drain" }
+        }
+        s.delivered += 1
+        return .Some(m)
+    }
+}
+
+pub fn PushSubscription.is_closed(sub: PushSubscription, c: Client) -> bool {
+    sub.owner != c.inbox_id || sub.stopped || (sub.draining && !is_subscribed(c, sub.sid))
+}
+
+pub fn PushSubscription.stop(mut sub: PushSubscription, mut c: Client) {
+    if sub.owner != c.inbox_id || sub.stopped { return }
+    sub.stopped = true
+    disarm_heartbeat(mut sub.heartbeat_ms, mut sub.heartbeat_deadline)
+    if c.subs.get_view(sub.sid) is .Some(s) && s.internal && s.subject == sub.subject {
+        retire(mut c, sub.sid)
+    }
+}
+
+/// End-of-drain and explicit stop return None. Idle timeout remains an error.
+pub fn PushSubscription.next_optional(mut sub: PushSubscription, mut c: Client, timeout_ms: u64)
+    -> Option<Message> needs { Network } fails { Error } {
+    let msg = Message.empty()
+    if !sub.next_into(mut c, mut msg, timeout_ms)? { return .None }
+    .Some(msg)
+}

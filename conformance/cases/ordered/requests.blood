@@ -1,0 +1,130 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn request_mode(p: SharedOrderedConsumer, mode: str, short: bool) -> OrderedRequest
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    if mode == "nowait" { return p.start_fetch(FetchOptions { batch: 1, no_wait: true })? }
+    let params = FetchParameters {}
+    if short { params.max_wait_ns = .Some(100000000) }
+    let limit = if mode == "bytes" { FetchLimit.Bytes(500) }
+                else if mode == "next" { FetchLimit.One } else { FetchLimit.Messages(1) }
+    p.start_with(limit, params)?
+}
+
+priv fn race_start(p: SharedOrderedConsumer, ready: std.sync.Atomic<u64>, gate: std.sync.WaitFlag)
+    -> Option<OrderedRequest> needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    if ready.fetch_add(1, .AcqRel) == 9 { gate.notify_all() }
+    check(gate.wait_timeout(5000000000), "not all ten callers arrived")?
+    match (try p.start_fetch(FetchOptions { wait_ms: 1000 })) {
+        .Ok(ticket) => .Some(ticket),
+        .Err(e) => {
+            check(e.kind == .Busy && e.reason.contains("ordered consumer"), "unexpected start error - ${e.reason}")?
+            .None
+        },
+    }
+}
+
+priv fn race_ordered_fetch(p: SharedOrderedConsumer)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    let ready = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move ready) }
+    let readers: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let results = std.tasks.par_map(readers) { _ => try race_start(p, ready, gate) }
+    let started = 0u64
+    for result in results {
+        if result is .Err(e) { fail e.clone() }
+        if result is .Ok(.Some(ticket)) { p.cancel(ticket)?; started += 1 }
+    }
+    check(started == 1, "$started simultaneous ordered fetches started")?
+}
+
+priv fn check_second_iterator(p: SharedOrderedConsumer)
+    needs { Messaging, Pulls, std.sys.Random } fails { Error } {
+    let result = try p.messages(ConsumeOptions {})
+    match move result {
+        .Err(e) => check(e.kind == .Busy, "expected an active iterator, got ${e.reason}")?,
+        .Ok(feed) => {
+            let _ = release_shared_messages(move feed)
+            fail invalid("accepted two concurrent ordered iterators")
+        },
+    }
+}
+
+priv fn check_used_handle(bus: SharedClient, p: SharedOrderedConsumer, mode: str, overlap: bool)
+    needs { Messaging, Pulls, Inboxes, TestHost } fails { Error } {
+    let baseline = bus.snapshot()?.subscriptions
+    let feed = p.messages(ConsumeOptions {})?
+    with_receiver(feed.receiver(16)) { r =>
+        receiver_running(bus, baseline)?
+        if overlap { check_second_iterator(p)? }
+        r.stop()
+        check(r.wait_closed(5000), "ordered receiver did not stop")?
+    }?
+    let .Err(e) = try request_mode(p, mode, false) else { fail invalid("fetch after continuous consumption") }
+    check(e.kind == .Invalid && e.reason.contains("continuous mode"), "wrong ordered mode error")?
+}
+
+priv fn ordered_overlap(p: SharedOrderedConsumer, mode: str)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    if mode == "nowait" {
+        let first = request_mode(p, "fetch", true)?
+        want_error(try request_mode(p, mode, false), .Busy)?
+        let end = deadline_ms(2000)
+        loop {
+            let second = request_mode(p, mode, false) catch {
+                Error { kind: .Busy, .. } => {
+                    let _ = remaining_ms(end)?
+                    wait_ms(50)?
+                    continue
+                },
+                e => fail e,
+            }
+            want_error(try p.cancel(first), .Invalid)?
+            let page = p.collect(second)?
+            page.check()?
+            check(page.messages.is_empty(), "unexpected delivery from empty stream")?
+            return
+        }
+    }
+    let js = SharedJetStream {}
+    for i in 1..=5 { let _ = js.publish("FOO.123", "m$i")? }
+    let first = request_mode(p, mode, true)?
+    want_error(try request_mode(p, mode, false), .Busy)?
+    let page = p.collect(first)?
+    page.check()?
+    check(!page.messages.is_empty(), "first batch unexpectedly empty")?
+    for msg in mut page.messages { msg.ack_shared()? }
+    let end = deadline_ms(5000)
+    scope {
+        let next = fork { request_mode(p, mode, true)? }
+        let second = joined(std.tasks.Task.join(move next))?
+        let _ = remaining_ms(end)?
+        want_error(try p.collect(first), .Invalid)?
+        let retry = p.collect(second)?
+        retry.check()?
+        for i in 0..retry.messages.len() {
+            check(retry.messages[i].metadata()?.stream_seq == page.messages.len() + i + 1, "gap after concurrent fetch")?
+        }
+    }
+}
+
+priv fn ordered_handle_case(bus: SharedClient, mode: str, row: str) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let _ = js.create_stream(stream_spec("foo", "FOO.*"))?
+        defer { let _ = try js.delete_stream("foo") }
+        let p = js.ordered_consumer("foo", OrderedConfig {})?.share()
+        defer { let _ = release_shared_ordered_consumer(move p) }
+        if row == "parallel" { race_ordered_fetch(p)? }
+        else if row == "reuse" || row == "concurrent" { check_used_handle(bus, p, mode, row == "concurrent")? }
+        else if row == "limit" {
+            want_error(try p.start_with(.One, FetchParameters { max_bytes: .Some(1000) }), .Invalid)?
+        } else { ordered_overlap(p, mode)? }
+    }
+}
+
+priv fn verify_ordered_handle(mode: str, row: str) needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => ordered_handle_case(bus, mode, row)? }?
+}

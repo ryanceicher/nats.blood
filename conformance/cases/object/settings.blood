@@ -1,0 +1,90 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/test/object.TestCreateObjectStore js
+priv fn object_create_only() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let cfg = ObjectStoreConfig { bucket: "TEST.", description: "Test store" }
+    want_error(try js.create_object_store(mut c, cfg), .Invalid)?
+    cfg.bucket = "TEST"
+    let _ = js.create_object_store(mut c, cfg)?
+    cfg.description = "New store"
+    api_failure(try js.create_object_store(mut c, cfg), .Conflict, 10058)?
+}
+
+// @go jetstream/test/object.TestUpdateObjectStore js
+// @go jetstream/test/object.TestCreateOrUpdateObjectStore js
+priv fn object_modify_store() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let cfg = ObjectStoreConfig { bucket: "TEST", description: "Test store" }
+    let upsert = port_id().contains("CreateOrUpdate")
+    if upsert {
+        want_error(try js.create_or_update_object_store(mut c, ObjectStoreConfig { bucket: "TEST." }), .Invalid)?
+        let _ = js.create_or_update_object_store(mut c, cfg)?
+    } else {
+        expect_missing(try js.update_object_store(mut c, cfg))?
+        let _ = js.create_object_store(mut c, cfg)?
+    }
+    cfg.description = "New store"
+    let store = if upsert { js.create_or_update_object_store(mut c, cfg)? }
+                else { js.update_object_store(mut c, cfg)? }
+    check(store.status(mut c)?.config().description == cfg.description, "updated store description")?
+}
+
+// @go jetstream/test/object.TestObjectStoreDeleteNonExistent js
+priv fn object_delete_missing() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    expect_missing(try js.delete_object_store(mut c, "NONEXISTENT"))?
+}
+
+// @go jetstream/test/object.TestObjectMaxBytes js
+// @go test/object.TestObjectMaxBytes js
+priv fn object_limit() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let store = js.create_object_store(mut c, ObjectStoreConfig { bucket: "OBJS", max_bytes: 1024 })?
+    check(store.status(mut c)?.info.config.max_bytes == 1024, "max bytes")?
+}
+
+// @go jetstream/test/object.TestObjectStoreCompression js
+// @go test/object.TestObjectStoreCompression js
+priv fn object_compressed() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let store = js.create_object_store(mut c, ObjectStoreConfig { bucket: "A", compression: true })?
+    check(store.status(mut c)?.is_compressed(), "compression status")?
+    check(js.stream_info(mut c, "OBJ_A")?.config.compression == .S2, "stream compression")?
+}
+
+// @go jetstream/test/object.TestListObjectStores js
+// @go test/object.TestListObjectStores js
+priv fn object_pages() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = js.create_stream(mut c, StreamConfig { name: "OBJ_FOO", subjects: ["FOO.*"] })?
+    let _ = js.create_stream(mut c, StreamConfig { name: "FOO", subjects: [r"$O.ABC.C.>"] })?
+    let buckets: Vec<str> = []
+    for n in [5u64, 1025] {
+        for i in buckets.len()..n {
+            let _ = js.create_object_store(mut c, ObjectStoreConfig { bucket: "OBJS_$i", max_bytes: 1024 })?
+            buckets.push("OBJS_$i")
+        }
+        let names = js.object_store_names(mut c)?
+        for key in names { check(!key.starts_with("OBJ_"), "unexpected prefix on $key")? }
+        exact_members(names, buckets)?
+        let stores = js.object_stores(mut c)?
+        let found: Vec<str> = []
+        for store in stores { found.push(store.bucket.clone()) }
+        exact_members(found, buckets)?
+        row_ok(if n == 5 { 0 } else { 1 })
+    }
+}

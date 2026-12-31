@@ -1,0 +1,135 @@
+namespace verify
+
+@derive(Copy, std.Json)
+priv struct Checkpoint {
+    round: u64,
+    buffers: u64,
+    messages: u64,
+    bytes: u64,
+}
+
+priv fn setting(key: str, fallback: str, limit: u64) -> u64 needs { std.sys.Env } fails { nats.Error } {
+    let value = std.num.parse_u64(std.sys.Env.var(key) ?? fallback) catch { _ => fail invalid("invalid soak setting") }
+    if value < 1 || value > limit { fail invalid("soak setting out of range") }
+    value
+}
+
+// The coordinator samples /proc while this task is waiting. The caller's
+// large message has gone out of scope, but the connection is still live.
+priv fn checkpoint(round: u64, expected: u64, state: nats.ConnectionState, stats: nats.Stats, subscriptions: u64 = 1)
+    needs { std.sys.Stdio } fails { nats.Error } {
+    expect(state.buffered == 0 && state.subscriptions == subscriptions, "unexpected residual work")?
+    expect(state.waiting_calls == 0 && state.waiting_pulls == 0, "pending operations")?
+    expect(stats.pending_msgs == 0 && stats.pending_bytes == 0 && stats.pending_memory == 0 && stats.dropped == 0, "pending or dropped delivery")?
+    expect(stats.in_msgs == expected && stats.out_msgs == expected, "message count mismatch")?
+    expect(stats.in_bytes == stats.out_bytes, "payload size mismatch")?
+    let data = Checkpoint { round, buffers: state.buffer_capacity, messages: stats.in_msgs, bytes: stats.in_bytes }
+    let signal = std.bytes.Bytes.new()
+    std.sys.Stdio.write_out("${std.json.encode(data)}\n") catch { _ => fail invalid("checkpoint write failed") }
+    let n = std.sys.Stdio.read_in(mut signal) catch { _ => fail invalid("checkpoint read failed") }
+    expect(n == 1 && signal.view_of()[0] == '+', "bad checkpoint signal")?
+}
+
+priv fn soak_echo(round: u64, size: u64, count: u64,
+                  exchange: ([u8]) -> nats.Message fails E) fails { E, nats.Error } {
+    let payload = std.bytes.Bytes.new()
+    payload.resize(size, 120)
+    payload.put_u64_le(0, round)
+    for i in 1..count + 1 {
+        payload.put_u64_le(size - 8, i)
+        let m = exchange(payload.view_of())?
+        expect(m.subject == "soak.bus" && std.bytes.eq(m.data.view_of(), payload.view_of()), "soak corruption")?
+    }
+}
+
+priv fn soak_shared(bus: nats.SharedClient, rounds: u64, size: u64, small: u64)
+    needs { std.sys.Clock, std.sys.Stdio } fails { nats.Error } {
+    let sid = bus.subscribe("soak.bus")?
+    for round in 0..rounds + 1 {
+        if round > 0 {
+            soak_echo(round, size, 1) { body =>
+                bus.publish("soak.bus", body)?
+                bus.next_for(sid, 5000)?
+            }?
+        }
+        soak_echo(round, 128, small) { body =>
+            bus.publish("soak.bus", body)?
+            bus.next_for(sid, 5000)?
+        }?
+        bus.flush()?
+        checkpoint(round, (round + 1) * small + round, bus.snapshot()?, bus.stats()?)?
+        expect(bus.queued_bytes() == 0 && bus.queued_commands() == 0, "driver retained a command")?
+    }
+    bus.unsubscribe(sid)?
+}
+
+// Fill a different subscription each round. Keep all of them live after
+// draining so a high-water allocation cannot hide behind unsubscribe.
+priv fn soak_backlog(mut c: nats.Client, rounds: u64, count: u64)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error } {
+    if rounds > 1024 || count > 500000 { fail invalid("backlog soak exceeds subscription limits") }
+    checkpoint(0, 0, nats.snapshot(c), nats.stats(c), 0)?
+    let payload = std.bytes.Bytes.new()
+    payload.resize(8, 0)
+    for round in 1..rounds + 1 {
+        let subject = "soak.backlog.$round"
+        let sid = nats.subscribe(mut c, subject)?
+        for i in 0..count {
+            payload.put_u64_le(0, i)
+            nats.publish(mut c, subject, payload.view_of())?
+            if i % 2048 == 2047 { nats.flush(mut c)? }
+        }
+        nats.flush(mut c)?
+        expect(nats.subscription_stats(c, sid)?.queued == count, "incomplete backlog")?
+        for i in 0..count {
+            let m = nats.next_for(mut c, sid, 5000)?
+            expect(m.sid == sid && m.data.len() == 8 && std.bytes.load_u64_le(m.data.view_of(), 0) == i,
+                   "backlog delivery order")?
+        }
+        checkpoint(round, round * count, nats.snapshot(c), nats.stats(c), round)?
+    }
+}
+
+priv fn soak(mode: str) needs { nats.Network, std.tasks.Tasks, std.sys.Env, std.sys.Stdio } fails { nats.Error } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        tls: nats.TlsOptions { ca_file: std.sys.Env.var("NATS_CA_FILE") ?? "" },
+        websocket: nats.WebSocketOptions { compression: std.sys.Env.var("NATS_WS_COMPRESSION") == .Some("1") },
+        max_reconnect: 0,
+    }
+    let rounds = setting("SOAK_ROUNDS", "40", 100000)?
+    let size = setting("SOAK_BYTES", "4194304", 16777216)?
+    let small = setting("SOAK_SMALL", "512", 1000000)?
+    if size < 128 { fail invalid("soak burst too small") }
+    if mode == "soak-shared" {
+        let bus = nats.SharedClient.new(128, 5000)?
+        defer nats.release_shared(move bus)
+        scope {
+            let driver = fork { bus.run(opts)? }
+            let result = try soak_shared(bus, rounds, size, small)
+            bus.stop()
+            result_ok(std.tasks.Task.join(move driver))?
+            result_ok(result)?
+        }
+        return
+    }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    if mode == "soak-backlog" { return soak_backlog(mut c, rounds, small)? }
+    let sid = nats.subscribe(mut c, "soak.bus")?
+    for round in 0..rounds + 1 {
+        if round > 0 {
+            soak_echo(round, size, 1) { body =>
+                nats.publish(mut c, "soak.bus", body)?
+                nats.next_for(mut c, sid, 5000)?
+            }?
+        }
+        soak_echo(round, 128, small) { body =>
+            nats.publish(mut c, "soak.bus", body)?
+            nats.next_for(mut c, sid, 5000)?
+        }?
+        nats.flush(mut c)?
+        checkpoint(round, (round + 1) * small + round, nats.snapshot(c), nats.stats(c))?
+    }
+    nats.unsubscribe(mut c, sid)?
+}

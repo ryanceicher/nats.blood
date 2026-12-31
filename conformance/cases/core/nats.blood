@@ -1,0 +1,291 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/nats.TestNoEcho core
+priv fn no_echo() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.no_echo = true
+    let c = connect_with(o)?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    publish(mut c, "foo", "Hello World")?
+    flush(mut c)?
+    flush(mut c)?
+    check(subscription_stats(c, sid)?.queued == 0 && stats(c).in_msgs == 0, "received my own publication")?
+}
+
+// @go test/nats.TestLookupHostResultIsRandomized two
+// @go test/nats.TestLookupHostResultIsNotRandomizedWithNoRandom two
+priv fn server_distribution() needs { TestHost } fails { Error } {
+    let a = "nats://${setting("PORT_ADDR_0")?}"
+    let b = "nats://${setting("PORT_ADDR_1")?}"
+    let random = !port_id().ends_with("WithNoRandom")
+    let first = 0u64
+    let conns: Vec<Client> = []
+    defer std.Vec.drain_with(move conns) { move c => close(move c) }
+    for _ in 0..100 {
+        let c = connect_with(Options { servers: ["$a,$b"], randomize: random })?
+        let url = connected_url(c)
+        conns.push(move c)
+        if url == a { first += 1 }
+        else { check(url == b, "unrecognized endpoint $url")? }
+    }
+    if random { check(first >= 35 && first <= 65, "unbalanced connections, $first of 100 on first server")? }
+    else { check(first == 100, "expected first URL for all connections")? }
+}
+
+// @go test/nats.TestConnectedAddr core
+priv fn remote_socket_address() needs { TestHost } fails { Error } {
+    let slot = ConnectionRef {}
+    check(slot.connected_addr().is_empty(), "remote address for missing connection")?
+    with_test_driver(opts()?) { bus =>
+        let peer = bus.as_ref()
+        check(peer.connected_addr() == setting("NATS_ADDR")?, "remote address on connected slot")?
+        stop_observed(bus)?
+        check(peer.connected_addr().is_empty(), "closed remote slot")?
+    }?
+    let c = open_test()?
+    defer close(move c)
+    check(connected_addr(c) == setting("NATS_ADDR")?, "remote host and port")?
+    drain(mut c, 1000)?
+    check(status(c) == .Closed && connected_addr(c).is_empty(), "closed connection still exposes remote address")?
+}
+
+// @go test/nats.TestLocalAddr core
+priv fn local_socket_address() needs { TestHost } fails { Error } {
+    let slot = ConnectionRef {}
+    check(slot.local_addr().is_empty(), "local address for missing connection")?
+    with_test_driver(opts()?) { bus =>
+        let peer = bus.as_ref()
+        check(peer.local_addr().starts_with("127.0.0.1:"), "local address on connected slot")?
+        stop_observed(bus)?
+        check(peer.local_addr().is_empty(), "closed local slot")?
+    }?
+    let c = open_test()?
+    defer close(move c)
+    let port = local_port(c)?
+    check(port != 0 && local_addr(c) == "127.0.0.1:$port", "local host and port")?
+    drain(mut c, 1000)?
+    check(status(c) == .Closed && local_addr(c).is_empty(), "closed connection still exposes local address")?
+}
+
+priv fn race_sync_close(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    scope {
+        let close_task = fork { wait_ms(1)?; bus.stop() }
+        for _ in 0..10000 {
+            if (try bus.subscribe("foo.sync.race")).is_err() { break }
+            if (try bus.queue_subscribe("foo.sync.race", "gc")).is_err() { break }
+        }
+        joined(std.tasks.Task.join(move close_task))?
+        check(bus.is_closed(), "close raced with SUB")?
+    }
+}
+
+// @go test/nats.TestSubscribeSyncRace core
+priv fn subscribe_close_race() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus => race_sync_close(bus)? }?
+}
+
+// @go test/nats.TestBadSubjectsAndQueueNames core
+priv fn bad_subscriptions() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    for sub in ["foo bar", "foo..bar", ".foo", "bar.baz.", "baz\t.foo"] {
+        want_error(try subscribe(mut c, sub), .Invalid)?
+    }
+    for q in ["foo group", "group\t1", "g1\r\n2"] {
+        want_error(try queue_subscribe(mut c, "foo", q), .Invalid)?
+    }
+}
+
+// @go test/nats.TestTypeSubscription core
+priv fn core_subscription_kind() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    publish(mut c, "foo", "")?
+    let calls = listen(mut c, sid, 1000) { mut client, mut _m =>
+        check(subscription_info(client, sid)?.kind == .Callback, "expected plain callback subscription")?
+        let result = try (JetStream {}).subscription_consumer_info(mut client, sid)
+        let .Err(err) = result else { fail invalid("accepted core callback as a JetStream consumer") }
+        check(err.kind == .Invalid && err.reason == "not a JetStream subscription", "wrong subscription type error")?
+        .Stop
+    }?
+    check(calls == 1, "missing callback")?
+}
+
+priv fn read_stats_in_parallel(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let done = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move done) }
+    scope {
+        let reader = fork {
+            let sent = 0u64
+            loop {
+                let s = bus.stats()?
+                check(s.out_msgs >= sent, "outbound count went backwards")?
+                sent = s.out_msgs
+                if done.load(.Acquire) != 0 { break }
+            }
+        }
+        let action = try {
+            let _ = bus.subscribe("foo")?
+            for _ in 0..1000 { bus.publish("foo", "hello")? }
+        }
+        done.store(1, .Release)
+        joined(std.tasks.Task.join(move reader))?
+        joined(move action)?
+    }
+    check(bus.stats()?.out_msgs == 1000, "missing published messages")?
+}
+
+// @go test/nats.TestStatsRace core
+priv fn concurrent_stats() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => read_stats_in_parallel(bus)? }?
+}
+
+priv fn map_leak_check(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    scope {
+        let helper = fork { help_worker(bus, sid, 100)? }
+        let action = try {
+            for _ in 0..100 {
+                let reply = bus.request("foo", "", 500)?
+                check(reply.text()? == "I will help you", "response body")?
+            }
+        }
+        let sent = std.tasks.Task.join(move helper)
+        joined(move action)?
+        joined(move sent)?
+    }
+    check(bus.snapshot()?.waiting_calls == 0, "request map was not cleared")?
+}
+
+// @go test/nats.TestRequestLeaksMapEntries core
+priv fn request_map_leak() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => map_leak_check(bus)? }?
+}
+
+priv fn redundant_reply(bus: SharedClient, o: Options) needs { Network, std.tasks.Tasks } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    flush(mut c)?
+    scope {
+        let nothing = fork { bus.request("bar", "", 500)? }
+        let single = fork { bus.request("foo", "", 1000)? }
+        let action = try {
+            let m = next_for(mut c, sid, 1000)?
+            for _ in 0..2 { respond(mut c, m, "I will help you")? }
+            flush(mut c)?
+        }
+        let bar = std.tasks.Task.join(move nothing)
+        let foo = std.tasks.Task.join(move single)
+        joined(move action)?
+        check(bar.is_err(), "second reply ended up at wrong request")?
+        check(joined(move foo)?.text()? == "I will help you", "lost first reply")?
+    }
+}
+
+// @go test/nats.TestRequestMultipleReplies core
+priv fn request_twice() needs { TestHost } fails { Error } {
+    let o = opts()?
+    with_shared(o, SharedOptions {}) { bus => redundant_reply(bus, o)? }?
+}
+
+// @go test/nats.TestGetRTT restart
+priv fn get_rtt() needs { TestHost } fails { Error } {
+    let o = quick_options()?
+    o.reconnect_wait_ms = 10
+    with_test_driver(o) { bus =>
+        check(bus.rtt_ns()? <= 1000000000, "RTT over one second")?
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        control("stop 0")?
+        let _ = await_kind(events, .Reconnecting, 1000)?
+        want_error(try bus.rtt_ns(), .Disconnected)?
+    }?
+}
+
+// @go test/nats.TestGetClientIP core
+priv fn ip_from_info() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus =>
+        check(!bus.server_info()?.client_ip.is_empty(), "missing client IP")?
+        bus.stop()
+        want_error(try bus.server_info(), .Closed)?
+    }?
+}
+
+// @go test/nats.TestMsg_RespondMsg core
+priv fn set_reply_from_request() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let subj = inbox(mut c)
+    let sid = subscribe(mut c, subj)?
+    let request_msg = Message.new(subj, "request")
+    request_msg.reply = subj.clone()
+    publish_msg(mut c, request_msg)?
+    let req = next_for(mut c, sid, 1000)?
+    respond_msg(mut c, req, Message.new("", "response"))?
+    check(next_for(mut c, sid, 1000)?.text()? == "response", "respond_msg target")?
+}
+
+priv fn inspect_response_inbox(bus: SharedClient, prefix: bool) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let target = if prefix { bus.inbox()? } else { "foo" }
+    let sid = bus.subscribe(target)?
+    scope {
+        let r = fork { bus.request(target, "check inbox", 1000)? }
+        let observation = try {
+            let m = bus.next_for(sid, 1000)?
+            bus.respond(m, "ok")?
+            m.reply.clone()
+        }
+        let response = std.tasks.Task.join(move r)
+        let reply = joined(move observation)?
+        check(joined(move response)?.text()? == "ok", "response data")?
+        let parts = reply.split(".")
+        if prefix {
+            check(reply.starts_with("$$BOB.") && parts.len() == 3, "expected three tokens with custom prefix, got $reply")?
+        } else {
+            check(parts.len() >= 2 && parts[parts.len()-1].len() == 8, "expected 8-byte last token, got $reply")?
+        }
+    }
+}
+
+// @go test/nats.TestCustomInboxPrefix core
+priv fn custom_inbox_prefix() needs { TestHost } fails { Error } {
+    for p in ["$$BOB.", "$$BOB.*", "$$BOB.>", ">", ".", "", "BOB.*.X", "BOB.>.X"] {
+        want_error(try validate_options(Options { inbox_prefix: p.clone() }), .Invalid)?
+    }
+    let o = opts()?
+    o.inbox_prefix = "$$BOB"
+    with_shared(o, SharedOptions {}) { bus => inspect_response_inbox(bus, true)? }?
+}
+
+// @go test/nats.TestRespInbox core
+priv fn response_inbox_token() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => inspect_response_inbox(bus, false)? }?
+}
+
+// @go test/nats.TestSkipSubjectValidation core
+priv fn skip_validation() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.skip_subject_validation = true
+    let c = connect_with(o)?
+    defer close(move c)
+    want_error(try publish(mut c, "foo\r\nPING", "hello"), .Invalid)?
+    check((try publish(mut c, "foo bar", "hello")).is_ok(), "no option to bypass publish validation")?
+}
+
+// @go test/nats.TestMaxControlLineExceededErrorHandler core
+priv fn oversize_control_line() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus =>
+        let events = bus.watch_events(EventFilter {})?
+        defer release_listener(move events)
+        bus.publish(repeated("a", 5000), "hello")?
+        let e = await_kind(events, .ServerError, 2000)?
+        check(e.sid == 0 && e.detail.contains("maximum control line exceeded"), "control line error")?
+        let _ = await_kind(events, .Closed, 2000)?
+        let .Some(last) = bus.failure() else { fail invalid("missing last error") }
+        check(last.reason.contains("maximum control line exceeded"), "last error")?
+    }?
+}

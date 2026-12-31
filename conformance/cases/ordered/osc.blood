@@ -1,0 +1,122 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn publish_osc(mut c: Client, n: u64, size: u64) needs { Network } fails { Error } {
+    let payload = repeated("x", size)
+    let js = JetStream { max_pending: 4096, timeout_ms: 10000 }
+    let pub = js.publisher(mut c)?
+    defer release_publisher(mut c, move pub)
+    for _ in 0..n { let _ = pub.publish(mut c, "osc.a", payload)? }
+    let end = deadline_ms(30000)
+    pub.complete_with(mut c) { move receipt => let _ = receipt.ack()? }?
+    let _ = remaining_ms(end)?
+}
+
+priv fn osc_monitor(mut c: Client) -> u64 needs { Network } fails { Error } {
+    let sid = subscribe(mut c, r"$JS.API.CONSUMER.CREATE.>")?
+    flush(mut c)?
+    sid
+}
+
+priv fn osc_requests(mut c: Client, sid: u64) -> u64 needs { Network } fails { Error } {
+    flush(mut c)?
+    subscription_stats(c, sid)?.received
+}
+
+priv fn osc_idle(mut c: Client, mut p: OrderedPush, ms: u64) needs { Network } fails { Error } {
+    let result = try p.next(mut c, ms)
+    want_error(result, .Timeout)?
+}
+
+priv fn verify_osc_sequence(m: Message, n: u64) fails { Error } {
+    let seq = m.metadata()?.stream_seq
+    check(seq == n, "expected sequence $n, got $seq")?
+}
+
+// @go test/js.TestJetStreamOrderedConsumerNoResetWhenHealthy js
+priv fn osc_healthy() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "OSC", "osc.>")?
+    let mon = open_test()?
+    defer close(move mon)
+    let sid = osc_monitor(mut mon)?
+    let p = s.ordered_push(mut c, OrderedConfig { filter_subjects: ["osc.>"] }, OrderedPushOptions { heartbeat_ms: 200 })?
+    defer release_ordered_push(mut c, move p)
+    let base = osc_requests(mut mon, sid)?
+    check(base == 1, "missing initial consumer create request")?
+    osc_idle(mut c, mut p, 1200)?
+    publish_osc(mut c, 5, 1)?
+    let n = 0u64
+    let end = deadline_ms(10000)
+    let result = try p.consume(mut c, 1200) { _conn, m =>
+        n += 1
+        let _ = remaining_ms(end)?
+        verify_osc_sequence(m, n)?
+        .Continue
+    }
+    want_error(result, .Timeout)?
+    check(n == 5, "expected five deliveries, got $n")?
+    let resets = osc_requests(mut mon, sid)? - base
+    check(resets <= 1, "$resets resets while healthy")?
+}
+
+priv fn wait_osc_drops(mut c: Client, sid: u64) needs { Network } fails { Error } {
+    let end = deadline_ms(10000)
+    while subscription_stats(c, sid)?.dropped == 0 {
+        pump(mut c, end) catch { e => fail js_diagnostic(move e, "no slow-consumer drop") }
+    }
+}
+
+priv fn osc_observe(mut c: Client, ms: u64) needs { Network } fails { Error } {
+    let end = deadline_ms(ms)
+    while std.sys.Clock.now() < end {
+        pump(mut c, end) catch { Error { kind: .Timeout, .. } => return, e => fail e }
+    }
+}
+
+priv fn osc_no_room(mode: str) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "OSC", "osc.>")?
+    defer { let _ = try s.js.delete_stream(mut c, "OSC") }
+    let mon = open_test()?
+    defer close(move mon)
+    let sid = osc_monitor(mut mon)?
+    let cfg = OrderedConfig { filter_subjects: ["osc.>"] }
+    if mode != "no reader" { publish_osc(mut c, 100, 1)? }
+    if mode == "new" { cfg.deliver_policy = .New }
+    let p = s.ordered_push(mut c, cfg, OrderedPushOptions { heartbeat_ms: 200 })?
+    defer release_ordered_push(mut c, move p)
+    p.use_channel(mut c, 0)?
+    let base = osc_requests(mut mon, sid)?
+    if mode == "no reader" { publish_osc(mut c, 4000, 1024)? }
+    if mode == "new" { let _ = s.js.publish(mut c, "osc.a", "x")? }
+    wait_osc_drops(mut c, p.sid())?
+    if mode == "no reader" {
+        osc_observe(mut c, 1000)?
+        let retries = osc_requests(mut mon, sid)? - base
+        let lost = subscription_stats(c, p.sid())?.dropped
+        check(retries <= 7 && lost >= 4000, "observed $retries creates and $lost drops while stalled")?
+        return
+    }
+    if mode == "late" { osc_observe(mut c, 400)? }
+    let end = deadline_ms(if mode == "new" { 10000 } else { 30000 })
+    let start = if mode == "new" { 101u64 } else { 1u64 }
+    let stop = if mode == "new" { 101u64 } else { 100u64 }
+    for n in start..=stop {
+        let .Some(m) = p.next(mut c, remaining_ms(end)?)? else { fail invalid("delivery closed at $n") }
+        verify_osc_sequence(m, n)?
+    }
+    osc_idle(mut c, mut p, 500)?
+}
+
+// @go test/js.TestJetStreamOrderedConsumerUnbufferedChan js
+// @go test/js.TestJetStreamOrderedConsumerFirstMsgDroppedKeepsStartPosition js
+priv fn osc_channel() needs { TestHost } fails { Error } {
+    if port_id().contains("FirstMsg") { osc_no_room("new")?; return }
+    let errors = ""
+    go_row(mut errors, 0, try osc_no_room("no reader"))
+    go_row(mut errors, 1, try osc_no_room("late"))
+    check(errors.is_empty(), errors)?
+}

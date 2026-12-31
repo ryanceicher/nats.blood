@@ -1,0 +1,92 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// A task owns the JetStream cursor and forwards the actual deliveries to
+// the application channel. The application owns the acknowledgments.
+priv fn forward_to_channel(js: SharedJetStream, ch: std.sync.Channel<Message>, stall: bool)
+    needs { Messaging, Inboxes, std.sys.Clock, std.sys.Random } fails { Error } {
+    let stream = if stall { "STALL" } else { "TEST" }
+    let cfg = if stall {
+        ConsumerConfig {
+            filter_subject: "STALL", durable_name: "dlc", flow_control: true, idle_heartbeat: 5000000000,
+            max_ack_pending: 98,
+        }
+    } else { heartbeat_config(false) }
+    let sub = js.subscribe_push(stream, cfg)?
+    defer release_shared_push(move sub)
+    verify_fc(js.consumer_info(sub.consumer)?, cfg.idle_heartbeat)?
+    let total = if stall { 100000u64 } else { 16536u64 }
+    let n = sub.forward_to(ch, total, 1500)?
+    check(n == total, "channel closed at $n of $total messages")?
+    if !stall {
+        // The driver should absorb control messages during the idle window.
+        want_error(try sub.next(1500), .Timeout)?
+    }
+}
+
+priv fn receive_from_channel(ch: std.sync.Channel<Message>, stall: bool)
+    needs { Messaging, std.sys.Clock } fails { Error } {
+    let total = if stall { 100000u64 } else { 16536u64 }
+    let end = deadline_ms(10000)
+    for i in 1..=total {
+        let wait = if stall || i == 1 { 1000000000u64 } else { remaining(end)? }
+        let .Ok(m) = ch.recv_timeout(wait) else { fail invalid("channel timed out after ${i - 1} of $total messages") }
+        if stall {
+            let seq = m.metadata()?.consumer_seq
+            check(seq == i, "consumer sequence $seq instead of $i")?
+        } else {
+            if i == 1 { let _ = m.metadata()? }
+            no_empty_delivery(m)?
+        }
+        m.ack_shared()?
+    }
+    if !stall {
+        wait_ms(400)?
+        check(ch.recv_timeout(1000000000).is_err(), "extra channel delivery while idle")?
+    }
+}
+
+priv fn channel_workload(bus: SharedClient, stall: bool)
+    needs { std.sys.Clock, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let ch = std.sync.Channel.new<Message>(if stall { 98 } else { 16536 })
+    defer std.sync.Channel.release(move ch)
+    provide { Messaging.Shared(bus) } {
+        let js = JetStream { timeout_ms: 10000 }.shared()
+        scope {
+            let dispatcher = fork { forward_to_channel(js, ch, stall)? }
+            let received = try receive_from_channel(ch, stall)
+            ch.close()
+            let sent = std.tasks.Task.join(move dispatcher)
+            joined(move received)?
+            joined(move sent)?
+        }
+    }
+}
+
+priv fn stall_stream() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "STALL" })?
+    let _ = js.stream_info(mut c, "STALL")?
+    let pub = js.publisher(mut c)?
+    defer release_publisher(mut c, move pub)
+    let data = repeated("A", 512)
+    for _ in 0..100000 {
+        let _ = pub.publish_wait(mut c, "STALL", data, PublishOptions {}, 5000) { move r => let _ = r.ack()? }?
+    }
+    let end = deadline_ms(5000)
+    pub.complete_with(mut c) { move r => let _ = r.ack()? }?
+    let _ = remaining_ms(end)?
+    flush(mut c)?
+}
+
+// @go test/norace.TestNoRaceJetStreamPushFlowControlHeartbeats_ChanSubscribe js
+// @go test/norace.TestNoRaceJetStreamChanSubscribeStall js-stall
+priv fn norace_channels() needs { TestHost } fails { Error } {
+    let stall = port_id().ends_with("Stall")
+    if stall { stall_stream()? } else { heartbeat_stream(true)? }
+    let trial = try with_shared(opts()?, SharedOptions {}) { bus => channel_workload(bus, stall)? }
+    if !stall { row_outcome(0, trial, false) }
+    joined(move trial)?
+}

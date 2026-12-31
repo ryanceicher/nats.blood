@@ -1,0 +1,190 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn exact_members(actual: Vec<str>, expected: Vec<str>) fails { Error } {
+    check(actual.len() == expected.len(), "expected ${expected.len()} entries, got ${actual.len()}")?
+    for key in expected { check(actual.contains(key), "missing $key")? }
+}
+
+priv fn streamed_keys(kv: KeyValue, mut c: Client, filters: Vec<str>)
+    -> Vec<str> needs { Network } fails { Error } {
+    let keys = if filters.is_empty() { kv.list_keys(mut c)? } else { kv.list_keys_filtered(mut c, filters)? }
+    defer release_key_lister(mut c, move keys)
+    let result: Vec<str> = []
+    while keys.next(mut c, 2000)? is .Some(key) { result.push(move key) }
+    check(keys.next(mut c, 100)?.is_none(), "unexpected value or error after completion")?
+    result
+}
+
+// @go jetstream/test/kv.TestKeyValueKeys js
+// @go test/kv.TestKeyValueKeys js
+// @go jetstream/test/kv.TestKeyValueListKeys js
+// @go test/kv.TestKeyValueListKeys js
+priv fn kv_list_names() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let kv = test_bucket(mut c, "KVS", 2)?
+    let stream = port_id().ends_with("ListKeys")
+    let empty_ok = stream || (try kv.keys(mut c)) is .Err(Error { kind: .NotFound, .. })
+    let names = ["derek", "ivan", "rip"]
+    let ages = ["22", "33", "44"]
+    let countries = ["US", "US", "MT"]
+    for i in 0..3 {
+        let _ = kv.put(mut c, "name", names[i])?
+        let _ = kv.put(mut c, "age", ages[i])?
+        let _ = kv.put(mut c, "country", countries[i])?
+    }
+    let before = if stream { streamed_keys(kv, mut c, [])? } else { kv.keys(mut c)? }
+    exact_members(before, ["name", "age", "country"])?
+    let _ = kv.delete(mut c, "name")?
+    let _ = kv.purge(mut c, "country")?
+    let after = if stream { streamed_keys(kv, mut c, [])? } else { kv.keys(mut c)? }
+    exact_members(after, ["age"])?
+    if stream && legacy_test() {
+        let errors = ""
+        for i in 0..2 {
+            go_row(mut errors, i, try {
+                with_shared(opts()?, SharedOptions {}) { bus => list_key_channels(bus, kv, i == 0)? }?
+                let it = kv.list_keys(mut c)?
+                defer release_key_lister(mut c, move it)
+                let results: Vec<str> = []
+                loop {
+                    let item = try it.next(mut c, 2000)
+                    match move item {
+                        .Ok(.Some(k)) => results.push(move k),
+                        .Ok(.None) => break,
+                        .Err(e) => fail e,
+                    }
+                }
+                exact_members(results, ["age"])?
+                if i == 1 {
+                    let end = deadline_ms(100)
+                    check(it.next(mut c, 100)?.is_none() && std.sys.Clock.now() < end, "blocked after completion")?
+                }
+            })
+        }
+        check(errors.is_empty(), errors)?
+    }
+    check(empty_ok, "empty Keys should signal no keys found")?
+}
+
+// @go jetstream/test/kv.TestListKeysFiltered js
+priv fn kv_filtered_names() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let kv = test_bucket(mut c, "KVS", 2)?
+    let _ = kv.put(mut c, "apple", "fruit")?
+    let _ = kv.put(mut c, "banana", "fruit")?
+    let _ = kv.put(mut c, "carrot", "vegetable")?
+    exact_members(streamed_keys(kv, mut c, ["apple"])?, ["apple"])?
+    let _ = kv.delete(mut c, "apple")?
+    check(streamed_keys(kv, mut c, ["apple"])?.is_empty(), "filtered list returned deleted key")?
+}
+
+// @go jetstream/test/kv.TestListKeyValueStores js
+// @go test/kv.TestListKeyValueStores js
+priv fn kv_store_pages() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let _ = js.create_stream(mut c, StreamConfig { name: "KV_FOO", subjects: ["FOO.*"] })?
+    let _ = js.create_stream(mut c, StreamConfig { name: "FOO", subjects: [r"$KV.ABC.>"] })?
+    let buckets: Vec<str> = []
+    for n in [5u64, 1025] {
+        for i in buckets.len()..n {
+            let _ = js.create_key_value(mut c, KeyValueConfig { bucket: "KVS_$i", max_bytes: 1024 })?
+            buckets.push("KVS_$i")
+        }
+        let names = js.key_value_names(mut c)?
+        for key in names { check(!key.starts_with("KV_"), "unexpected prefix on $key")? }
+        exact_members(names, buckets)?
+        let stores = js.key_value_stores(mut c)?
+        let found: Vec<str> = []
+        for store in stores { found.push(store.bucket.clone()) }
+        exact_members(found, buckets)?
+        row_ok(if n == 5 { 0 } else { 1 })
+    }
+}
+
+priv fn kv_update_during_snapshot(kv: SharedKeyValue, done: std.sync.WaitFlag, start: std.sync.WaitFlag)
+    needs { Messaging, std.sys.Clock } fails { Error } {
+    while !done.is_set() {
+        for i in 0..5 { let _ = kv.put("key_$i", "updated")? }
+        start.notify_all()
+    }
+}
+
+priv fn kv_deduplicate_race(js: SharedJetStream)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let kv = js.create_key_value(KeyValueConfig { bucket: "TEST_KV", history: 5 })?
+    for i in 0..10 { let _ = kv.put("key_$i", "initial")? }
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    let start = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move start)
+    scope {
+        let writer = fork { kv_update_during_snapshot(kv, done, start)? }
+        let outcome = try {
+            wait_started(start)?
+            for _ in 0..20 {
+                let keys = kv.keys()?
+                let seen: Vec<str> = []
+                for key in keys {
+                    check(!seen.contains(key), "duplicate key $key")?
+                    seen.push(key.clone())
+                }
+            }
+        }
+        done.notify_all()
+        let updates = std.tasks.Task.join(move writer)
+        joined(move updates)?
+        joined(move outcome)?
+    }
+}
+
+// @go jetstream/test/kv.TestKeyValueKeysDeduplicate js
+// @go test/kv.TestKeyValueKeysDeduplicate js
+priv fn kv_deduplicate() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        kv_list_on_bus(bus, false)?
+    }?
+}
+
+priv fn kv_purge_race(js: SharedJetStream)
+    needs { Messaging, Pulls, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let kv = js.create_key_value(KeyValueConfig { bucket: "A" })?
+    for i in 0..10000 { let _ = kv.put("key-$i", "val")? }
+    scope {
+        let cleanup = fork {
+            wait_ms(10)?
+            js.purge_stream("KV_A", PurgeOptions {})?
+        }
+        let drain = try {
+            let keys = kv.list_keys()?
+            defer { let _ = release_shared_key_lister(move keys) }
+            let count: u64 = 0
+            loop {
+                let key = keys.next(5000) catch { e => fail js_diagnostic(move e, "iterator stalled after $count of 10000 keys") }
+                if key.is_none() { break }
+                count += 1
+            }
+        }
+        let purged = std.tasks.Task.join(move cleanup)
+        let _ = joined(move purged) catch { e => fail js_diagnostic(move e, "purge request") }
+        joined(move drain)?
+    }
+}
+
+// @go test/kv.TestListKeysFromPurgedStream js
+priv fn kv_purged_list() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        kv_list_on_bus(bus, true)?
+    }?
+}
+
+priv fn kv_list_on_bus(bus: SharedClient, purge: bool) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        if purge { kv_purge_race(SharedJetStream { context: JetStream { timeout_ms: 100 } })? }
+        else { kv_deduplicate_race(SharedJetStream {})? }
+    }
+}

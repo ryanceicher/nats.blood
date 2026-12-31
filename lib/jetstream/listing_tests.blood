@@ -1,0 +1,28 @@
+namespace nats
+
+test "listing never repeats a page and advances past unavailable resources" {
+    let names = JetStream {}.iter_stream_names("logs.>")?
+    load_page(mut names, ListReply<str> { total: 4, streams: .Some(["A"]), missing: ["B"] })?
+    assert names.total() == 4 && names.buffered() == 1 && names.missing() == 1
+    assert names.buffered.try_pop() == .Some("A")
+    assert !names.done && names.offset == 2
+    let repeat = ListReply<str> { total: 4, offset: 0, streams: .Some(["A"]) }
+    assert (try load_page(mut names, move repeat)).is_err()
+    assert (try load_page(mut names, ListReply<str> { total: 4, offset: 2 })).is_err()
+    assert names.offset == 2 && names.buffered.is_empty()
+    load_page(mut names, ListReply<str> { total: 4, offset: 2, streams: .Some(["C", "D"]) })?
+    assert !names.is_closed() && names.buffered.try_pop() == .Some("C")
+    assert names.buffered.try_pop() == .Some("D") && names.is_closed()
+}
+
+test "listing validates filters, page kind and termination after concurrent deletes" {
+    let js = JetStream {}
+    assert (try js.iter_stream_names("log..invalid")).is_err()
+    assert (try js.iter_consumer_names("invalid.stream")).is_err()
+    let list = js.iter_consumer_names("LOG")?
+    assert (try load_page(mut list, ListReply<str> { total: 1, streams: .Some(["A"]) })).is_err()
+    load_page(mut list, ListReply<str> { total: 3, missing: ["gone"] })?
+    assert !list.is_closed() && list.offset == 1
+    load_page(mut list, ListReply<str> { total: 0, offset: 0 })?
+    assert list.is_closed()
+}

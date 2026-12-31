@@ -1,0 +1,137 @@
+namespace nats
+
+/// A reusable pull consumer handle. Repeated fetches remember the pin ID
+/// assigned to this worker. Bind a separate handle per independent worker.
+pub struct PullConsumer {
+    key: Consumer,
+    priv js: JetStream,
+    priv cache: ConsumerInfo,
+    priv pin: str = "",
+    priv group: str = "",
+    priv subscription: bool = false,
+    priv route_until: u64 = 0,
+    priv ended: Option<ErrorKind> = .None,
+}
+
+pub fn JetStream.bind_pull(js: JetStream, move info: ConsumerInfo) -> PullConsumer fails { Error } {
+    if !info.config.deliver_subject.is_empty() { fail invalid("cannot pull from a push consumer") }
+    let key = info.consumer()
+    validate_consumer(key)?
+    PullConsumer { key, js: js.clone(), cache: info }
+}
+
+pub fn JetStream.pull_consumer(js: JetStream, mut c: Client, key: Consumer)
+    -> PullConsumer needs { Network } fails { Error } {
+    let info = js.consumer_info(mut c, key)?
+    js.bind_pull(move info)?
+}
+
+pub fn PullConsumer.cached_info(p: PullConsumer) -> view ConsumerInfo from { p } { p.cache }
+pub fn PullConsumer.pin_id(p: PullConsumer) -> str { p.pin.clone() }
+
+pub fn PullConsumer.refresh(mut p: PullConsumer, mut c: Client) needs { Network } fails { Error } {
+    let info = p.js.consumer_info(mut c, p.key)?
+    refresh_pull(mut p, move info)?
+}
+
+priv fn refresh_pull(mut p: PullConsumer, move info: ConsumerInfo) fails { Error } {
+    if !info.config.deliver_subject.is_empty() { fail invalid("consumer was replaced by a push consumer") }
+    if info.created != p.cache.created { p.pin = ""; p.group = "" }
+    p.cache = info
+}
+
+priv fn pin_options(p: PullConsumer, opts: FetchOptions) -> FetchOptions fails { Error } {
+    if p.ended is .Some(kind) { fail Error { kind, reason: "pull subscription closed" } }
+    check_group(p.cache.config, opts)?
+    let chosen = opts.clone()
+    if p.group == opts.group && opts.pin_id.is_empty() { chosen.pin_id = p.pin.clone() }
+    chosen
+}
+
+pub fn PullConsumer.fetch(mut p: PullConsumer, mut c: Client, opts: FetchOptions)
+    -> MessageBatch needs { Network } fails { Error } {
+    let chosen = pin_options(p, opts)?
+    let route_until = p.route_until
+    p.route_until = 0
+    let result = if route_until != 0 && !chosen.no_wait {
+        try first_subscription_fetch(p.js, mut c, p.key, move chosen, route_until)
+    } else { try p.js.fetch(mut c, p.key, chosen) }
+    finish_consumer_fetch(mut p, opts, move result)?
+}
+
+priv fn finish_consumer_fetch(mut p: PullConsumer, opts: FetchOptions, move result: Result<MessageBatch, Error>)
+    -> MessageBatch fails { Error } {
+    let batch = match result {
+        .Ok(messages) => messages,
+        .Err(e) => {
+            if e.is_pin_mismatch() { p.pin = ""; p.group = "" }
+            fail e
+        },
+    }
+    if batch.error is .Some(e) && e.is_pin_mismatch() { p.pin = ""; p.group = "" }
+    else if !batch.pin_id.is_empty() { p.pin = batch.pin_id.clone(); p.group = opts.group.clone() }
+    if p.subscription && !opts.no_wait && batch.messages.is_empty() && batch.error.is_none() { fail timed_out() }
+    batch
+}
+
+pub fn PullConsumer.fetch_bytes(mut p: PullConsumer, mut c: Client, max_bytes: u64, wait_ms: u64)
+    -> MessageBatch needs { Network } fails { Error } {
+    if max_bytes == 0 { fail invalid("fetch_bytes needs a positive byte limit") }
+    p.fetch(mut c, FetchOptions { batch: 1000000, max_bytes, wait_ms })?
+}
+
+pub fn PullConsumer.fetch_no_wait(mut p: PullConsumer, mut c: Client, batch: u64)
+    -> MessageBatch needs { Network } fails { Error } {
+    p.fetch(mut c, FetchOptions { batch, no_wait: true })?
+}
+
+pub fn PullConsumer.next_msg(mut p: PullConsumer, mut c: Client, wait_ms: u64)
+    -> Message needs { Network } fails { Error } {
+    if p.subscription { fail invalid("use fetch on a pull subscription") }
+    take_single(p.fetch(mut c, FetchOptions { wait_ms })?)?
+}
+
+priv fn take_single(move batch: MessageBatch) -> Message fails { Error } {
+    batch.check()?
+    let .Ok(m) = try batch.messages.pop() else { fail timed_out() }
+    m
+}
+
+pub fn PullConsumer.unpin(mut p: PullConsumer, mut c: Client, group: str) needs { Network } fails { Error } {
+    if !valid_priority_group(group) { fail invalid("invalid priority group") }
+    p.js.unpin_consumer(mut c, p.key, group)?
+    if p.group == group { p.pin = ""; p.group = "" }
+}
+
+priv fn consumer_feed_options(p: PullConsumer, opts: ConsumeOptions) -> ConsumeOptions fails { Error } {
+    let config = opts.clone()
+    config.fetch = pin_options(p, opts.fetch)?
+    // A prioritized worker should have a request waiting when the last
+    // delivery in the current batch arrives. Otherwise a lower priority
+    // worker can take the entire backlog between refills.
+    // A consumer limited to one waiting request cannot overlap pulls.
+    if p.cache.config.priority_policy is .Some(.Prioritized) && p.cache.config.max_waiting != 1 &&
+       !opts.fetch.no_wait && opts.fetch.batch > 1 && !uses_prefetch(opts) {
+        config.prefetch = opts.fetch.batch / 2 + opts.fetch.batch % 2
+        config.prefetch_mode = .Window
+    }
+    config
+}
+
+/// A continuous feed owns its pin for the lifetime of the iterator.
+pub fn PullConsumer.messages(p: PullConsumer, mut c: Client, opts: ConsumeOptions)
+    -> Messages needs { Network } fails { Error } {
+    let config = consumer_feed_options(p, opts)?
+    p.js.messages(mut c, p.key, config)?
+}
+
+pub fn Messages.pin_id(feed: Messages) -> str { feed.active.progress.pin_id.clone() }
+
+
+pub fn PullConsumer.consume(p: PullConsumer, mut c: Client, opts: ConsumeOptions, idle_ms: u64,
+                           handle: (mut Client, mut Message) -> Flow fails E)
+    -> u64 needs { Network } fails { Error, E } {
+    let feed = p.messages(mut c, opts)?
+    defer release_messages(mut c, move feed)
+    feed.consume(mut c, idle_ms, handle)?
+}

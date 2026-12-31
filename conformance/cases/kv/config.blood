@@ -1,0 +1,88 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/test/kv.TestKeyValueDuplicatesWindow js
+// @go test/kv.TestKeyValueDuplicatesWindow js
+priv fn kv_duplicate_window() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    for ttl in [0u64, 3600000000000, 5000000000] {
+        let _ = js.create_key_value(mut c, KeyValueConfig { bucket: "TEST", history: 5, ttl })?
+        let info = js.stream_info(mut c, "KV_TEST")?
+        let expected: u64 = if ttl == 5000000000 { ttl } else { 120000000000 }
+        check(info.config.duplicate_window == expected, "duplicate window for TTL $ttl")?
+        js.delete_key_value(mut c, "TEST")?
+    }
+}
+
+// @go jetstream/test/kv.TestKeyValueCreate js
+// @go test/kv.TestKeyValueCreate js
+priv fn kv_duplicate_create() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let kv = js.create_key_value(mut c, KeyValueConfig {
+        bucket: "TEST", description: "Test KV", max_value_size: 128, history: 10, ttl: 3600000000000,
+        max_bytes: 1024, storage: .File,
+    })?
+    let expected = StreamConfig {
+        name: "KV_TEST", description: "Test KV", subjects: [r"$KV.TEST.>"], max_msgs: -1, max_bytes: 1024,
+        discard: .New, max_age: 3600000000000, max_msgs_per_subject: 10, max_msg_size: 128,
+        storage: .File, deny_delete: true, allow_rollup_hdrs: true, allow_direct: true,
+        max_consumers: -1, num_replicas: 1, duplicate_window: 120000000000,
+        consumer_limits: .Some(StreamConsumerLimits {}),
+    }
+    let actual = js.stream_info(mut c, "KV_TEST")?.config
+    actual.metadata = Map.new()
+    check(std.json.encode(actual) == std.json.encode(expected), "backing stream - ${std.json.encode(actual)}")?
+    let _ = kv.create(mut c, "key", "1")?
+    let .Err(e) = try kv.create(mut c, "key", "1") else { fail invalid("duplicate key accepted") }
+    check(e.code == 400 && e.err_code == 10071 && e.is_conflict() && e.reason.contains("wrong last sequence: 1"),
+          "underlying API error - ${e.reason}")?
+    check(e.reason.contains("wrong last sequence: 1: key exists"),
+          "duplicate create did not identify key exists separately from revision mismatch - ${e.reason}")?
+}
+
+// @go jetstream/test/kv.TestKeyValueCompression js
+// @go test/kv.TestKeyValueCompression js
+priv fn kv_compression_status() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let kv = js.create_key_value(mut c, KeyValueConfig { bucket: "A", compression: true })?
+    check(kv.status(mut c)?.is_compressed(), "compressed status")?
+    check(js.stream_info(mut c, "KV_A")?.config.compression == .S2, "expected S2")?
+}
+
+// @go jetstream/test/kv.TestKeyValueStatusBytes js
+priv fn kv_bytes_status() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let kv = test_bucket(mut c, "TEST", 1)?
+    let _ = kv.put(mut c, "key", "value")?
+    check(kv.status(mut c)?.bytes > 0, "non-empty bucket")?
+}
+
+// @go jetstream/test/kv.TestKeyValueConfig js
+// @go test/kv.TestKeyValueConfig js
+priv fn kv_config_status() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream {}
+    let cfg = KeyValueConfig {
+        bucket: "CONFIG_TEST", description: "test bucket for config retrieval", max_value_size: 1024,
+        history: 10, ttl: 7200000000000, max_bytes: 1048576, storage: .File, num_replicas: 1,
+    }
+    if !legacy_test() { cfg.metadata.insert("key", "value") }
+    let kv = js.create_key_value(mut c, cfg)?
+    let actual = kv.status(mut c)?.config()
+    check(actual.bucket == cfg.bucket && actual.description == cfg.description &&
+          actual.max_value_size == cfg.max_value_size && actual.history == cfg.history &&
+          actual.ttl == cfg.ttl && actual.max_bytes == cfg.max_bytes && actual.storage == cfg.storage &&
+          actual.num_replicas == cfg.num_replicas, "bucket configuration")?
+    if !legacy_test() {
+        check(actual.limit_marker_ttl == cfg.limit_marker_ttl && actual.metadata.get_view("key") == .Some("value"),
+              "limit marker TTL and metadata")?
+    }
+}

@@ -1,0 +1,160 @@
+namespace natscli
+
+priv const HELP: str = """
+NATS for Blood • community client
+Usage: nats COMMAND [ARGS]
+  demo                                Publish and receive a greeting
+  info | rtt                          Server metadata or round-trip time
+  pub SUBJECT TEXT [NAME:VALUE ...]   Publish, then flush
+  req SUBJECT TEXT [NAME:VALUE ...]   Request one response
+  many SUBJECT TEXT [NAME:VALUE ...]  Collect multiple responses
+  micro ping|info|stats [NAME [ID]]   Discover service instances
+  sub SUBJECT [COUNT [QUEUE]]         Subscribe (defaults to one message)
+  reply SUBJECT TEXT [COUNT [QUEUE]]  Serve replies (use --echo for the request body)
+  js --help                           Streams, consumers, publish and fetch
+  kv --help                           Key Value buckets, entries and watches
+  obj --help                          Object Store files, metadata and links
+  match PATTERN SUBJECT               Check a wildcard pattern offline
+  bench --help                        Development benchmarks
+  --version                           Print the client version
+
+Set NATS_ADDR to a server URL or comma-separated list (default 127.0.0.1:4222).
+A single '-' reads payload bytes from stdin. Terminal display escapes controls.
+Set NATS_RAW=1 for unescaped binary stdout without message labels.
+Use NATS_JSON=1 for JSON Lines with base64 message data, info or rtt.
+In this mode the final error is a JSON object on stderr.
+Set NATS_SHOW_HEADERS=1 to print received headers on stderr.
+Use tls:// or wss:// to require verified encryption.
+"""
+
+priv const BENCH_HELP: str = """
+Usage: nats COMMAND [ARGS]
+  bench COUNT BYTES BATCH             Validated pub/sub benchmark
+  bench-into COUNT BYTES BATCH        Use reusable delivery storage
+  traffic MODE COUNT BYTES BATCH      topics, headers, immutable, varying, fanout, pipeline, publisher or subscriber
+  rpcbench COUNT BYTES 1              Validate requests against bench.echo
+  rpc-parallel COUNT BYTES WORKERS    Concurrent requests on one connection
+  sharedbench MODE COUNT BYTES BATCH  core, core-batch, pub, pub-batch, pub-queue, rpc-shared, or rpc-direct
+  sharedbench MODE COUNT BYTES BATCH  atomic or fast commits on a shared connection
+  jsbench MODE COUNT BYTES BATCH      JetStream pub, pull, or round
+  jsbench MODE COUNT BYTES BATCH      pull-into or round-into with reusable storage
+  jsbench MODE COUNT BYTES WINDOW     JetStream rolling or fast ingest
+  jsbench MODE COUNT BYTES 1          kv-put, kv-get, kv-cas, obj-put, or obj-get
+
+Use a disposable server. Some benchmarks create streams or buckets.
+"""
+
+// Parse syntax and numbers before reading a payload or opening a socket.
+// Treat "--help" in payload position as ordinary application data.
+priv struct Publication {
+    subject: str,
+    source: str,
+    headers: nats.Headers,
+}
+
+priv enum Command {
+    Demo,
+    Info,
+    Rtt,
+    Publish(Publication),
+    Request(Publication),
+    Many(Publication),
+    Listen { options: nats.SubscriptionOptions, response: Option<str> },
+    Micro { verb: nats.ServiceVerb, name: str, id: str },
+    JetStream(JsCommand),
+    KeyValue(KvCommand),
+    Object(ObjectCommand),
+    Benchmark(Workload),
+}
+
+priv fn asks_help(arg: str) -> bool { arg == "--help" || arg == "-h" }
+
+priv fn help_text(args: Vec<str>) -> str {
+    if args.is_empty() || asks_help(args[0]) { return HELP }
+    let name = args[0]
+    if args.len() == 1 || (args.len() == 2 && asks_help(args[1])) {
+        match name {
+            "js" => return JS_HELP,
+            "kv" => return KV_HELP,
+            "obj" => return OBJECT_HELP,
+            "bench" | "bench-into" | "traffic" | "rpcbench" | "rpc-parallel" | "sharedbench" | "jsbench" => return BENCH_HELP,
+            "demo" | "info" | "rtt" | "pub" | "req" | "many" | "sub" | "reply" | "micro" | "match" => {
+                if args.len() == 2 { return HELP }
+            },
+            _ => {},
+        }
+    }
+    if args.len() == 3 && asks_help(args[2]) {
+        if name == "js" { return JS_HELP }
+        if name == "kv" { return KV_HELP }
+        if name == "obj" { return OBJECT_HELP }
+    }
+    if name == "js" && args.len() == 4 && (args[1] == "consumer" || args[1] == "stream") &&
+       asks_help(args[3]) { return JS_HELP }
+    ""
+}
+
+priv fn command(args: Vec<str>) -> Option<Command> needs { std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let help = help_text(args)
+    if !help.is_empty() { output_line(help)?; return .None }
+    if args[0] == "--version" && args.len() == 1 {
+        output_line("blood-nats ${nats.VERSION}")?
+        return .None
+    }
+    if args[0] == "match" && args.len() == 3 {
+        output_line("${nats.subject_matches(args[1], args[2])}")?
+        return .None
+    }
+    .Some(parse_command(args)?)
+}
+
+priv fn publication(args: Vec<str>, start: u64) -> Publication fails { nats.Error } {
+    if !nats.valid_subject(args[start], false) { fail invalid("invalid publication subject") }
+    let headers = nats.Headers {}
+    for i in start + 2..args.len() {
+        let .Ok(pair) = try args[i].split_once(":") else { fail invalid("expected Name:Value header") }
+        headers.add(pair.before, pair.after.trim())?
+    }
+    Publication { subject: args[start].clone(), source: args[start + 1].clone(), headers }
+}
+
+priv fn listen_command(args: Vec<str>, serving: bool) -> Command fails { nats.Error } {
+    let start: u64 = if serving { 3 } else { 2 }
+    if args.len() < start || args.len() > start + 2 { fail invalid(HELP) }
+    if !nats.valid_subject(args[1], true) { fail invalid("invalid subscription subject") }
+    let count = number(args.get(start) ?? "1")?
+    if count == 0 { fail invalid("COUNT must be positive") }
+    let options = nats.SubscriptionOptions {
+        subject: args[1].clone(), queue: args.get(start + 1) ?? "", auto_limit: count,
+    }
+    .Listen { options, response: if serving { .Some(args[2].clone()) } else { .None } }
+}
+
+priv fn parse_command(args: Vec<str>) -> Command fails { nats.Error } {
+    let count = args.len()
+    match args[0] {
+        "demo" if count == 1 => .Demo,
+        "info" if count == 1 => .Info,
+        "rtt" if count == 1 => .Rtt,
+        "pub" if count >= 3 => .Publish(publication(args, 1)?),
+        "req" if count >= 3 => .Request(publication(args, 1)?),
+        "many" if count >= 3 => .Many(publication(args, 1)?),
+        "sub" | "reply" => listen_command(args, args[0] == "reply")?,
+        "micro" if count <= 4 => {
+            let verb: nats.ServiceVerb = match args.get(1) ?? "ping" {
+                "ping" => .Ping,
+                "info" => .Info,
+                "stats" => .Stats,
+                _ => fail invalid(HELP),
+            }
+            .Micro { verb, name: args.get(2) ?? "", id: args.get(3) ?? "" }
+        },
+        "kv" => .KeyValue(parse_kv(args)?),
+        "obj" => .Object(parse_object(args)?),
+        "js" => .JetStream(parse_jetstream(args)?),
+        "bench" | "bench-into" | "traffic" | "rpcbench" | "rpc-parallel" | "jsbench" | "sharedbench" => {
+            .Benchmark(parse_workload(args)?)
+        },
+        _ => fail invalid(HELP),
+    }
+}

@@ -1,0 +1,87 @@
+namespace nats
+
+/// Names borrow the ACK reply. Keep the message alive while using the
+/// view, or call metadata() to retain a record after releasing the message.
+pub struct MsgMetadataView {
+    stream: view str,
+    consumer: view str,
+    domain: view str,
+    account_hash: view str,
+    num_delivered: u64,
+    stream_seq: u64,
+    consumer_seq: u64,
+    timestamp_ns: u64,
+    num_pending: u64,
+}
+
+pub fn MsgMetadata.as_view(m: MsgMetadata) -> MsgMetadataView from { m } {
+    MsgMetadataView {
+        stream: m.stream, consumer: m.consumer, domain: m.domain, account_hash: m.account_hash,
+        num_delivered: m.num_delivered, stream_seq: m.stream_seq, consumer_seq: m.consumer_seq,
+        timestamp_ns: m.timestamp_ns, num_pending: m.num_pending,
+    }
+}
+
+/// Compatibility with the Go parser's unsigned ACK token conversion.
+/// Non-digits return zero. Arithmetic wraps modulo 2^64. Frame sizes
+/// and the validated metadata APIs always use checked decimal parsing.
+@overflow(wrap)
+pub fn parse_ack_number(text: str) -> u64 {
+    let value: u64 = 0
+    let text_bytes: [u8] = text
+    for b in text_bytes {
+        if b < '0' || b > '9' { return 0 }
+        value = value * 10 + b.to_u64() - 48
+    }
+    value
+}
+
+/// Parse either ACK format with a fixed stack buffer. The first nine
+/// fields after the prefix suffice even when more opaque tokens follow.
+pub fn parse_metadata_view(reply: str) -> MsgMetadataView from { reply } fails { Error } {
+    if reply.is_empty() { fail invalid("message has no reply subject") }
+    if !reply.starts_with(r"$JS.ACK.") || reply.len() > 4096 {
+        fail invalid("expected a JetStream ACK reply")
+    }
+    let starts = [0u64; 10]
+    starts[0] = 8
+    let count: u64 = 0
+    while count < 9 && starts[count] <= reply.len() {
+        let end = std.bytes.find_byte(reply, starts[count], reply.len(), '.')
+        count += 1
+        starts[count] = end + 1
+    }
+    if count != 7 && count != 9 { fail invalid("invalid JetStream ACK token count") }
+    let i: u64 = if count == 7 { 0 } else { 2 }
+    let domain_end = if i == 0 || (starts[1] == 10 && reply.byte(8) == '_') { 8u64 } else { starts[1] - 1 }
+    let hash_end = if i == 0 { starts[1] } else { starts[2] - 1 }
+    let stream: view str = reply[starts[i]..starts[i + 1] - 1]
+    let consumer: view str = reply[starts[i + 1]..starts[i + 2] - 1]
+    valid_name(stream)?
+    valid_name(consumer)?
+    let bytes: [u8] = reply
+    MsgMetadataView {
+        stream, consumer, domain: reply[8..domain_end], account_hash: reply[starts[1]..hash_end],
+        num_delivered: decimal(bytes[starts[i + 2]..starts[i + 3] - 1])?,
+        stream_seq: decimal(bytes[starts[i + 3]..starts[i + 4] - 1])?,
+        consumer_seq: decimal(bytes[starts[i + 4]..starts[i + 5] - 1])?,
+        timestamp_ns: decimal(bytes[starts[i + 5]..starts[i + 6] - 1])?,
+        num_pending: decimal(bytes[starts[i + 6]..starts[i + 7] - 1])?,
+    }
+}
+
+pub fn Message.metadata_view(m: Message) -> MsgMetadataView from { m } fails { Error } {
+    parse_metadata_view(m.reply)?
+}
+
+test "ACK views do not allocate even for long stream and consumer names" {
+    let subject = r"$JS.ACK.east.account.an_unusually_long_stream_name.an_unusually_long_durable_name.3.7.11.100.0.extra"
+    let count = std.perf.heap_allocs()
+    let v = parse_metadata_view(subject)?
+    assert std.perf.heap_allocs() == count
+    assert v.stream == "an_unusually_long_stream_name" && v.domain == "east"
+    assert v.consumer == "an_unusually_long_durable_name" && v.account_hash == "account"
+    assert v.stream_seq == 7 && v.consumer_seq == 11 && v.timestamp_ns == 100
+    assert parse_ack_number("18446744073709551617") == 1
+    assert (try decimal("18446744073709551617")).is_err()
+}

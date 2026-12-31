@@ -1,0 +1,75 @@
+namespace verify
+
+priv fn force_in_flight(bus: nats.SharedClient, target: str, abort: bool)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    bus.set_server_pool([target.clone()])?
+    if abort {
+        scope {
+            let handover = fork { bus.force_reconnect(1500)? }
+            let state = try await_active(bus, 1, 0)
+            std.tasks.Task.cancel(move handover)
+            result_ok(state)?
+        }
+        await_active(bus, 0, 0)?
+        bus.flush()?
+        expect(bus.stats()?.reconnects == 0, "cancelled handover went ahead")?
+        return
+    }
+    scope {
+        let first = fork { bus.force_reconnect(1500)? }
+        let second = fork { bus.force_reconnect(1500)? }
+        let progress = try {
+            await_active(bus, 2, 0)?
+            bus.publish("marker", "waiting")?
+        }
+        let a = std.tasks.Task.join(move first)
+        let b = std.tasks.Task.join(move second)
+        result_ok(progress)?
+        result_ok(a)?
+        result_ok(b)?
+    }
+    expect(bus.stats()?.reconnects == 1 && bus.snapshot()?.address == target, "handover not coalesced")?
+    let sid = bus.subscribe("new")?
+    bus.publish("new", "ok")?
+    expect(bus.next_for(sid, 500)?.text()? == "ok", "resumed on wrong connection")?
+}
+
+priv fn drain_in_flight(bus: nats.SharedClient, sid: u64) needs { std.sys.Clock } fails { nats.Error } {
+    await_active(bus, 1, 0)?
+    bus.publish("marker", "one")?
+    expect(bus.next_for(sid, 500)?.text()? == "late", "drain blocked concurrent work")?
+}
+
+priv fn cancelled_drain(bus: nats.SharedClient, global: bool)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("jobs")?
+    scope {
+        let draining = fork {
+            if global { bus.start_drain()? } else { bus.drain_subscription(sid)? }
+        }
+        let outcome = try drain_in_flight(bus, sid)
+        std.tasks.Task.cancel(move draining)
+        result_ok(outcome)?
+    }
+    bus.publish("marker", "two")?
+    bus.flush()?
+    let stats = bus.subscription_stats(sid)?
+    expect(stats.draining && stats.queued == 1, "cancelled caller stranded subscription")?
+    expect(bus.next_for(sid, 500)?.text()? == "last", "lost last message")?
+    expect(bus.snapshot()?.subscriptions == 0, "drained SID still active")?
+    if global { bus.finish_drain()? }
+}
+
+priv fn late_drain() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let opts = nats.Options { servers: [std.sys.Env.var("NATS_ADDR") ?? ""], timeout_ms: 40, ping_interval_ms: 0 }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "jobs")?
+    let result = try nats.drain_subscription(mut c, sid)
+    expect(result is .Err(nats.Error { kind: .Timeout, .. }), "missing drain timeout")?
+    nats.publish(mut c, "marker", "two")?
+    nats.flush_timeout(mut c, 1000)?
+    expect(nats.subscription_stats(c, sid)?.draining, "late PONG not applied")?
+    expect(nats.next_for(mut c, sid, 100)?.text()? == "last", "direct drain lost last message")?
+    expect(!nats.is_subscribed(c, sid), "direct drain leaked a SID")?
+}

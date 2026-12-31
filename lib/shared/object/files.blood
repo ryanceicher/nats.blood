@@ -1,0 +1,20 @@
+namespace nats
+
+pub fn SharedObjectStore.put_file(o: SharedObjectStore, meta: ObjectMeta, path: str)
+    -> ObjectInfo needs { Messaging, Inboxes, ConnectionInfo, std.sys.Random, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    o.put_from(meta) { buffer, limit =>
+        std.sys.Fs.read_some_max(fd, mut buffer, limit)?
+    }?
+}
+
+pub fn SharedObjectStore.get_file(o: SharedObjectStore, name: str, path: str)
+    -> ObjectInfo needs { Messaging, Pulls, std.sys.Random, std.sys.Clock, std.sys.Fs }
+    fails { Error, std.sys.IoError } {
+    let reader = o.open_reader(name)?
+    defer { let _ = release_shared_reader(move reader) }
+    save_file(path) { reader.next_chunk()? }?
+    reader.info.clone()
+}

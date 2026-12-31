@@ -1,0 +1,123 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn force_write_timeout(mut c: Client, payload: str) needs { Network } fails { Error } {
+    let end = deadline_ms(5000)
+    loop {
+        if std.sys.Clock.now() >= end { fail invalid("no timeout writing to non-reading peer") }
+        let result = try { publish(mut c, "world", payload)?; send_pending(mut c)? }
+        if result is .Err(e) {
+            check(e.kind == .Timeout && status(c) == .Disconnected, "expected socket write timeout - ${e.reason}")?
+            return
+        }
+    }
+}
+
+// @go test/conn.TestCustomFlusherTimeout stalled-writer
+priv fn flush_timeout_isolated() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.write_timeout_ms = 10000
+    let good = connect_with(o)?
+    defer close(move good)
+    let slow = connect_with(Options { servers: [setting("PORT_STALLED")?],
+        write_timeout_ms: 15, ping_interval_ms: 20000, max_reconnect: 0 })?
+    defer close(move slow)
+    let payload = repeated("a", 32768 - 200)
+    publish(mut good, "hello", payload)?
+    flush(mut good)?
+    force_write_timeout(mut slow, payload)?
+    publish(mut good, "hello", payload)?
+    flush(mut good)?
+    check(last_error(good).is_none(), "write deadline leaked across connections")?
+}
+
+priv fn flusher_error_case(o: Options, phase: std.sync.Atomic<u64>, mode: str)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    provide { FaultNet(phase) } {
+        with_test_driver(o) { bus =>
+            let events = bus.watch_events(EventFilter {})?
+            defer release_listener(move events)
+            phase.store(2, .Release)
+            bus.publish("hello", repeated("a", 32768 - 200))?
+            let e = await_kind(events, .ServerError, 3000)?
+            check(e.cause == .Some(.Timeout) && phase.load(.Acquire) == 3, "missing async write timeout")?
+            if mode != "disabled" { let _ = await_kind(events, .Disconnected, 3000)? }
+            if mode == "enabled" {
+                let _ = await_kind(events, .Reconnected, 5000)?
+                bus.flush()?
+            } else if mode == "disabled" {
+                check((try await_kind(events, .Reconnected, 500)).is_err(), "unexpected reconnect without option")?
+                check(bus.status() == .Connected, "zero-byte timeout lost healthy socket")?
+                bus.flush()?
+            } else {
+                let _ = await_kind(events, .Closed, 3000)?
+                expect_closed(bus)?
+            }
+        }?
+    }
+}
+
+// @go test/conn.TestReconnectOnFlusherError core
+priv fn reconnect_on_zero_byte_failure() needs { TestHost } fails { Error } {
+    let failures = ""
+    let modes = ["enabled", "disabled", "no-reconnect"]
+    for i in 0..modes.len() {
+        let mode = modes[i]
+        let o = quick_options()?
+        o.max_reconnect = if mode == "no-reconnect" { 0 } else { 10 }
+        o.reconnect_on_flusher_error = mode != "disabled"
+        let phase = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move phase) }
+        go_row(mut failures, i, try flusher_error_case(o, phase, mode))
+    }
+    check(failures.is_empty(), failures)?
+}
+
+priv fn partial_case(o: Options, phase: std.sync.Atomic<u64>, size: u64, mut sub: Client, sid: u64)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    provide { FaultNet(phase) } {
+        with_test_driver(o) { bus =>
+            let events = bus.watch_events(EventFilter {})?
+            defer release_listener(move events)
+            phase.store(1, .Release)
+            let sent = try bus.publish("foo", repeated("x", size))
+            if size > o.write_buffer { want_error(sent, .Timeout)? } else { joined(move sent)? }
+            let e = await_kind(events, .Disconnected, 5000)?
+            check(e.cause == .Some(.Timeout) && phase.load(.Acquire) == 3, "partial write timeout")?
+            let _ = await_kind(events, .Reconnected, 3000)?
+            bus.publish("foo", "ok")?
+            bus.flush()?
+            let msg = next_for(mut sub, sid, 2000)?
+            check(msg.text()? == "ok", "replayed ambiguous publication")?
+        }?
+    }
+}
+
+priv fn partial_write_trial(size: u64, websocket: bool) needs { TestHost } fails { Error } {
+    let sub = open_test()?
+    defer close(move sub)
+    let sid = subscribe(mut sub, "foo")?
+    flush(mut sub)?
+    let o = quick_options()?
+    o.reconnect_wait_ms = 50
+    if websocket { o.servers = [setting("PORT_WS")?] }
+    let phase = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move phase) }
+    partial_case(o, phase, size, mut sub, sid)?
+}
+
+// Exercise the same failure and recovery on either side of the size at
+// which a synchronous publish switches to a vectored write.
+priv fn partial_publish_trials() needs { TestHost } fails { Error } {
+    partial_write_trial(65535, false)?
+    partial_write_trial(65536, false)?
+}
+
+// @go test/conn.TestPartialWriteReconnects core-ws
+priv fn partial_write_recovery() needs { TestHost } fails { Error } {
+    let failures = ""
+    go_row(mut failures, 0, try partial_write_trial(200, false))
+    go_row(mut failures, 1, try partial_publish_trials())
+    go_row(mut failures, 2, try partial_write_trial(200, true))
+    check(failures.is_empty(), failures)?
+}

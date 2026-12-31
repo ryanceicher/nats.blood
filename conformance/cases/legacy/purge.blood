@@ -1,0 +1,41 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn legacy_purge_row(mut c: Client, row: u64, cfg: PurgeOptions, keep: Vec<u64>)
+    needs { Network } fails { Error } {
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "foo", subjects: ["foo.A", "foo.B", "foo.C"] })?
+    defer { let _ = try js.delete_stream(mut c, "foo") }
+    let subjects = ["foo.A", "foo.C", "foo.B", "foo.C"]
+    let data = ["first on A", "first on C", "first on B", "second on C"]
+    for i in 0..4 { let _ = js.publish_msg(mut c, Message.new(subjects[i], data[i]))? }
+    if row >= 6 {
+        let name = if row == 6 { "" } else if row == 7 { "bad.stream.name" } else { "foo" }
+        want_error(try js.purge_stream(mut c, name, cfg), .Invalid)?
+        return
+    }
+    let _ = js.purge_stream(mut c, "foo", cfg)?
+    check(js.stream_info(mut c, "foo")?.state.messages == keep.len(), "wrong message count after purge")?
+    let push = js.subscribe_push(mut c, "foo", ConsumerConfig { filter_subject: "foo.*" })?
+    defer release_push(mut c, move push)
+    for i in keep {
+        let m = push.next(mut c, 1000)?
+        check(m.subject == subjects[i] && m.text()? == data[i], "wrong delivery after purge at index $i")?
+    }
+}
+
+// @go test/js.TestPurgeStream js
+priv fn legacy_purge() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let cfg = [
+        PurgeOptions {}, PurgeOptions { filter: "foo.C" }, PurgeOptions { seq: 3 }, PurgeOptions { keep: 1 },
+        PurgeOptions { filter: "foo.C", seq: 3 }, PurgeOptions { filter: "foo.C", keep: 1 },
+        PurgeOptions { filter: "foo.C", keep: 1 }, PurgeOptions { filter: "foo.C", keep: 1 },
+        PurgeOptions { seq: 3, keep: 1 },
+    ]
+    let keep: Vec<Vec<u64>> = [[], [0, 2], [2, 3], [3], [0, 2, 3], [0, 2, 3], [], [], []]
+    let issues = ""
+    for i in 0..cfg.len() { go_row(mut issues, i, try legacy_purge_row(mut c, i, cfg[i], keep[i])) }
+    check(issues.is_empty(), issues)?
+}

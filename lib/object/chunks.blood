@@ -1,0 +1,106 @@
+namespace nats
+
+@derive(Copy, Eq)
+priv enum UploadState { Writing, Failed, Publishing, Committed }
+
+priv struct Upload {
+    store: ObjectStore,
+    info: ObjectInfo,
+    previous: str,
+    revision: u64,
+    subject: str,
+    hash: std.crypto.Sha256,
+    state: UploadState = .Writing,
+}
+
+priv fn new_upload(store: ObjectStore, meta: ObjectMeta, limit: u64, existing: () -> Option<ObjectRecord> fails E)
+    -> Upload needs { std.sys.Random } fails { Error, E } {
+    if meta.options.link.is_some() { fail invalid("use add_link to create links") }
+    let size = meta.options.max_chunk_size
+    if size == 0 { size = std.num.min(DEFAULT_CHUNK_SIZE, limit) }
+    if size == 0 || size > limit { fail invalid("invalid object chunk size") }
+    let previous = ""
+    let revision: u64 = 0
+    if existing()? is .Some(old) {
+        revision = old.revision
+        if !old.info.deleted && !old.info.is_link() { previous = old.info.nuid.clone() }
+    }
+    let info = ObjectInfo { meta: meta.clone(), bucket: store.bucket.clone(), nuid: random_id()? }
+    info.meta.options.max_chunk_size = size
+    let subject = chunks_subject(store.bucket, info.nuid)?
+    Upload { store: store.clone(), info, previous, revision, subject, hash: std.crypto.Sha256.new() }
+}
+
+priv fn abort_write(mut w: Upload) {
+    if w.state == .Writing { w.state = .Failed }
+}
+
+priv fn clean_upload(w: Upload) -> bool {
+    (w.info.chunks > 0 && w.state == .Writing) || w.state == .Failed
+}
+
+// Chunks have no deduplication ID. Never replay after a lost ack. Bound
+// both the number of in-flight chunks and the retained ticket metadata.
+priv fn chunk_context(store: ObjectStore) -> JetStream {
+    let js = store.js.clone()
+    js.publish_retries = 0
+    js.max_pending = std.num.min(js.max_pending, 16)
+    js
+}
+
+// Keep the full publisher path for callers that request retained messages
+// or an unbounded receipt wait. A request always needs a finite deadline.
+priv fn single_chunk(w: Upload, size: u64) -> bool {
+    size <= w.info.meta.options.max_chunk_size && !w.store.js.retain_published &&
+        (w.store.js.ack_timeout_ms ?? w.store.js.timeout_ms) != 0
+}
+
+priv fn valid_chunk_ack(ack: PubAck, stream: str) fails { Error } {
+    if ack.stream != stream || ack.duplicate || ack.seq == 0 {
+        fail Error { reason: "invalid object chunk acknowledgment" }
+    }
+}
+
+priv fn write_chunks(mut w: Upload, bytes: [u8],
+                     send: (str, str, [u8]) -> () fails E) fails { Error, E } {
+    if w.state != .Writing { fail invalid("upload is no longer writable") }
+    errdefer abort_write(mut w)
+    if bytes.len() > std.u64.MAX - w.info.size { fail invalid("object size limit exceeded") }
+    let size = w.info.meta.options.max_chunk_size
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+        if w.info.chunks == 4294967295 { fail invalid("too many object chunks") }
+        let end = pos + std.num.min(bytes.len() - pos, size)
+        send(w.store.stream, w.subject, bytes[pos..end])?
+        w.hash.update(bytes[pos..end])
+        w.info.chunks += 1
+        w.info.size += end - pos
+        pos = end
+    }
+}
+
+/// Finalize a SHA-256 state in the format used by NATS Object Store.
+pub fn object_digest(mut hash: std.crypto.Sha256) -> str {
+    let digest = hash.finish()
+    "SHA-256=${std.enc.base64_str(digest, .Url)}"
+}
+
+priv fn commit_upload(mut w: Upload, publish: (ObjectStore, mut ObjectInfo, u64) -> Result<u64, Error>)
+    -> ObjectInfo fails { Error } {
+    if w.state != .Writing { fail invalid("upload already finished or aborted") }
+    if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    w.info.digest = object_digest(mut w.hash)
+    // A lost metadata reply is ambiguous. Keep the chunks in that case.
+    // Removing them could corrupt a successfully committed object.
+    w.state = .Publishing
+    if publish(w.store, mut w.info, w.revision) is .Err(e) {
+        if e.kind == .Conflict || e.kind == .Invalid || e.kind == .MaxPayload ||
+           e.kind == .NoResponders || e.kind == .JetStream {
+            w.state = .Failed
+        }
+        fail e
+    }
+    w.state = .Committed
+    w.info.clone()
+}

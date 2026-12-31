@@ -1,0 +1,103 @@
+namespace natscli
+
+// Keep log fields on one line. Preserve printable UTF-8 and render an
+// invalid byte explicitly instead of discarding part of a binary payload.
+priv fn escape_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_str("\\x")
+    out.push_byte(std.enc.hex_digit_lower(b.to_u64() >> 4))
+    out.push_byte(std.enc.hex_digit_lower(b.to_u64() & 15))
+}
+
+priv fn append_display(mut out: std.bytes.Bytes, data: [u8]) {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let start = pos
+        while pos < data.len() && data[pos] >= 32 && data[pos] < 127 { pos += 1 }
+        if pos > start { out.push_bytes(data[start..pos]) }
+        if pos == data.len() { break }
+        let b = data[pos]
+        if b < 128 {
+            match b {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => escape_byte(mut out, b),
+            }
+            pos += 1
+            continue
+        }
+        let .Ok(decoded) = try std.bytes.decode_utf8_at(data, pos) else {
+            escape_byte(mut out, b)
+            pos += 1
+            continue
+        }
+        let cp = decoded.c
+        // C1 controls, line separators and directional overrides.
+        if cp <= 0x9f || (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) {
+            out.push_str("\\u")
+            for shift in [12u64, 8u64, 4u64, 0u64] {
+                out.push_byte(std.enc.hex_digit_lower((cp.to_u64() >> shift) & 15))
+            }
+        } else { out.push_bytes(data[pos..pos + decoded.len]) }
+        pos += decoded.len
+    }
+}
+
+priv fn single_line(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    append_display(mut out, value)
+    out.into_str_lossy()
+}
+
+priv fn diagnostic(reason: str) -> str {
+    if reason == HELP || reason == JS_HELP || reason == KV_HELP || reason == OBJECT_HELP || reason == BENCH_HELP {
+        return reason.clone()
+    }
+    bounded_diagnostic(reason)
+}
+
+priv const DIAGNOSTIC_LIMIT: u64 = 8192
+
+priv fn bounded_diagnostic(reason: str) -> str {
+    // Error descriptions can come from large broker responses.
+    if reason.len() <= DIAGNOSTIC_LIMIT { return single_line(reason) }
+    let end = std.bytes.utf8_safe_prefix_len(reason, DIAGNOSTIC_LIMIT)
+    "${single_line(reason[0..end])}..."
+}
+
+// A stream can split a UTF-8 scalar across two object chunks. Stage at
+// most 16 KiB of input plus three carry bytes and reuse the output buffer.
+priv struct Display {
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn emit_display(mut d: Display, size: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    d.scratch.clear()
+    append_display(mut d.scratch, d.pending.view_range(0, size))
+    std.sys.Stdio.write_out(d.scratch.view_of())?
+    d.pending.consume(size)
+}
+
+priv fn display_write(mut d: Display, data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let until = std.num.min(pos + 16384, data.len())
+        d.pending.push_bytes(data[pos..until])
+        let size = std.bytes.utf8_safe_prefix_len(d.pending.view_of(), d.pending.len())
+        if size > 0 { emit_display(mut d, size)? }
+        pos = until
+    }
+}
+
+priv fn finish_display(mut d: Display) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let size = d.pending.len()
+    if size != 0 { emit_display(mut d, size)? }
+}
+
+priv fn write_body(out: Output, data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !out.display { return std.sys.Stdio.write_out(data)? }
+    let display = Display {}
+    display_write(mut display, data)?
+    finish_display(mut display)?
+}

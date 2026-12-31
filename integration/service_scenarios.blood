@@ -1,0 +1,55 @@
+namespace verify
+
+// Wire the protocol once, then provide a handler implementation per scope.
+pub layer Echo.Live: nats.EndpointHandler {
+    fn handle(req: nats.ServiceRequest) -> nats.ServiceReply fails { nats.Error } {
+        if req.endpoint == "reject" { return nats.ServiceReply.error("422", "bad input", "invalid")? }
+        let result = nats.ServiceReply.new(req.message.data.view_of())
+        result.headers.set("From", "Blood")?
+        result
+    }
+}
+
+priv fn serve_micro() needs { nats.Network, std.sys.Env, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let unrelated = nats.subscribe(mut c, "other")?
+    let cfg = nats.ServiceConfig { name: "Echo", version: "1.0.0", description: "Blood service" }
+    cfg.metadata.insert("language", "Blood")
+    let srv = nats.add_service(mut c, cfg)?
+    defer nats.release_service(mut c, move srv)
+    let root = nats.ServiceGroup { prefix: "api" }
+    let group = root.group("v1")
+    let _ = srv.add_endpoint(mut c, group.endpoint(nats.EndpointConfig { name: "echo" }))?
+    let _ = srv.add_endpoint(mut c, group.endpoint(nats.EndpointConfig { name: "reject", queue_group: .Some("") }))?
+    srv.set_stats_data("echo", "custom")?
+    nats.publish(mut c, "other", "preserved")?
+    std.sys.Stdio.write_out("ready\n")?
+    provide { Echo.Live } {
+        for i in 0..3 { srv.serve_one(mut c, 5000)? }
+    }
+    expect(srv.stats().endpoints[0].num_requests == 2 && srv.stats().endpoints[1].num_errors == 1, "stats totals")?
+    srv.reset()
+    expect(srv.stats().endpoints[0].num_requests == 0, "stats reset")?
+    srv.stop(mut c)?
+    expect(srv.stopped() && nats.num_subscriptions(c) == 1, "service stop")?
+    expect(nats.next_for(mut c, unrelated, 100)?.text()? == "preserved", "service stole unrelated delivery")?
+}
+
+priv fn client_micro() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let ping = nats.service_ping(mut c, "GoEcho", "", 1000)?
+    let id = ping.identity.id
+    expect(!id.is_empty() && ping.identity.version == "2.3.4", "Go ping")?
+    let info = nats.service_info(mut c, "GoEcho", id, 1000)?
+    expect(info.endpoints.len() == 1 && info.endpoints[0].subject == "go.echo", "Go endpoint")?
+    let m = nats.request(mut c, "go.echo", "hello", 1000)?
+    expect(m.text()? == "hello", "Go micro reply")?
+    let rejected = nats.request(mut c, "go.echo", "bad", 1000)?
+    expect(rejected.headers.get("Nats-Service-Error-Code") == "400", "Go service error")?
+    let stats = nats.service_stats(mut c, "GoEcho", id, 1000)?
+    expect(stats.endpoints[0].num_requests == 2 && stats.endpoints[0].num_errors == 1, "Go service stats")?
+    let _ = nats.request(mut c, "go.echo", "done", 1000)?
+}
+

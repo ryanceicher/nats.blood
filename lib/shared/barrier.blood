@@ -1,0 +1,139 @@
+namespace nats
+
+@derive(Copy)
+priv struct CallbackPosition {
+    generation: u64,
+    current: u64 = 0,
+}
+
+// A callback owns delivery on its SID until listen returns. The position
+// outlives the last delivery on an auto-unsubscribed or drained SID because
+// the application can still be processing that last message.
+priv fn claim_callback(mut c: Client, sid: u64, pending: PendingJobs) fails { Error } {
+    let i = subscription_index(c, sid)?
+    let sub = c.subs.values_view()[i]
+    if sub.internal || sub.output != 0 { fail invalid("callback requires a regular subscription") }
+    if sub.stats.listening { fail busy() }
+    for entry in pending.calls {
+        if entry.condition is .Message { sid: other, .. } && sid == other && !abandoned(entry.sink) { fail busy() }
+    }
+    c.callback_id += 1
+    c.callbacks.insert(sid, CallbackPosition { generation: c.callback_id })
+    let subs = c.subs.values_view_mut()
+    subs[i].stats.listening = true
+}
+
+priv fn callback_position(mut c: Client, sid: u64, order: u64) {
+    let .Ok(i) = try c.callbacks.index_of(sid) else { return }
+    let positions = c.callbacks.values_view_mut()
+    positions[i].current = order
+    if (try c.subs.index_of(sid)) is .Ok(j) {
+        let subs = c.subs.values_view_mut()
+        subs[j].active_callback = order != 0
+        subs[j].callback_bytes = 0
+        if order != 0 && subs[j].pending.front() is .Some(delivery) {
+            subs[j].callback_bytes = queued_size(delivery.message)
+        }
+    }
+}
+
+priv fn release_callback(mut c: Client, sid: u64) {
+    let _ = c.callbacks.remove(sid)
+    if (try c.subs.index_of(sid)) is .Ok(i) {
+        let subs = c.subs.values_view_mut()
+        subs[i].stats.listening = false
+        subs[i].active_callback = false
+        subs[i].callback_bytes = 0
+    }
+}
+
+// During normal operation the driver owns callback positions. If the
+// transport closes first, the last callback to retire completes any
+// accepted barriers. A callback is allowed to stop its own driver.
+priv linear struct RetirementQueue {
+    pending: Vec<Retiring> = [],
+    closed: bool = false,
+    active: Map<u64, CallbackPosition> = Map.new(),
+    barriers: Vec<Waiter> = [],
+}
+
+priv fn settle_retired(mut queue: RetirementQueue) {
+    let positions = queue.active.values_view()
+    retain_calls(mut queue.barriers) { w =>
+        let busy = match w.condition {
+            .Callbacks { order, generation } => for p in positions {
+                if p.generation <= generation && p.current != 0 && p.current <= order { break true }
+            } else { false },
+            _ => true,
+        }
+        if !busy { let _ = signal_answer(w.sink, .Ok(.Done)) }
+        busy
+    }
+}
+
+priv fn hand_over_barriers(bus: SharedClient, mut c: Client, mut calls: Vec<Waiter>) {
+    if !bus.is_closed() || bus.failure().is_some() { return }
+    bus.releases.with { mut queue =>
+        queue.closed = true
+        let i = 0u64
+        while i < calls.len() {
+            if calls[i].condition is .Callbacks { .. } {
+                // The driver has stopped delivering. Each remaining barrier
+                // carries its own order and generation for the final check.
+                let entry = try calls.swap_remove(i)
+                if move entry is .Ok(w) { queue.barriers.push(move w) }
+            } else { i += 1 }
+        }
+        if !queue.barriers.is_empty() {
+            queue.active = std.mem.replace(mut c.callbacks, Map.new())
+            for release in queue.pending {
+                if release is .Callback(sid) { let _ = queue.active.remove(sid) }
+            }
+            settle_retired(mut queue)
+        }
+    }
+}
+
+priv fn retire_callback(bus: SharedClient, sid: u64) {
+    let notify = bus.releases.with { mut queue =>
+        if queue.closed {
+            let _ = queue.active.remove(sid)
+            settle_retired(mut queue)
+            false
+        } else {
+            queue.pending.push(.Callback(sid))
+            true
+        }
+    }
+    if notify {
+        bus.retiring.store(true, .Release)
+        notify_driver(bus)
+    }
+}
+
+priv fn callbacks_ready(c: Client, order: u64, generation: u64) -> bool {
+    let positions = c.callbacks.values_view()
+    for i in 0..positions.len() {
+        let p = positions[i]
+        if p.generation > generation { continue }
+        if p.current != 0 && p.current <= order { return false }
+        let sid = c.callbacks.keys_view()[i]
+        if c.subs.get_view(sid) is .Some(sub) && sub.pending.front() is .Some(first) && first.order <= order {
+            return false
+        }
+    }
+    true
+}
+
+priv fn callback_next(bus: SharedClient, sid: u64, idle_ms: u64) -> Message needs { std.sys.Clock } fails { Error } {
+    let .Message(m) = call_driver(bus, .CallbackNext(sid), idle_ms)? else { fail driver_closed() }
+    m
+}
+
+/// Wait for active listen callbacks to finish deliveries already accepted
+/// by the driver. Later arrivals and new listeners do not extend this wait.
+/// Flush first to include prior outbound writes. Run the barrier outside
+/// the callbacks it awaits. Cancellation does not stop those callbacks.
+pub fn SharedClient.barrier(bus: SharedClient, timeout_ms: u64) needs { std.sys.Clock } fails { Error } {
+    let _ = call_driver(bus, .Barrier, timeout_ms)?
+}

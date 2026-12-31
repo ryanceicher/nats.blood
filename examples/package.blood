@@ -1,0 +1,5 @@
+Package {
+    name: "sample"
+    entry: "sample.main"
+    deps: [Dep { name: "nats", allow_ffi: true }]
+}

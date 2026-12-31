@@ -1,0 +1,154 @@
+namespace nats
+
+/// A page of messages in stream sequence order, or the most recent value
+/// for each subject matching multi_last. The server may stop at max_bytes
+/// after a complete message. JetStream.max_direct_bytes is a hard limit.
+@derive(std.Json)
+pub struct DirectOptions {
+    batch: u64 = 256,
+    seq: u64 = 0,
+    @std.Json(omit_empty) next_by_subj: str = "",
+    @std.Json(omit_empty) start_time: Option<str> = .None,
+    max_bytes: u64 = 0,
+    @std.Json(omit_empty) multi_last: Vec<str> = [],
+    up_to_seq: u64 = 0,
+    @std.Json(omit_empty) up_to_time: Option<str> = .None,
+}
+
+pub struct DirectPage {
+    count: u64 = 0,
+    bytes: u64 = 0,
+    pending: u64 = 0,
+    last_seq: u64 = 0,
+    up_to_seq: u64 = 0,
+    /// Continuation preserving the multi-subject snapshot, when provided.
+    next: Option<DirectOptions> = .None,
+}
+
+pub struct DirectBatch {
+    messages: Vec<StoredMessage>,
+    page: DirectPage,
+}
+
+priv fn direct_command(js: JetStream, stream: str, opts: DirectOptions) -> (str, str) fails { Error } {
+    valid_name(stream)?
+    if opts.batch == 0 || opts.batch > 65535 || opts.max_bytes > 9223372036854775807 || js.max_direct_bytes == 0 {
+        fail invalid("invalid direct batch limit")
+    }
+    if opts.seq != 0 && opts.start_time.is_some() { fail invalid("choose a start sequence or time") }
+    if opts.multi_last.is_empty() {
+        if opts.up_to_seq != 0 || opts.up_to_time.is_some() { fail invalid("upper bounds require multi_last") }
+        if !opts.next_by_subj.is_empty() { validate_subject(opts.next_by_subj, true)? }
+    } else {
+        if !opts.next_by_subj.is_empty() || opts.start_time.is_some() { fail invalid("invalid multi_last selector") }
+        if opts.up_to_time.is_some() && opts.up_to_seq != 0 { fail invalid("choose an upper sequence or time") }
+        for subject in opts.multi_last { validate_subject(subject, true)? }
+    }
+    let request = opts.clone()
+    if opts.seq == 0 && opts.multi_last.is_empty() && opts.start_time.is_none() { request.seq = 1 }
+    if opts.max_bytes == 0 || opts.max_bytes > js.max_direct_bytes {
+        request.max_bytes = std.num.min(js.max_direct_bytes, 9223372036854775807)
+    }
+    (js_subject(js, "DIRECT.GET.$stream")?, std.json.encode(request))
+}
+
+priv fn direct_gap() -> Error {
+    Error { kind: .SequenceMismatch, reason: "inconsistent direct batch sequence" }
+}
+
+priv fn end_direct(mut page: DirectPage, opts: DirectOptions, headers: Headers) fails { Error } {
+    if headers.description != "EOB" || page.count == 0 { fail Error { reason: "invalid direct batch terminator" } }
+    if number(headers.last("Nats-Last-Sequence"))? != page.last_seq { fail direct_gap() }
+    let pending = number(headers.last("Nats-Num-Pending"))?
+    if !opts.multi_last.is_empty() {
+        // Server 2.11 decrements the count a second time before writing
+        // EOB. The last data frame still has the correct remaining count.
+        if page.pending != pending && (page.pending == 0 || page.pending - 1 != pending) {
+            fail direct_gap()
+        }
+        page.up_to_seq = number(headers.last("Nats-UpTo-Sequence"))?
+        if page.up_to_seq < page.last_seq || (opts.up_to_seq != 0 && page.up_to_seq != opts.up_to_seq) {
+            fail direct_gap()
+        }
+    } else { page.pending = pending }
+    if page.pending > 0 {
+        if page.last_seq == std.u64.MAX { fail direct_gap() }
+        let next = opts.clone()
+        next.seq = page.last_seq + 1
+        next.start_time = .None
+        next.up_to_seq = page.up_to_seq
+        next.up_to_time = .None
+        page.next = .Some(next)
+    }
+}
+
+priv fn read_direct(opts: DirectOptions, limit: u64, on_message: (move StoredMessage) -> () fails E,
+                    receive: () -> Result<Message, Error>) -> DirectPage fails { Error, E } {
+    let page = DirectPage {}
+    loop {
+        let m = match receive() { .Ok(msg) => msg, .Err(e) => fail e }
+        if m.data.len() == 0 && m.headers.status != 0 {
+            if m.headers.status == 204 {
+                end_direct(mut page, opts, m.headers)?
+                return page
+            }
+            if m.headers.status == 503 {
+                fail Error { kind: .NoResponders, code: 503, reason: "direct access unavailable" }
+            }
+            if m.headers.status == 408 && m.headers.description == "Empty Request" && !opts.multi_last.is_empty() {
+                fail Error { kind: .Unsupported, code: 408, reason: "server does not support multi_last" }
+            }
+            fail failure_status(m.headers)
+        }
+        if page.count >= opts.batch || queued_size(m) > limit - page.bytes {
+            fail Error { kind: .MaxPayload, reason: "direct batch exceeds client limit" }
+        }
+        let remaining = m.headers.last("Nats-Num-Pending")
+        if remaining.is_empty() {
+            fail Error { kind: .Unsupported, reason: "server did not return direct batch metadata" }
+        }
+        page.pending = number(remaining)?
+        if number(m.headers.last("Nats-Last-Sequence"))? != page.last_seq { fail direct_gap() }
+        page.bytes += queued_size(m)
+        let entry = decode_direct(move m)?
+        if entry.seq <= page.last_seq || entry.seq < opts.seq || (opts.up_to_seq != 0 && entry.seq > opts.up_to_seq) {
+            fail direct_gap()
+        }
+        page.last_seq = entry.seq
+        page.count += 1
+        on_message(move entry)?
+    }
+}
+
+/// Read a batch without a consumer. Use the returned page only after the
+/// server's EOB marker has confirmed the full sequence. Earlier callbacks
+/// may have seen a partial result if the transport or handler failed.
+pub fn JetStream.scan_direct(js: JetStream, mut c: Client, stream: str, opts: DirectOptions,
+                             on_message: (move StoredMessage) -> () fails E)
+    -> DirectPage needs { Network } fails { Error, E } {
+    let (subject, json) = direct_command(js, stream, opts)?
+    let deadline = deadline_ms(js.timeout_ms)
+    if js.trace.request_sent { ClientTrace.request_sent(subject, json) }
+    let req = gather_request(mut c, subject, Headers {}, json, opts.batch + 1, deadline) catch {
+        e => { if js.trace.request_failed { ClientTrace.request_failed(subject, e) }; fail e },
+    }
+    defer retire(mut c, req.sid)
+    read_direct(opts, js.max_direct_bytes, on_message) {
+        let result = try next_before(mut c, req.sid, deadline)
+        if js.trace.request_failed && result is .Err(e) { ClientTrace.request_failed(subject, e) }
+        if js.trace.response_received && result is .Ok(m) { ClientTrace.response_received(subject, m.data.view_of(), m.headers) }
+        result
+    }?
+}
+
+pub fn JetStream.direct_batch(js: JetStream, mut c: Client, stream: str, opts: DirectOptions)
+    -> DirectBatch needs { Network } fails { Error } {
+    let messages: Vec<StoredMessage> = []
+    let page = js.scan_direct(mut c, stream, opts) { move m => messages.push(move m) }?
+    DirectBatch { messages, page }
+}
+
+pub fn Stream.direct_batch(s: Stream, mut c: Client, opts: DirectOptions)
+    -> DirectBatch needs { Network } fails { Error } {
+    s.js.direct_batch(mut c, s.cache.config.name, opts)?
+}

@@ -1,0 +1,135 @@
+namespace nats
+
+/// A long-lived pull delivery inbox. Use this when a separate producer
+/// requests messages on the consumer's NEXT subject, or when queued data
+/// must remain readable after drain. For independent concurrent requests,
+/// use PullConsumer.start_fetch and its private inbox per request.
+pub linear struct PullSubscription {
+    priv owner: u64,
+    priv js: JetStream,
+    priv sid: u64,
+    priv base: str,
+    priv draining: bool = false,
+    priv stopped: bool = false,
+}
+
+pub fn PullConsumer.subscribe(p: PullConsumer, mut c: Client)
+    -> PullSubscription needs { Network } fails { Error } {
+    if p.ended is .Some(kind) { fail Error { kind, reason: "pull subscription closed" } }
+    validate_consumer(p.key)?
+    let base = inbox(mut c)
+    let sid = persistent_sub(mut c, "$base.*", "")?
+    errdefer retire(mut c, sid)
+    c.consumer_routes.insert(sid, ConsumerRoute { prefix: p.js.prefix.clone(), key: p.key.clone(), wildcard: true })
+    send_pending(mut c)?
+    PullSubscription { owner: c.inbox_id, js: p.js.clone(), sid, base }
+}
+
+pub fn PullSubscription.sid(p: PullSubscription) -> u64 { p.sid }
+
+pub fn PullSubscription.reply_subject(p: PullSubscription, token: str) -> str fails { Error } {
+    if p.draining || p.stopped { fail Error { kind: .Closed, reason: "pull subscription closed" } }
+    if token.contains(".") { fail invalid("pull reply needs a single token") }
+    validate_subject(token, false)?
+    "${p.base}.$token"
+}
+
+priv fn check_pull_owner(p: PullSubscription, c: Client) fails { Error } {
+    if c.inbox_id != p.owner { fail invalid("pull subscription belongs to another connection") }
+    if p.stopped { fail no_subscription() }
+    if p.draining && !is_subscribed(c, p.sid) { fail Error { kind: .Closed, reason: "pull subscription closed" } }
+}
+
+/// Send UNSUB and wait for the corresponding PONG. Subsequent fetches
+/// only drain already accepted data and never issue another server pull.
+pub fn PullSubscription.drain(mut p: PullSubscription, mut c: Client) needs { Network } fails { Error } {
+    if p.draining && p.owner == c.inbox_id && !is_subscribed(c, p.sid) { return }
+    check_pull_owner(p, c)?
+    let goal = queue_subscription_drain(mut c, p.sid)?
+    p.draining = true
+    wait_drain(mut c, goal)?
+}
+
+pub fn PullSubscription.stop(mut p: PullSubscription, mut c: Client) fails { Error } {
+    if p.owner != c.inbox_id { fail invalid("pull subscription belongs to another connection") }
+    if !p.stopped { retire(mut c, p.sid); p.stopped = true }
+}
+
+pub fn release_pull_subscription(mut c: Client, move p: PullSubscription) {
+    let PullSubscription { owner, sid, .. } = p
+    if owner == c.inbox_id { retire(mut c, sid) }
+}
+
+pub fn PullSubscription.fetch_batch(p: PullSubscription, mut c: Client, batch: i64, params: FetchParameters)
+    -> Fetch needs { Network } fails { Error } {
+    check_pull_owner(p, c)?
+    p.js.fetch_batch(mut c, p.sid, batch, params)?
+}
+
+pub fn PullSubscription.fetch(p: PullSubscription, mut c: Client, batch: i64, params: FetchParameters)
+    -> MessageBatch needs { Network } fails { Error } {
+    let f = p.fetch_batch(mut c, batch, params)?
+    let page = collect_fetch(mut c, move f)?
+    if page.messages.is_empty() && page.error.is_none() { fail timed_out() }
+    page
+}
+
+// Pending-limit bytes exclude the subject and reply. A JetStream byte
+// limit includes both. Count them only on byte-capped reads, stopping at
+// the requested allowance so a small batch never scans the whole queue.
+priv fn buffered_delivery_bytes(sub: Subscription, cap: u64) -> u64 {
+    if cap == 0 || sub.stats.queued_data == 0 { return 0 }
+    if sub.stats.queued_data_bytes >= cap { return cap }
+    let total = 0u64
+    for i in 0..sub.pending.len() {
+        let .Some(item) = sub.pending.get(i) else { break }
+        if is_delivery_data(item.message) {
+            total += item.message.size()
+            if total >= cap { break }
+        }
+    }
+    total
+}
+
+/// For callers routing by subscription ID. Validate the subscription kind
+/// at runtime, including on connections with both push and pull delivery.
+/// Release the returned Fetch before issuing another batch on this SID.
+pub fn JetStream.fetch_batch(js: JetStream, mut c: Client, sid: u64, batch: i64, params: FetchParameters)
+    -> Fetch needs { Network } fails { Error } {
+    let .Some(sub) = c.subs.get_view(sid) else { fail no_subscription() }
+    let .Some(route) = c.consumer_routes.get_view(sid) else { fail invalid("not a pull subscription") }
+    if !route.wildcard || sub.push { fail invalid("not a pull subscription") }
+    if route.prefix != js.prefix { fail invalid("subscription belongs to another JetStream domain") }
+    if !route.active.is_empty() { fail Error { kind: .Busy, reason: "pull batch already active" } }
+    let opts = resolve_fetch(.Messages(batch), params, true, js.timeout_ms)?
+    let subject = js_subject(js, "CONSUMER.MSG.NEXT.${route.key.stream}.${route.key.name}")?
+    let reply = sub.subject.clone()
+    check_delivery(c, sid, reply)?
+    let draining = sub.stats.draining || sub.drain_target != 0
+    let buffered = sub.stats.queued_data
+    let bytes = if buffered < opts.batch { buffered_delivery_bytes(sub, opts.max_bytes) } else { 0u64 }
+    let send = !draining && !sub.consumer_deleted && buffered < opts.batch && (opts.max_bytes == 0 || bytes < opts.max_bytes)
+    let hb = if send { fetch_heartbeat(opts)? } else { 0u64 }
+    let until = std.num.min(opts.deadline_ns, deadline_ms(opts.wait_ms + 1000))
+    let .Ok(parts) = try reply.rsplit_once(".") else { fail invalid("missing wildcard in reply subject") }
+    let target = "${parts.before}.${random_id()?}"
+    if send {
+        let request = opts.clone()
+        request.batch -= buffered
+        if request.max_bytes > 0 { request.max_bytes -= bytes }
+        let mark = mark_output(c, until)?
+        errdefer rollback_output(mut c, mark)
+        enqueue_publish(mut c, subject, target, fetch_wire(request, hb))?
+        send_pending_before(mut c, until)?
+    }
+    let .Ok(i) = try c.consumer_routes.index_of(sid) else { fail no_subscription() }
+    let routes = c.consumer_routes.values_view_mut()
+    routes[i].active = target.clone()
+    Fetch {
+        owner: c.inbox_id, sid, reply, control_reply: target, epoch: c.stats.reconnects, draining,
+        progress: FetchProgress {
+            deadline: until, heartbeat_ms: hb, heartbeat_deadline: heartbeat_deadline(hb),
+            batch: opts.batch, max_bytes: opts.max_bytes,
+        },
+    }
+}

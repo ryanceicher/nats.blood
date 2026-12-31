@@ -1,0 +1,71 @@
+namespace nats
+
+/// Keys select a provider in the application's TransportProvider layer. A
+/// local connection ignores the URL for dialing. The URL still supplies
+/// protocol options and the TLS server identity.
+@derive(Eq)
+pub enum Provider { InProcess(str), Custom(str) }
+
+/// Credential-free parameters for a configured transport. The private TLS
+/// configuration is used only by secure(), with the original server name.
+pub struct DialRequest {
+    provider: Provider,
+    host: str,
+    port: u16,
+    deadline_ns: u64,
+    priv read_buffer: u64,
+    priv tls_name: str,
+    priv tls: TlsOptions,
+}
+
+/// A provider may return a connected stream before or after verified TLS.
+pub linear struct ProvidedTransport {
+    priv wire: Wire,
+}
+
+pub shareable service TransportProvider default TransportProvider.Missing {
+    fn open(request: DialRequest) -> ProvidedTransport fails { Error };
+}
+
+pub layer TransportProvider.Missing: TransportProvider {
+    fn open(_request: DialRequest) -> ProvidedTransport fails { Error } {
+        fail invalid("no transport provider installed")
+    }
+}
+
+pub fn DialRequest.attach(req: DialRequest, move socket: Dialed) -> ProvidedTransport
+    needs { Network } fails { Error } {
+    if req.provider is .InProcess(_) { socket.in_process = true }
+    let wire = watch_socket(move socket, req.read_buffer) catch { e => fail network_error(e) }
+    ProvidedTransport { wire }
+}
+
+/// Perform the handshake inside the provider. The client recognizes the
+/// verified TLS state and will not run another handshake before INFO.
+pub fn DialRequest.secure(req: DialRequest, move socket: Dialed) -> ProvidedTransport
+    needs { Network } fails { Error } {
+    let connection = req.attach(move socket)?
+    errdefer release_transport(move connection)
+    let ep = Endpoint { host: req.host.clone(), port: req.port, tls_name: req.tls_name.clone() }
+    let _ = enable_tls(mut connection.wire, ep, req.tls, req.deadline_ns)?
+    connection
+}
+
+pub fn release_transport(move transport: ProvidedTransport) needs { Network } {
+    let ProvidedTransport { wire } = transport
+    close_wire(move wire)
+}
+
+priv fn provided_wire(ep: Endpoint, options: Options, provider: Provider, deadline: u64)
+    -> Wire needs { Network } fails { Error } {
+    let request = DialRequest {
+        provider: provider.clone(), host: ep.host.clone(), port: ep.port, deadline_ns: deadline,
+        read_buffer: options.read_buffer, tls_name: ep.tls_name.clone(), tls: options.tls.clone(),
+    }
+    let ProvidedTransport { wire } = TransportProvider.open(request)?
+    errdefer close_wire(move wire)
+    if options.require_provider_tls && wire.stream.tls_state.is_none() {
+        fail tls_error("transport provider did not establish TLS")
+    }
+    wire
+}

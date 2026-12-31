@@ -1,0 +1,120 @@
+namespace nats
+
+// Keep the entire pull descriptor in one allocation. Its configuration
+// must not inflate every slot of the shared command channel.
+priv struct PullCommand {
+    js: JetStream,
+    key: Consumer,
+    options: FetchOptions,
+    stream: bool,
+    priority_limit: Option<u64>,
+}
+
+priv fn pull_job(js: JetStream, key: Consumer, opts: FetchOptions, stream: bool, priority_limit: Option<u64> = .None) -> Job {
+    .Pull(std.Box.new(PullCommand { js: js.clone(), key: key.clone(), options: opts.clone(), stream, priority_limit }))
+}
+
+// Pulls and ordinary requests have independent deadlines. A pull on an
+// empty stream must not block commands or other subscriptions.
+priv linear struct PullWaiter {
+    fetch: Fetch,
+    held: u64 = 0,
+    deadline: u64,
+    sink: ReplyPort,
+}
+
+priv fn pull_deadline(entry: PullWaiter) -> u64 {
+    std.num.min(entry.deadline, std.num.min(entry.fetch.progress.deadline, entry.fetch.progress.heartbeat_deadline))
+}
+
+priv fn collect_available(mut c: Client, mut entry: PullWaiter, now: u64)
+    needs { Network } fails { Error } {
+    if abandoned(entry.sink) { fail caller_cancelled() }
+    if c.stats.reconnects != entry.fetch.epoch || c.status == .Disconnected {
+        fail Error { kind: .Disconnected, reason: "pull lost its connection" }
+    }
+    check_delivery(c, entry.fetch.sid, entry.fetch.reply)?
+    while !entry.fetch.progress.done && take_queued(mut c, entry.fetch.sid) is .Some(m) {
+        if !accept_delivery(mut entry.fetch, mut c, m)? { continue }
+        if c.options.pending_bytes != 0 && entry.fetch.progress.bytes > c.options.pending_bytes {
+            fail Error { kind: .SlowConsumer, reason: "shared fetch exceeded the pending byte limit" }
+        }
+        // take_queued just released this same charge. Transfer it to
+        // the batch until the driver hands it off. Otherwise concurrent
+        // pulls could each retain a full batch outside the queue budget.
+        let charge = delivery_charge(m)
+        if !stage_delivery(entry.sink, move m, entry.fetch.progress) { fail caller_cancelled() }
+        entry.held += charge
+        c.stats.pending_memory += charge
+        c.stats.fetch_memory += charge
+    }
+    if !entry.fetch.progress.done && now >= pull_deadline(entry) {
+        if entry.fetch.progress.heartbeat_deadline < entry.fetch.progress.deadline && now >= entry.fetch.progress.heartbeat_deadline {
+            fail missed_heartbeat()
+        }
+        fail timed_out()
+    }
+}
+
+priv fn finish_pull(mut c: Client, move entry: PullWaiter, move error: Option<Error>) {
+    let PullWaiter { fetch, sink, held, .. } = entry
+    c.stats.pending_memory -= held
+    c.stats.fetch_memory -= held
+    let pin = fetch.progress.pin_id.clone()
+    release_fetch(mut c, move fetch)
+    answer_pull(move sink, pin, move error)
+}
+
+priv fn settle_pulls(mut c: Client, mut pulls: Vec<PullWaiter>) -> u64 needs { Network } {
+    let until = std.u64.MAX
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < pulls.len() {
+        let error: Option<Error> = match try collect_available(mut c, mut pulls[i], now) {
+            .Err(e) => .Some(e),
+            .Ok(_) => .None,
+        }
+        if pulls[i].fetch.progress.done || error.is_some() {
+            // Each pull has its own inbox, so moving the last slot here
+            // does not change delivery order within a consumer request.
+            let entry = try pulls.swap_remove(i)
+            if move entry is .Ok(done) { finish_pull(mut c, move done, move error) }
+        } else {
+            until = std.num.min(until, pull_deadline(pulls[i]))
+            i += 1
+        }
+    }
+    until
+}
+
+pub fn SharedClient.fetch(bus: SharedClient, js: JetStream, key: Consumer, opts: FetchOptions)
+    -> MessageBatch needs { std.sys.Clock } fails { Error } {
+    let _ = fetch_heartbeat(opts)?
+    let timeout = if opts.no_wait { js.timeout_ms } else { opts.wait_ms + 1000 }
+    if timeout == 0 || timeout > 86401000 { fail invalid("invalid fetch timeout") }
+    let deadline = std.num.min(opts.deadline_ns, deadline_ms(timeout + 250))
+    let job = pull_job(js, key, opts, false)
+    let .Batch(batch) = call_before(bus, move job, deadline)? else { fail driver_closed() }
+    batch
+}
+
+pub fn SharedJetStream.fetch(s: SharedJetStream, key: Consumer, opts: FetchOptions)
+    -> MessageBatch needs { Pulls } fails { Error } {
+    Pulls.fetch(s.context, key, opts)?
+}
+
+pub fn SharedJetStream.fetch_no_wait(s: SharedJetStream, key: Consumer, batch: u64)
+    -> MessageBatch needs { Pulls } fails { Error } {
+    s.fetch(key, FetchOptions { batch, no_wait: true })?
+}
+
+pub fn SharedJetStream.fetch_bytes(s: SharedJetStream, key: Consumer, max_bytes: u64, wait_ms: u64)
+    -> MessageBatch needs { Pulls } fails { Error } {
+    if max_bytes == 0 { fail invalid("fetch_bytes needs a positive byte limit") }
+    s.fetch(key, FetchOptions { batch: 1000000, max_bytes, wait_ms })?
+}
+
+pub fn SharedJetStream.next_msg(s: SharedJetStream, key: Consumer, wait_ms: u64)
+    -> Message needs { Pulls } fails { Error } {
+    take_single(s.fetch(key, FetchOptions { wait_ms })?)?
+}

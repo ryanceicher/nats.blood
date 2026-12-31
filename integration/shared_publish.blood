@@ -1,0 +1,73 @@
+namespace verify
+
+priv fn pipeline_worker(s: nats.SharedJetStream, id: u64)
+    needs { nats.Inboxes, std.sys.Clock } fails { nats.Error } {
+    let p = s.publisher()?
+    defer nats.release_shared_publisher(move p)
+    let delivered: u64 = 0
+    let subject = "pipeline.$id"
+    for i in 0..100 {
+        let ticket = p.publish_wait(subject, "item-$i", nats.PublishOptions {}, 1000) { move r =>
+            expect(r.ack()?.stream == "PIPE", "ack on the wrong pipeline")?
+            delivered += 1
+        }?
+        expect(ticket == i + 1 && p.pending() <= 8 && p.retained_bytes() <= 128, "pipeline limit")?
+    }
+    p.complete_with() { move r =>
+        expect(!r.ack()?.duplicate, "unexpected duplicate")?
+        delivered += 1
+    }?
+    expect(delivered == 100 && p.outstanding() == 0 && p.retained_bytes() == 0, "unfinished pipeline")?
+}
+
+priv fn window_failures(s: nats.SharedJetStream, bus: nats.SharedClient)
+    needs { nats.Messaging, nats.Inboxes, std.sys.Clock } fails { nats.Error } {
+    let p = s.publisher()?
+    defer nats.release_shared_publisher(move p)
+    let sid = bus.subscribe("silent")?
+    let first = p.publish("silent", "not-answered")?
+    let late = bus.next_for(sid, 500)?
+    expect((try p.next_ack_timeout(5)) is .Err(nats.Error { kind: .Timeout, .. }), "missing timeout")?
+    let good = p.publish_msg(nats.Message.new("pipeline.3", "yes"))?
+    let bad = p.publish_with("pipeline.3", "no", nats.PublishOptions { expected_last_seq: .Some(0) })?
+    expect((try p.wait_ack(bad)) is .Err(nats.Error { kind: .Conflict, .. }), "missing rejection")?
+    expect(p.wait_ack(good)?.seq == 201, "lost out of order result")?
+    let cancelled = p.cancel_pending()
+    expect(cancelled.len() == 1 && cancelled[0].ticket == first, "cancelled wrong ticket")?
+    bus.respond(late, r#"{"stream":"STALE","seq":42}"#)?
+    let next = p.publish("pipeline.3", "next")?
+    expect(p.wait_ack(next)?.seq == 202, "stale reply")?
+    let delayed = p.publish("new.stream", "retry")?
+    let now = p.publish("pipeline.3", "fast")?
+    expect(p.wait_ack(now)?.seq == 203, "retry blocked fast stream")?
+    let _ = s.create_stream(nats.StreamConfig { name: "LATE", subjects: ["new.stream"], storage: .Memory })?
+    expect(p.wait_ack(delayed)?.stream == "LATE", "missing retry")?
+    let old = p.publish("silent", "reconnect")?
+    let _ = bus.next_for(sid, 500)?
+    bus.force_reconnect(1000)?
+    expect((try p.wait_ack(old)) is .Err(nats.Error { kind: .Disconnected, .. }), "stale session woken")?
+    expect((try p.publish("pipeline.3", "bad")) is .Err(nats.Error { kind: .Disconnected, .. }), "stale send")?
+    let _ = p.cancel_pending()
+    bus.unsubscribe(sid)?
+    expect(s.stream_info("PIPE")?.state.messages == 203, "stale message persisted")?
+}
+
+priv fn shared_window(bus: nats.SharedClient)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.JetStream { max_pending: 8, max_retry_bytes: 128, retry_wait_ms: 80 }
+        let s = js.shared()
+        let _ = s.create_stream(nats.StreamConfig { name: "PIPE", subjects: ["pipeline.*"], storage: .Memory })?
+        scope {
+            let a = fork { pipeline_worker(s, 1)? }
+            let b = fork { pipeline_worker(s, 2)? }
+            let first = std.tasks.Task.join(move a)
+            let second = std.tasks.Task.join(move b)
+            result_ok(first)?
+            result_ok(second)?
+        }
+        expect(s.get_last_msg("PIPE", "pipeline.2")?.text()? == "item-99", "wrong worker order")?
+        window_failures(s, bus)?
+    }
+    expect(bus.snapshot()?.subscriptions == 0 && bus.queued_bytes() == 0, "shared pipeline leak")?
+}

@@ -1,0 +1,246 @@
+namespace nats
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Storage { File, Memory }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum RetentionPolicy { Limits, Interest, WorkQueue }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum DiscardPolicy { Old, New }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Compression { None, S2 }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PersistMode { Default, Async }
+
+@derive(std.Json)
+pub struct SubjectTransform {
+    src: str = "",
+    dest: str,
+}
+
+@derive(std.Json)
+pub struct RePublish {
+    src: str = "",
+    dest: str,
+    headers_only: bool = false,
+}
+
+@derive(std.Json)
+pub struct Placement {
+    cluster: str = "",
+    @std.Json(omit_empty) tags: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ExternalStream {
+    api: str,
+    deliver: str = "",
+}
+
+@derive(std.Json)
+pub struct StreamConsumerSource {
+    name: str = "",
+    deliver_subject: str = "",
+}
+
+@derive(std.Json)
+pub struct StreamSource {
+    name: str,
+    opt_start_seq: u64 = 0,
+    @std.Json(omit_empty) opt_start_time: Option<str> = .None,
+    @std.Json(omit_empty) filter_subject: str = "",
+    @std.Json(omit_empty) subject_transforms: Vec<SubjectTransform> = [],
+    @std.Json(omit_empty) external: Option<ExternalStream> = .None,
+    @std.Json(omit_empty) consumer: Option<StreamConsumerSource> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct StreamConsumerLimits {
+    inactive_threshold: u64 = 0,
+    max_ack_pending: i64 = 0,
+}
+
+/// Stream wire configuration. Time fields are in nanoseconds. Negative
+/// limits use JetStream's unlimited sentinel.
+@derive(std.Json)
+pub struct StreamConfig {
+    name: str,
+    @std.Json(omit_empty) description: str = "",
+    @std.Json(omit_empty) subjects: Vec<str> = [],
+    retention: RetentionPolicy = .Limits,
+    max_consumers: i64 = -1,
+    max_msgs: i64 = -1,
+    max_bytes: i64 = -1,
+    discard: DiscardPolicy = .Old,
+    discard_new_per_subject: bool = false,
+    max_age: u64 = 0,
+    max_msgs_per_subject: i64 = -1,
+    max_msg_size: i64 = -1,
+    storage: Storage = .File,
+    num_replicas: u64 = 1,
+    no_ack: bool = false,
+    duplicate_window: u64 = 0,
+    @std.Json(omit_empty) placement: Option<Placement> = .None,
+    @std.Json(omit_empty) mirror: Option<StreamSource> = .None,
+    @std.Json(omit_empty) sources: Vec<StreamSource> = [],
+    sealed: bool = false,
+    deny_delete: bool = false,
+    deny_purge: bool = false,
+    allow_rollup_hdrs: bool = false,
+    compression: Compression = .None,
+    first_seq: u64 = 0,
+    @std.Json(omit_empty) subject_transform: Option<SubjectTransform> = .None,
+    @std.Json(omit_empty) republish: Option<RePublish> = .None,
+    allow_direct: bool = false,
+    mirror_direct: bool = false,
+    @std.Json(omit_empty) consumer_limits: Option<StreamConsumerLimits> = .None,
+    @std.Json(omit_empty) metadata: Map<str, str> = Map.new(),
+    @std.Json(omit_empty) template_owner: str = "",
+    allow_msg_ttl: bool = false,
+    subject_delete_marker_ttl: u64 = 0,
+    allow_msg_counter: bool = false,
+    allow_atomic: bool = false,
+    allow_msg_schedules: bool = false,
+    @std.Json(omit_empty) persist_mode: Option<PersistMode> = .None,
+    /// Omit for servers without fast batch publishing. Strict 2.12 servers
+    /// reject even an explicit false for this newer field.
+    @std.Json(omit_empty) allow_batched: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct LostStreamData {
+    msgs: Vec<u64> = [],
+    bytes: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct StreamState {
+    messages: u64 = 0,
+    bytes: u64 = 0,
+    first_seq: u64 = 0,
+    first_ts: str = "",
+    last_seq: u64 = 0,
+    last_ts: str = "",
+    consumer_count: u64 = 0,
+    deleted: Vec<u64> = [],
+    num_deleted: u64 = 0,
+    num_subjects: u64 = 0,
+    subjects: Map<str, u64> = Map.new(),
+    lost: Option<LostStreamData> = .None,
+}
+
+@derive(std.Json)
+pub struct PeerInfo {
+    name: str = "",
+    current: bool = false,
+    offline: bool = false,
+    active: i64 = 0,
+    lag: u64 = 0,
+    peer: str = "",
+    pending: bool = false,
+}
+
+@derive(std.Json)
+pub struct DesiredPeerInfo {
+    name: str,
+    offline: bool = false,
+    peer: str = "",
+}
+
+@derive(std.Json)
+pub struct DesiredClusterOrigin {
+    replicas: u64,
+    placement: Option<Placement> = .None,
+    retention: Option<RetentionPolicy> = .None,
+}
+
+@derive(std.Json)
+pub struct MigrationStatus {
+    @std.Json(rename: "type") kind: str,
+    description: str,
+    err: str = "",
+}
+
+@derive(std.Json)
+pub struct DesiredClusterInfo {
+    created: str,
+    name: str = "",
+    replicas: Vec<DesiredPeerInfo> = [],
+    origin: Option<DesiredClusterOrigin> = .None,
+    status: Option<MigrationStatus> = .None,
+}
+
+@derive(std.Json)
+pub struct ClusterInfo {
+    name: str = "",
+    raft_group: str = "",
+    leader: str = "",
+    leader_since: Option<str> = .None,
+    system_account: bool = false,
+    traffic_account: str = "",
+    replicas: Vec<PeerInfo> = [],
+    desired: Option<DesiredClusterInfo> = .None,
+}
+
+@derive(std.Json)
+pub struct StreamAlternate {
+    name: str,
+    domain: str = "",
+    cluster: str = "",
+}
+
+@derive(std.Json)
+pub struct StreamSourceInfo {
+    name: str,
+    external: Option<ExternalStream> = .None,
+    lag: u64 = 0,
+    seq: u64 = 0,
+    active: i64 = 0,
+    @std.Json(raw) error: str = "null",
+    filter_subject: str = "",
+    subject_transforms: Vec<SubjectTransform> = [],
+}
+
+@derive(std.Json)
+pub struct StreamInfo {
+    config: StreamConfig,
+    created: str,
+    state: StreamState,
+    domain: str = "",
+    cluster: Option<ClusterInfo> = .None,
+    mirror: Option<StreamSourceInfo> = .None,
+    sources: Vec<StreamSourceInfo> = [],
+    alternates: Vec<StreamAlternate> = [],
+    ts: str = "",
+    total: u64 = 0,
+    offset: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct StreamInfoOptions {
+    deleted_details: bool = false,
+    @std.Json(omit_empty) subjects_filter: str = "",
+    offset: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct PurgeOptions {
+    seq: u64 = 0,
+    @std.Json(omit_empty) filter: str = "",
+    keep: u64 = 0,
+}
+
+/// Use the JetStream API prefix of another domain as a mirror or source.
+pub fn StreamSource.from_domain(name: str, domain: str) -> StreamSource fails { Error } {
+    valid_name(name)?
+    let prefix = JetStream.domain(domain)?.prefix
+    StreamSource { name: name.clone(), external: .Some(ExternalStream { api: prefix }) }
+}

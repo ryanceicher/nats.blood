@@ -1,0 +1,24 @@
+// Copyright 2017-2022 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go timer.TestTimerPool unit
+priv fn timer_reuse() needs { TestHost } fails { Error } {
+    let pool = new_timer_pool()
+    defer close_timers(move pool)
+    for _ in 0..10 {
+        let start = std.sys.Clock.now()
+        let timer = lease_timer(pool, 20)
+        defer return_timer(pool, move timer)
+        check(!timer_expired(timer), "timer already expired on reuse")?
+        wait_timer(timer)?
+        check(timer_expired(timer) && (try remaining(timer.deadline)).is_err(), "expired after wait")?
+        check(std.sys.Clock.now() - start < 100000000, "timer failed to expire in 100ms")?
+    }
+    check(pool.idle.with { mut idle => idle.len() } == 1, "timer storage not reused")?
+    let early = lease_timer(pool, 1000)
+    return_timer(pool, move early)
+    let next = lease_timer(pool, 10)
+    defer return_timer(pool, move next)
+    check(!timer_expired(next), "old expiry leaked into new timer")?
+    wait_timer(next)?
+}

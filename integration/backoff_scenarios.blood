@@ -1,0 +1,86 @@
+namespace verify
+
+// Both layers report the instant of the first attempt. A stopped task must
+// finish before the 30s retry delay, without needing a reachable broker.
+priv layer NoRoute(ready: std.sync.WaitFlag): nats.Dialer {
+    fn connect(_host: str, _port: u16, _deadline: u64) -> nats.Dialed fails { nats.Error } {
+        ready.notify_all()
+        fail nats.Error { kind: .Disconnected, reason: "offline" }
+    }
+}
+
+priv layer NoReply(ready: std.sync.WaitFlag): nats.Messaging {
+    fn publish(_subject: str, _reply: str, _h: nats.Headers, _data: [u8]) fails { nats.Error } {}
+    fn request(_subject: str, _h: nats.Headers, _data: [u8], _timeout_ms: u64) -> nats.Message fails { nats.Error } {
+        ready.notify_all()
+        fail nats.Error { kind: .NoResponders, code: 503, reason: "absent" }
+    }
+    fn flush(_timeout_ms: u64) fails { nats.Error } {}
+}
+
+priv fn cancel_retry_worker(opts: nats.Options, publish: bool, done: std.sync.WaitFlag)
+    needs { nats.Network, nats.Messaging } {
+    let result = try {
+        if publish {
+            let js = nats.JetStream { retry_wait_ms: 30000, timeout_ms: 60000 }
+            let _ = js.shared().publish("events", "test")?
+        } else {
+            let c = nats.connect_with(opts)?
+            nats.close(move c)
+        }
+    }
+    if result is .Err(nats.Error { kind: .Cancelled, .. }) { done.notify_all() }
+}
+
+priv fn cancel_retry(mode: str, ready: std.sync.WaitFlag)
+    needs { nats.Network, nats.Messaging, std.tasks.Tasks } fails { nats.Error } {
+    let opts = nats.Options { retry_on_failed_connect: true, reconnect_wait_ms: 30000 }
+    if mode == "stop-readiness" {
+        let bus = nats.SharedClient.new(8, 500)?
+        defer nats.release_shared(move bus)
+        scope {
+            let driver = fork { bus.run(opts)? }
+            let waiting = fork { bus.wait_connected(30000)? }
+            let active = try await_active(bus, 1, 0)
+            bus.stop()
+            let result = std.tasks.Task.join(move waiting)
+            result_ok(std.tasks.Task.join(move driver))?
+            result_ok(active)?
+            expect(result is .Err(nats.Error { kind: .Closed, .. }), "wait_connected did not observe shutdown")?
+            expect(bus.queued_commands() == 0 && bus.queued_bytes() == 0, "retained readiness command")?
+        }
+    } else if mode == "stop-startup" {
+        let bus = nats.SharedClient.new(8, 500)?
+        defer nats.release_shared(move bus)
+        scope {
+            let driver = fork { bus.run(opts)? }
+            let active = ready.wait_timeout(1000000000)
+            std.sys.Clock.sleep(std.time.millis(15))
+            bus.stop()
+            result_ok(std.tasks.Task.join(move driver))?
+            expect(active && bus.failure().is_none(), "driver stop during startup")?
+        }
+    } else {
+        let done = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move done)
+        scope {
+            let task = fork { cancel_retry_worker(opts, mode == "cancel-publish", done) }
+            let active = ready.wait_timeout(1000000000)
+            std.sys.Clock.sleep(std.time.millis(15))
+            std.tasks.Task.cancel(move task)
+            expect(active, "retry worker never started")?
+        }
+        expect(done.is_set(), "cancel did not interrupt retry")?
+    }
+}
+
+priv fn backoff_scenario(mode: str) needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    backoff_with_layers(mode, ready)?
+}
+
+priv fn backoff_with_layers(mode: str, ready: std.sync.WaitFlag)
+    needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    provide { NoRoute(ready), NoReply(ready) } { cancel_retry(mode, ready)? }
+}

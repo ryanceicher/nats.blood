@@ -1,0 +1,164 @@
+namespace verify
+
+// Four tasks compete on one explicit-ack durable. NAK every 257th
+// sequence once. The control connection verifies both server floors.
+@derive(std.Json)
+priv struct PullTrial {
+    stored: u64,
+    delivered: u64,
+    redelivered: u64,
+    ack_floor: u64,
+    stream_floor: u64,
+    pending: u64,
+    dropped: u64,
+    peak_pending_memory: u64,
+    publish_ns: u64,
+    consume_ns: u64,
+    confirm_ns: u64,
+}
+
+priv fn retry_count(count: u64) -> u64 { (count + 256) / 257 }
+
+// Independent bits for first attempt, retry, and consumer sequence.
+// Workers keep private ledgers and merge only after joining.
+priv fn mark_pull(mut ledger: [u8], m: nats.Message, count: u64) -> bool fails { nats.Error } {
+    let meta = m.metadata_view()?
+    let seq = meta.stream_seq
+    let delivery = meta.consumer_seq
+    expect(seq > 0 && seq <= count && delivery > 0 && delivery < ledger.len(), "sequence outside ledger")?
+    expect(m.subject == "js.p" && std.bytes.eq(m.data.view_of(), "$seq"), "wrong pull payload")?
+    let retry = seq % 257 == 1
+    let first = meta.num_delivered == 1
+    expect(first || (retry && meta.num_delivered == 2), "unexpected redelivery")?
+    let attempt = if first { 1u8 } else { 2u8 }
+    expect(ledger[seq] & attempt == 0 && ledger[delivery] & 4 == 0, "duplicate pull")?
+    ledger[seq] |= attempt
+    ledger[delivery] |= 4
+    first && retry
+}
+
+priv fn pull_compete(bus: nats.SharedClient, key: nats.Consumer, count: u64, quota: u64, grouped: bool)
+    -> std.bytes.Bytes needs { std.sys.Clock } fails { nats.Error } {
+    let ledger = std.bytes.Bytes.new()
+    let size = count + retry_count(count) + 1
+    ledger.resize(size, 0)
+    let left = quota
+    let progress = std.sys.Clock.now()
+    provide { nats.Messaging.Shared(bus) } {
+        while left > 0 {
+            // Don't wait for a full batch. The final new message may have
+            // to be NAKed before the server can satisfy the last quota.
+            let options = nats.FetchOptions { batch: std.num.min(128u64, left), no_wait: true }
+            let batch = bus.fetch(nats.JetStream {}, key, options)?
+            batch.check()?
+            if batch.messages.is_empty() {
+                expect(std.sys.Clock.now() - progress < 5000000000, "stalled pull worker")?
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+            progress = std.sys.Clock.now()
+            expect(batch.messages.len() <= left, "excess pull delivery")?
+            left -= batch.messages.len()
+            let first = 0u64
+            let end = batch.messages.len()
+            for i in 0..end {
+                if mark_pull(mut ledger.slice_mut(0, size), batch.messages[i], count)? {
+                    if grouped { bus.post_acks(mut batch.messages[first..i])? }
+                    batch.messages[i].nak_shared(0)?
+                    first = i + 1
+                } else if !grouped { batch.messages[i].ack_buffered_shared()? }
+            }
+            if grouped { bus.post_acks(mut batch.messages[first..end])? }
+        }
+    }
+    ledger
+}
+
+priv fn merge_pulls(mut totals: [u8], move result: Result<std.bytes.Bytes, nats.Error>) fails { nats.Error } {
+    if result is .Err(e) { fail e.clone() }
+    if result is .Ok(ledger) {
+        let values = ledger.view_of()
+        for i in 1..totals.len() {
+            expect(totals[i] & values[i] == 0, "same delivery reached two workers")?
+            totals[i] |= values[i]
+        }
+    }
+}
+
+priv fn run_pulls(bus: nats.SharedClient, key: nats.Consumer, count: u64, grouped: bool)
+    -> nats.Stats needs { std.tasks.Tasks, std.sys.Clock } fails { nats.Error } {
+    let total = count + retry_count(count)
+    let size = total + 1
+    let seen = std.bytes.Bytes.new()
+    seen.resize(size, 0)
+    scope {
+        let a = fork { pull_compete(bus, key, count, total / 4, grouped)? }
+        let b = fork { pull_compete(bus, key, count, (total + 1) / 4, grouped)? }
+        let c = fork { pull_compete(bus, key, count, (total + 2) / 4, grouped)? }
+        let d = fork { pull_compete(bus, key, count, (total + 3) / 4, grouped)? }
+        let one = std.tasks.Task.join(move a)
+        let two = std.tasks.Task.join(move b)
+        let three = std.tasks.Task.join(move c)
+        let four = std.tasks.Task.join(move d)
+        merge_pulls(mut seen.slice_mut(0, size), move one)?
+        merge_pulls(mut seen.slice_mut(0, size), move two)?
+        merge_pulls(mut seen.slice_mut(0, size), move three)?
+        merge_pulls(mut seen.slice_mut(0, size), move four)?
+    }
+    for i in 1..size {
+        let expected = if i > count { 4u8 } else if i % 257 == 1 { 7u8 } else { 5u8 }
+        expect(seen.view_of()[i] == expected, "missing delivery or retry")?
+    }
+    bus.flush()?
+    let state = bus.snapshot()?
+    let stats = bus.stats()?
+    expect(state.subscriptions == 0 && state.waiting_pulls == 0 && bus.queued_bytes() == 0, "retained pull work")?
+    expect(stats.pending_memory == 0 && stats.fetch_memory == 0 && stats.dropped == 0, "pending or dropped pull")?
+    stats
+}
+
+priv fn pull_pressure() needs { nats.Network, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { nats.Error, std.sys.IoError } {
+    let grouped = std.sys.Env.var("BLOOD_PULL_ACK") == .Some("grouped")
+    let count = setting("BLOOD_PULL_MESSAGES", "1000000", 1000000)?
+    let total = count + retry_count(count)
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL], max_pending_memory: 1048576,
+    }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let js = nats.JetStream { max_pending: 256, timeout_ms: 10000 }
+    expect(js.stream_names(mut c, "")?.is_empty(), "pull pressure needs an empty test server")?
+    let _ = js.create_stream(mut c, nats.StreamConfig {
+        name: "PENDING_TEST", subjects: ["js.p"], storage: .Memory,
+    })?
+    let start = std.sys.Clock.now()
+    pressure_publish(js, mut c, count, true)?
+    let published = std.sys.Clock.now()
+    let stream = js.stream_info(mut c, "PENDING_TEST")?
+    expect(stream.state.messages == count && stream.state.last_seq == count, "incomplete stream")?
+    let cfg = nats.ConsumerConfig {
+        durable_name: "workers", ack_policy: .Explicit, max_ack_pending: 1024, max_deliver: 3,
+    }
+    let key = js.create_consumer(mut c, "PENDING_TEST", cfg)?.consumer()
+    let begin = std.sys.Clock.now()
+    let stats = nats.with_shared(opts, nats.SharedOptions {}) { bus => run_pulls(bus, key, count, grouped)? }?
+    let end = std.sys.Clock.now()
+    expect(stats.peak_pending_memory <= opts.max_pending_memory, "exceeded pull memory limit")?
+    loop {
+        let info = js.consumer_info(mut c, key)?
+        if info.num_pending == 0 && info.num_ack_pending == 0 && info.num_waiting == 0 &&
+           info.num_redelivered == 0 && info.ack_floor.consumer_seq == total && info.ack_floor.stream_seq == count {
+            let report = PullTrial {
+                stored: stream.state.messages, delivered: total, redelivered: total - count,
+                ack_floor: info.ack_floor.consumer_seq, stream_floor: info.ack_floor.stream_seq,
+                pending: info.num_ack_pending, dropped: stats.dropped, peak_pending_memory: stats.peak_pending_memory,
+                publish_ns: published - start, consume_ns: end - begin, confirm_ns: std.sys.Clock.now() - end,
+            }
+            std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+            return
+        }
+        expect(std.sys.Clock.now() - end < 5000000000, "unconfirmed pull acknowledgments")?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}

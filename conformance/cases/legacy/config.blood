@@ -1,0 +1,116 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/js.TestJetStreamConsumerConfigReplicasAndMemStorage js-cluster
+priv fn legacy_replica_memory() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    await_cluster_api(mut c)?
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "CR", subjects: ["foo"], num_replicas: 3 })?
+    let sid = subscribe(mut c, r"$JS.API.CONSUMER.CREATE.CR.dur")?
+    let info = js.create_consumer(mut c, "CR", ConsumerConfig {
+        durable_name: "dur", deliver_subject: "bar", num_replicas: 1, mem_storage: true,
+    })?
+    let .Some(cluster) = info.cluster else { fail invalid("missing consumer cluster") }
+    check(cluster.replicas.is_empty(), "unexpected peer replicas")?
+    let payload = next_for(mut c, sid, 1000)?.text()?
+    check(payload.contains("\"mem_storage\":true"), "missing mem_storage in create request")?
+}
+
+// @go test/js.TestJetStreamConsumerReplicasOption js-cluster
+priv fn legacy_replica_option() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    await_cluster_api(mut c)?
+    let js = JetStream { timeout_ms: 10000 }
+    let stream = "ConsumerReplicasTest"
+    let _ = js.create_stream(mut c, StreamConfig { name: stream.clone(), subjects: ["foo"], num_replicas: 3 })?
+    let sub = js.managed_push(mut c, stream, ConsumerConfig {
+        durable_name: "bar", filter_subject: "foo", num_replicas: 1,
+    })?
+    defer release_push(mut c, move sub)
+    let info = js.consumer_info(mut c, port_consumer(stream, "bar"))?
+    check(info.config.num_replicas == 1, "consumer inherited stream replica count")?
+}
+
+// @go test/js.TestJetStreamConsumerMemoryStorage js
+priv fn legacy_consumer_memory() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "STR", "foo")?
+    let cfg = ConsumerConfig { filter_subject: "foo", mem_storage: true }
+    let p = s.js.bind_pull(s.create_consumer(mut c, cfg)?)?
+    check(s.js.consumer_info(mut c, p.key)?.config.mem_storage, "pull memory storage")?
+    let sync = s.js.managed_push(mut c, "STR", cfg)?
+    defer release_push(mut c, move sync)
+    check(s.js.consumer_info(mut c, sync.consumer)?.config.mem_storage, "sync push memory storage")?
+    let callback = s.js.managed_push(mut c, "STR", cfg)?
+    defer release_push(mut c, move callback)
+    check(s.js.consumer_info(mut c, callback.consumer)?.config.mem_storage, "callback push memory storage")?
+    let _ = s.js.publish(mut c, "foo", "msg")?
+    let _ = sync.next(mut c, 1000)?
+    let n = callback.consume(mut c, 1000) { _conn, _msg => .Stop }?
+    check(n == 1, "callback delivery")?
+}
+
+// @go test/js.TestJetStreamMsgAckShouldErrForConsumerAckNone js
+priv fn legacy_ack_none() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "ACKNONE", storage: .Memory, subjects: ["foo"] })?
+    let _ = js.publish(mut c, "foo", "hello")?
+    let sub = js.ordered_push(mut c, "ACKNONE", OrderedConfig { filter_subjects: ["foo"] }, OrderedPushOptions {})?
+    defer release_ordered_push(mut c, move sub)
+    let .Some(msg) = sub.next(mut c, 1000)? else { fail invalid("no ordered delivery") }
+    want_error(try msg.ack(mut c), .Invalid)?
+}
+
+priv fn legacy_consumer_name(mut c: Client, js: JetStream, row: u64) needs { Network } fails { Error } {
+    let cfg = ConsumerConfig { filter_subject: "foo" }
+    if row == 0 { cfg.name = "my-ephemeral" }
+    if row == 1 { cfg.durable_name = "durable"; cfg.name = "custom-name" }
+    let sub = js.managed_push(mut c, "TEST", cfg)?
+    defer release_push(mut c, move sub)
+    let actual = js.consumer_info(mut c, sub.consumer)?.config
+    if row == 2 { check(actual.name.len() == 8, "default name has ${actual.name.len()} bytes, wanted 8")?; return }
+    let expected = if row == 1 { "durable" } else { "my-ephemeral" }
+    check(actual.name == expected && actual.durable_name == cfg.durable_name, "unexpected name ${actual.name}")?
+    let _ = sub.next(mut c, 1000)?
+}
+
+// @go test/js.TestJetStreamSubscribeConsumerName js
+priv fn legacy_consumer_names() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "TEST", subjects: ["foo", "bar", "baz", "foo.*"] })?
+    let _ = js.publish(mut c, "foo", "first")?
+    let _ = js.stream_info(mut c, "TEST")?
+    let errors = ""
+    for row in 0..3 { test_issues(mut errors, "row $row", try legacy_consumer_name(mut c, js, row)) }
+    check(errors.is_empty(), errors)?
+}
+
+// @go test/js.TestJetStreamSubscribe_FilterSubjects js
+priv fn legacy_multi_filter() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "TEST", subjects: ["foo", "bar", "baz"] })?
+    for subject in ["foo", "bar", "baz"] {
+        for _ in 0..5 { let _ = js.publish(mut c, subject, "msg")? }
+    }
+    for durable in ["", "cons"] {
+        let sub = js.managed_push(mut c, "TEST", ConsumerConfig {
+            filter_subjects: ["foo", "baz"], durable_name: durable.clone(),
+        })?
+        defer release_push(mut c, move sub)
+        for _ in 0..10 {
+            let msg = sub.next(mut c, 500)?
+            check(msg.subject == "foo" || msg.subject == "baz", "unexpected subject ${msg.subject}")?
+        }
+        row_ok(if durable.is_empty() { 0 } else { 1 })
+    }
+}

@@ -1,0 +1,115 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn push_rejection(mut c: Client, js: JetStream, stream: str, cfg: ConsumerConfig)
+    -> Error needs { Network } fails { Error } {
+    let result = try js.managed_push(mut c, stream, cfg)
+    match move result {
+        .Err(e) => e,
+        .Ok(sub) => { release_push(mut c, move sub); fail invalid("unexpected subscription success") },
+    }
+}
+
+priv fn legacy_mirror_reads(mut c: Client, js: JetStream, name: str, n: u64) needs { Network } fails { Error } {
+    let sub = js.managed_push(mut c, name, ConsumerConfig { filter_subject: "origin" })?
+    defer release_push(mut c, move sub)
+    for _ in 0..n {
+        let msg = sub.next(mut c, 2000)?
+        check(msg.metadata()?.stream == name, "wrong stream in delivery from $name")?
+    }
+}
+
+priv fn legacy_updated_interest(mut c: Client, js: JetStream) needs { Network, std.sys.Stdio } fails { Error } {
+    let sub = js.managed_push(mut c, "origin", ConsumerConfig { filter_subject: "nothing" })?
+    defer release_push(mut c, move sub)
+    want_error(try sub.next(mut c, 1000), .Timeout)?
+    let info = js.consumer_info(mut c, sub.consumer)?
+    check(info.stream_name == "origin" && info.config.filter_subject == "nothing", "subscription to unbound subject")?
+    let update = try {
+        let _ = js.update_stream(mut c, StreamConfig {
+            name: "origin", subjects: ["origin", "nothing"], storage: .Memory, num_replicas: 1,
+        })?
+        let _ = js.publish(mut c, "nothing", "hello world")?
+        check(sub.next(mut c, 1000)?.subject == "nothing", "delivery after interest update")?
+    }
+    row_outcome(9, update, false)
+    joined(move update)?
+}
+
+priv fn legacy_two_mirrors(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    for name in ["m1", "m2"] {
+        let _ = js.create_stream(mut c, StreamConfig {
+            name: name.clone(), storage: if name == "m1" { .File } else { .Memory }, num_replicas: 1,
+            mirror: .Some(StreamSource { name: "origin" }),
+        })?
+    }
+    for name in ["m1", "m2"] {
+        wait_stream_count(mut c, name, 10, 2000)?
+        for seq in 1..=10 {
+            let src = js.get_msg(mut c, "origin", seq)?
+            let dst = js.get_msg(mut c, name, seq)?
+            check(src.seq == dst.seq && src.time == dst.time && src.headers == dst.headers &&
+                  src.subject == dst.subject && src.text()? == dst.text()?, "$name differed at $seq")?
+        }
+    }
+}
+
+priv fn legacy_mirror_info(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    for name in ["m1", "m2"] {
+        let info = js.stream_info(mut c, name)?
+        check(info.mirror is .Some(mirror) && mirror.name == "origin", "mirror name")?
+    }
+}
+
+priv fn legacy_combined_sources(mut c: Client, js: JetStream) needs { Network, std.sys.Stdio } fails { Error } {
+    let _ = js.create_stream(mut c, StreamConfig {
+        name: "s1", storage: .File, num_replicas: 1, sources: [StreamSource { name: "m1" }, StreamSource { name: "m2" }],
+    })?
+    wait_stream_count(mut c, "s1", 20, 5000)?
+    for seq in 1..=20 { let _ = js.get_msg(mut c, "s1", seq)? }
+    let info = js.stream_info(mut c, "s1")?
+    check(info.state.messages == 20 && info.sources.len() == 2 && info.config.sources.len() == 2, "source count")?
+    let read = try legacy_mirror_reads(mut c, js, "s1", 1)
+    row_outcome(6, read, false)
+    joined(move read)?
+}
+
+priv fn legacy_update_sources(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let info = js.stream_info(mut c, "s1")?
+    check(info.config.sources.len() == 2 && info.sources.len() == 2, "missing sources before update")?
+    info.config.max_msgs = 128
+    let updated = js.update_stream(mut c, info.config)?
+    check(updated.config.sources.len() == 2 && updated.config.max_msgs == 128, "update lost sources")?
+}
+
+// @go test/js.TestJetStreamStreamMirror js
+priv fn legacy_stream_mirror() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "origin", storage: .Memory, num_replicas: 1 })?
+    for i in 0..10 { let _ = js.publish(mut c, "origin", "i:$i")? }
+    let errors = ""
+    let mirrors = try {
+        legacy_two_mirrors(mut c, js)?
+        let read = try legacy_mirror_reads(mut c, js, "m1", 10)
+        row_outcome(0, read, false)
+        joined(move read)?
+    }
+    go_row(mut errors, 1, mirrors)
+    let detected = js.stream_name_by_subject(mut c, "origin")?
+    check(detected == "origin", "lookup resolves to $detected")?
+    go_row(mut errors, 2, try legacy_mirror_reads(mut c, js, detected, 1))
+    let missing = push_rejection(mut c, js, "foo", ConsumerConfig { filter_subject: "origin" })?
+    go_row(mut errors, 3, try check(missing.is_not_found(), "wrong error ${missing.reason}"))
+    go_row(mut errors, 4, try legacy_mirror_reads(mut c, js, "origin", 1))
+    go_row(mut errors, 5, try legacy_mirror_info(mut c, js))
+    go_row(mut errors, 7, try legacy_combined_sources(mut c, js))
+    go_row(mut errors, 8, try legacy_update_sources(mut c, js))
+    go_row(mut errors, 10, try legacy_updated_interest(mut c, js))
+    let cyclic = try js.create_stream(mut c, StreamConfig {
+        name: "s2", storage: .File, num_replicas: 1, sources: [StreamSource { name: "origin" }, StreamSource { name: "m1" }],
+    })
+    go_row(mut errors, 11, try api_failure(cyclic, .JetStream, 10052))
+    check(errors.is_empty(), errors)?
+}

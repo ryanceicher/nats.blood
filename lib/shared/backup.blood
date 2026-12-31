@@ -1,0 +1,31 @@
+namespace nats
+
+pub fn SharedJetStream.snapshot_stream(s: SharedJetStream, stream: str, opts: SnapshotOptions,
+                                       write: ([u8]) -> () fails E)
+    -> StreamSnapshot needs { Messaging, Inboxes, ConnectionInfo, std.sys.Clock } fails { Error, E } {
+    let reply = Inboxes.new_subject()?
+    let request = snapshot_request(stream, reply, opts, ConnectionInfo.snapshot()?.max_payload)?
+    let box = Inboxes.listen(reply, "")?
+    // A streaming response cannot cross a reconnect, even if the driver
+    // automatically restores the underlying subscription.
+    box.persistent = false
+    defer Inboxes.release(box)
+    let meta: SnapshotMetadata = s.call("STREAM.SNAPSHOT.$stream", request)?
+    receive_snapshot(stream, meta, opts, write) { ack =>
+        try {
+            if !ack.is_empty() { Inboxes.send_on(box, ack, "", Headers {}, "")? }
+            Inboxes.next_before(box, deadline_ms(s.context.timeout_ms))?
+        }
+    }?
+}
+
+pub fn SharedJetStream.restore_stream(s: SharedJetStream, snapshot: StreamSnapshot,
+                                      read: (mut std.bytes.Bytes, u64) -> u64 fails E)
+    -> StreamInfo needs { Messaging, ConnectionInfo } fails { Error, E } {
+    let json = restore_manifest(snapshot)?
+    let limit = ConnectionInfo.snapshot()?.max_payload
+    let target: RestoreTarget = s.call("STREAM.RESTORE.${snapshot.name}", json)?
+    send_restore(snapshot, target, limit, read) { data =>
+        try Messaging.request(target.deliver_subject, Headers {}, data, s.context.timeout_ms)
+    }?
+}

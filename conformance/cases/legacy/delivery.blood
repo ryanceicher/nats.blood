@@ -1,0 +1,96 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn delivery_policy_row(mut c: Client, js: JetStream, cfg: ConsumerConfig, expected: u64)
+    needs { Network } fails { Error } {
+    let timeout = if expected == 0 { 250u64 } else { 2000u64 }
+    let sub = js.subscribe_push(mut c, "TEST", cfg)?
+    defer release_push(mut c, move sub)
+    let n = 0u64
+    let result = try sub.consume(mut c, timeout) { conn, msg =>
+        msg.ack(mut conn)?
+        n += 1
+        if n >= expected { .Drain } else { .Continue }
+    }
+    if expected == 0 { want_error(result, .Timeout)?; sub.drain(mut c)? }
+    else { let _ = joined(move result)? }
+    check(n == expected, "got $n, expected $expected")?
+}
+
+// @go test/js.TestJetStreamSubscribe_DeliverPolicy js
+priv fn legacy_deliver_policy() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "TEST", subjects: ["foo", "bar"] })?
+    let when = ""
+    for i in 0..10 {
+        if i == 5 {
+            let last = parse_time(js.stream_info(mut c, "TEST")?.state.last_ts)?
+            when = std.time.format_rfc3339(std.time.Timestamp { ns: last.ns + 1 })
+        }
+        let _ = js.publish(mut c, "foo", "i:$i")?
+        wait_ms(15)?
+    }
+    let issues = ""
+    let expected = [10u64, 1, 0, 5, 5]
+    let policies = [DeliverPolicy.All, .Last, .New, .ByStartTime, .ByStartSequence]
+    for i in 0..5 {
+        let cfg = ConsumerConfig { filter_subject: "foo", deliver_policy: policies[i] }
+        if i == 3 { cfg.opt_start_time = .Some(when.clone()) }
+        if i == 4 { cfg.opt_start_seq = 6 }
+        go_row(mut issues, i, try delivery_policy_row(mut c, js, cfg, expected[i]))
+    }
+    for i in 1..=2 { let _ = js.publish(mut c, "bar", "bar msg $i")? }
+    let sub = js.subscribe_push(mut c, "TEST", ConsumerConfig { filter_subject: "bar", deliver_policy: .LastPerSubject })?
+    defer release_push(mut c, move sub)
+    check(sub.next(mut c, 1000)?.text()? == "bar msg 2", "last per subject")?
+    check(issues.is_empty(), issues)?
+}
+
+// @go test/js.TestJetStreamSubscribe_ReplayPolicy js
+priv fn legacy_replay_policy() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let cfg = ConsumerConfig { filter_subject: "foo" }
+    for i in 0..10 { wait_ms(100)?; let _ = s.js.publish(mut c, "foo", "i:$i")? }
+    let instant = s.js.subscribe_push(mut c, "TEST", cfg)?
+    defer release_push(mut c, move instant)
+    check(s.js.consumer_info(mut c, instant.consumer)?.config.replay_policy == .Instant, "default replay policy")?
+    cfg.replay_policy = .Original
+    let replay = s.js.subscribe_push(mut c, "TEST", cfg)?
+    defer release_push(mut c, move replay)
+    check(s.js.consumer_info(mut c, replay.consumer)?.config.replay_policy == .Original, "original replay policy")?
+    let _ = replay.next(mut c, 10)?
+    want_error(try replay.next(mut c, 10), .Timeout)?
+    let _ = replay.next(mut c, 110)?
+}
+
+// @go test/js.TestJetStreamSubscribe_RateLimit js
+priv fn legacy_rate_limit() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let data = repeated("A", 1024)
+    for _ in 0..2048 { let _ = s.js.publish(mut c, "foo", data)? }
+    let cfg = ConsumerConfig { filter_subject: "foo" }
+    let unlimited = s.js.subscribe_push(mut c, "TEST", cfg)?
+    defer release_push(mut c, move unlimited)
+    check(s.js.consumer_info(mut c, unlimited.consumer)?.config.rate_limit_bps == 0, "default rate limit")?
+    cfg.rate_limit_bps = 1024
+    let end = deadline_ms(2000)
+    let sub = s.js.subscribe_push(mut c, "TEST", cfg)?
+    defer release_push(mut c, move sub)
+    check(s.js.consumer_info(mut c, sub.consumer)?.config.rate_limit_bps == 1024, "applied rate limit")?
+    let n = 0u64
+    while n < 2048 && std.sys.Clock.now() < end {
+        let m = sub.next(mut c, remaining_ms(end)?) catch {
+            Error { kind: .Timeout, .. } => break,
+            e => fail e,
+        }
+        m.ack(mut c)?
+        n += 1
+    }
+    check(n < 1024, "$n messages in two seconds at 1024 bps")?
+}

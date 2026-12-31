@@ -1,0 +1,143 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/js.TestJetStreamAckPending_Pull js
+priv fn legacy_outstanding_pull() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    for i in 0..4 { let _ = s.js.publish(mut c, "foo", "msg $i")? }
+    let p = s.managed_pull(mut c, ConsumerConfig {
+        durable_name: "dname-pull-ack-wait", filter_subject: "foo", max_ack_pending: 3,
+    })?
+    let first = fetch_one(mut c, p)?
+    for _ in 0..2 { let _ = fetch_one(mut c, p)? }
+    let blocked = try p.fetch(mut c, FetchOptions { wait_ms: 250 })
+    first.ack(mut c)?
+    let _ = fetch_one(mut c, p)?
+    want_error(blocked, .Timeout)?
+}
+
+// @go test/js.TestJetStreamAckPending_Push js
+priv fn legacy_outstanding_push() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    for i in 0..3 { let _ = s.js.publish(mut c, "foo", "msg $i")? }
+    let sub = s.js.managed_push(mut c, "TEST", ConsumerConfig {
+        durable_name: "dname-wait", filter_subject: "foo", max_deliver: 5,
+        max_ack_pending: 3, ack_wait: 100000000,
+    })?
+    defer release_push(mut c, move sub)
+    pending_exact(mut c, sub.sid, 15, 2000)?
+    let info = s.js.consumer_info(mut c, sub.consumer)?
+    check(info.num_redelivered >= 3 && info.num_ack_pending >= 3 && info.num_waiting == 0 && info.num_pending == 0,
+          "redelivery or pending counts")?
+    check(info.config.max_ack_pending == 3 && info.config.max_deliver == 5, "redelivery configuration")?
+    let by_seq = [0u64, 0u64, 0u64]
+    let pending = 3u64
+    let end = deadline_ms(2000)
+    while std.sys.Clock.now() < end {
+        let n = s.js.consumer_info(mut c, sub.consumer)?.num_ack_pending
+        check(n == 0 || n == pending, "wanted $pending pending, got $n")?
+        if subscription_stats(c, sub.sid)?.queued == 0 { break }
+        let m = sub.next(mut c, 100)?
+        m.double_ack(mut c, 1000)?
+        let md = m.metadata()?
+        check(md.stream_seq > 0 && md.stream_seq <= 3, "unexpected message sequence")?
+        by_seq[md.stream_seq - 1] += 1
+        if pending > 0 {
+            pending -= 1
+            check(md.num_pending == pending, "pending count on delivery")?
+        }
+    }
+    for n in by_seq { check(n == 5, "expected 5 deliveries, got $n")? }
+    want_error(try sub.next(mut c, 100), .Timeout)?
+}
+
+// @go test/js.TestJetStreamExpiredPullRequests reject-js
+priv fn legacy_expired_pulls() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let p = s.managed_pull(mut c, ConsumerConfig {
+        durable_name: "bar", max_waiting: 2, filter_subject: "foo",
+    })?
+    want_error(try p.fetch(mut c, FetchOptions { batch: 0 }), .Invalid)?
+    type_rejected("negative_pull_batch", "type_mismatch")?
+    for n in [0i64, -1i64] {
+        want_error(try p.fetch_with(mut c, .Messages(n), FetchParameters {}), .Invalid)?
+    }
+    let errors = ""
+    for i in 0..2 {
+        let page = try p.fetch(mut c, FetchOptions { wait_ms: 15 })
+        test_issues(mut errors, "short wait $i", try check(page.is_err(), "expected an error on empty fetch"))
+    }
+    wait_ms(50)?
+    for n in [1u64, 10] {
+        let start = std.sys.Clock.now()
+        let result = try p.fetch(mut c, FetchOptions { batch: n, wait_ms: 250 })
+        let elapsed = std.sys.Clock.now() - start
+        test_issues(mut errors, "batch $n", try check(result.is_err() && elapsed >= 50000000,
+                    "expected an error after at least 50ms, elapsed $elapsed ns, err=${result.is_err()}"))
+    }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn pending_limit_row(mut c: Client, s: Stream, pull: bool) needs { Network } fails { Error } {
+    let cfg = ConsumerConfig { filter_subject: "foo" }
+    let issue = ""
+    if pull {
+        cfg.durable_name = "bar"
+        let result = try s.managed_pull(mut c, cfg)
+        match result {
+            .Ok(info) => { issue = "creation succeeded"; s.js.delete_consumer(mut c, info.key)? },
+            .Err(e) => issue = e.reason.clone(),
+        }
+        cfg.max_ack_pending = 64
+        let p = s.managed_pull(mut c, cfg)?
+        s.js.delete_consumer(mut c, p.key)?
+    } else {
+        let result = try s.managed_push(mut c, cfg)
+        match move result {
+            .Ok(sub) => { issue = "creation succeeded"; release_push(mut c, move sub) },
+            .Err(e) => issue = e.reason,
+        }
+        cfg.max_ack_pending = 64
+        let sub = s.managed_push(mut c, cfg)?
+        release_push(mut c, move sub)
+    }
+    check(issue.contains("system limit of 123"), "expected server limit of 123, got $issue")?
+}
+
+// @go test/js.TestJetStreamSyncSubscribeWithMaxAckPending js-pending-limit
+priv fn legacy_sync_limits() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "MAX_ACK_PENDING", "foo")?
+    let errors = ""
+    for pull in [false, true] { test_issues(mut errors, "pull=$pull", try pending_limit_row(mut c, s, pull)) }
+    check(errors.is_empty(), errors)?
+}
+
+// @go test/js.TestJetStreamAutoMaxAckPending js
+priv fn legacy_auto_pending() needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.pending_messages = 500
+    let c = connect_with(o)?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "foo" })?
+    for _ in 0..10000 { publish(mut c, "foo", "Hello")? }
+    flush(mut c)?
+    let sub = js.managed_push(mut c, "foo", ConsumerConfig { filter_subject: "foo" })?
+    defer release_push(mut c, move sub)
+    let max = subscription_stats(c, sub.sid)?.limits.messages
+    let limit = js.consumer_info(mut c, sub.consumer)?.config.max_ack_pending
+    check(limit == max.to_i64(), "expected $max max pending from local limits, got $limit")?
+    for _ in 0..2 { pending_exact(mut c, sub.sid, max, 2000)? }
+    for _ in 0..10000 {
+        let m = sub.next(mut c, 1000)?
+        m.ack(mut c)?
+    }
+}

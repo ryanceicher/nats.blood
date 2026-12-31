@@ -1,0 +1,42 @@
+namespace nats
+
+pub linear struct SharedObjectWatcher {
+    priv feed: SharedMessages,
+    priv bucket: str,
+    priv mirror_origin: str,
+    priv progress: WatchProgress,
+}
+
+pub fn SharedObjectStore.watch(o: SharedObjectStore, opts: WatchOptions)
+    -> SharedObjectWatcher needs { Messaging, std.sys.Random } fails { Error } {
+    if opts.meta_only { fail invalid("object watches require the metadata body") }
+    let filters: Vec<str> = ["$$O.${o.store.bucket}.M.>"]
+    let feed = shared_watch(o.store.js, o.store.stream, filters, opts)?
+    let progress = watch_progress(opts, feed.initial_pending)
+    SharedObjectWatcher { feed, bucket: o.bucket(), mirror_origin: o.store.mirror_origin.clone(), progress }
+}
+
+pub fn SharedObjectWatcher.next(mut w: SharedObjectWatcher, timeout_ms: u64)
+    -> ObjectUpdate needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    if w.feed.is_closed() { fail Error { kind: .Closed, reason: "watch closed" } }
+    object_update(mut w.progress, mut w.feed, w.bucket, w.mirror_origin, timeout_ms) { feed, ms => feed.next(ms)? }?
+}
+
+pub fn SharedObjectWatcher.stop(mut w: SharedObjectWatcher) needs { Pulls } { w.feed.stop() }
+
+pub fn SharedObjectWatcher.is_closed(w: SharedObjectWatcher) -> bool { w.feed.is_closed() }
+
+pub fn release_shared_object_watcher(move w: SharedObjectWatcher) -> Option<Error> needs { Messaging, Pulls } {
+    let SharedObjectWatcher { feed, .. } = w
+    release_shared_messages(move feed)
+}
+
+pub fn SharedObjectStore.list(o: SharedObjectStore, show_deleted: bool)
+    -> Vec<ObjectInfo> needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w = o.watch(WatchOptions { ignore_deletes: !show_deleted })?
+    defer { let _ = release_shared_object_watcher(move w) }
+    let out: Vec<ObjectInfo> = []
+    while w.next(o.store.js.timeout_ms)? is .Entry(info) { out.push(move info) }
+    if out.is_empty() { fail Error { kind: .NotFound, reason: "no objects found" } }
+    out
+}

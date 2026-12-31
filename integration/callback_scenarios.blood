@@ -1,0 +1,86 @@
+namespace verify
+
+priv fn core_callbacks(mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let sid = nats.subscribe(mut c, "listen")?
+    for i in 0..5 { nats.publish(mut c, "listen", "$i")? }
+    nats.flush(mut c)?
+    let seen: u64 = 0
+    let count = nats.listen(mut c, sid, 500) { conn, m =>
+        expect(m.text()? == "$seen", "unexpected callback data")?
+        seen += 1
+        if seen == 1 { nats.publish(mut conn, "unrelated", "hello")? }
+        if seen == 2 { nats.Flow.Drain } else { nats.Flow.Continue }
+    }?
+    expect(seen == 5 && count == 5 && !nats.is_subscribed(c, sid), "core callback drain")?
+}
+
+priv fn shared_callbacks(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.queue_subscribe("cb.echo", "workers")?
+    scope {
+        let worker = fork {
+            bus.listen(sid, 1500) { msg =>
+                bus.respond(msg, msg.data.view_of())?
+                if msg.text()? == "done" { nats.Flow.Stop } else { nats.Flow.Continue }
+            }?
+        }
+        let requests = try {
+            for value in ["first", "second", "done"] {
+                expect(bus.request("cb.echo", value, 1200)?.text()? == value, "async callback reply")?
+            }
+        }
+        let result = std.tasks.Task.join(move worker)
+        result_ok(requests)?
+        expect(result is .Ok(3), "async callback count")?
+    }
+    expect(bus.snapshot()?.subscriptions == 0, "shared listener still active")?
+}
+
+priv fn scenario_callbacks(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    core_callbacks(mut c)?
+    let _ = js.create_stream(mut c, nats.StreamConfig { name: "CB", subjects: ["cb"], storage: .Memory })?
+    let key = js.create_consumer(mut c, "CB", nats.ConsumerConfig { durable_name: "events" })?.consumer()
+    for i in 0..15 { let _ = js.publish(mut c, "cb", "$i")? }
+    let opts = nats.ConsumeOptions { fetch: nats.FetchOptions { batch: 4, wait_ms: 1500 }, prefetch: 2 }
+    let feed = js.messages(mut c, key, opts)?
+    defer nats.release_messages(mut c, move feed)
+    for i in 0..3 {
+        let .Some(m) = feed.next(mut c, 1000)? else { fail invalid("missing first batch") }
+        expect(m.text()? == "$i", "prefetch order")?
+        m.ack_buffered(mut c)?
+    }
+    while nats.stats(c).pending_msgs < 5 { expect(nats.poll(mut c, 500)?, "missing prefetch")? }
+    let seq: u64 = 3
+    let count = feed.consume(mut c, 1000) { conn, m =>
+        expect(m.text()? == "$seq", "drain skipped or reordered messages")?
+        // A PUB flush only reaches the server parser. Wait for JetStream's
+        // final confirmation before checking its asynchronously updated state.
+        if seq == 7 { m.double_ack(mut conn, 1000)? }
+        else { m.ack_buffered(mut conn)? }
+        seq += 1
+        if seq == 4 { nats.Flow.Drain } else { nats.Flow.Continue }
+    }?
+    expect(count == 5 && seq == 8 && feed.is_closed(c), "failed to drain two pulls")?
+    feed.drain(mut c)?
+    expect(feed.next(mut c, 200)?.is_none(), "drained pull not closed")?
+    expect(nats.num_subscriptions(c) == 0, "drained pull still active")?
+    let info = js.consumer_info(mut c, key)?
+    expect(info.num_pending == 7 && info.num_ack_pending == 0, "drain state pending=${info.num_pending} unacked=${info.num_ack_pending}")?
+    let rest = nats.ConsumeOptions { fetch: nats.FetchOptions { batch: 3 }, stop_after: 7 }
+    let more = js.consume(mut c, key, rest, 1000) { conn, m =>
+        expect(m.text()? == "$seq", "callback resumed out of order")?
+        m.ack_buffered(mut conn)?
+        seq += 1
+        nats.Flow.Continue
+    }?
+    expect(more == 7 && seq == 15, "callback stop_after")?
+    let push = js.subscribe_push(mut c, "CB", nats.ConsumerConfig { durable_name: "push" })?
+    defer nats.release_push(mut c, move push)
+    while nats.stats(c).pending_msgs < 15 { expect(nats.poll(mut c, 500)?, "missing push")? }
+    let pushed = push.consume(mut c, 500) { conn, m =>
+        m.ack_buffered(mut conn)?
+        nats.Flow.Drain
+    }?
+    expect(pushed == 15 && push.is_closed(c), "push callback drain")?
+    expect(nats.num_subscriptions(c) == 0, "leaked callback subscription")?
+}
+

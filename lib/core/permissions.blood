@@ -1,0 +1,102 @@
+namespace nats
+
+// The server reports a denied SUB by quoted subject and optional queue,
+// normally without the SID. Names can contain escaped quotes/backslashes.
+priv struct DeniedSubscription {
+    subject: str,
+    queue: str = "",
+    sid: u64 = 0,
+}
+
+priv fn quoted_name(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    if bytes.len() < 2 || bytes[0] != '"' { return .None }
+    let i: u64 = 1
+    while i < bytes.len() {
+        if bytes[i] == '"' { return (try std.json.decode_bytes<str>(bytes[0..i + 1])).ok() }
+        if bytes[i] == '\\' { i += 1 }
+        i += 1
+    }
+    .None
+}
+
+priv fn denied_subscription(reason: str) -> Option<DeniedSubscription> {
+    let .Ok(rest) = try reason.split_once("Permissions Violation for Subscription to ") else { return .None }
+    let .Some(subject) = quoted_name(rest.after) else { return .None }
+    let sid: u64 = 0
+    if (try rest.after.split_once(" (sid ")) is .Ok(suffix) {
+        let .Some(value) = quoted_name(suffix.after) else { return .None }
+        sid = std.num.parse_u64(value) ?? 0
+        if sid == 0 { return .None }
+    }
+    if (try rest.after.split_once(" using queue ")) is .Ok(parts) {
+        let .Some(queue) = quoted_name(parts.after) else { return .None }
+        return .Some(DeniedSubscription { subject, queue, sid })
+    }
+    .Some(DeniedSubscription { subject, sid })
+}
+
+priv fn remember_denial(mut c: Client, e: Error) -> bool {
+    let .Some(denial) = denied_subscription(e.reason) else { return false }
+    c.has_denials = true
+    let denied: Vec<u64> = []
+    if c.mux_sid != 0 && (denial.sid == 0 || denial.sid == c.mux_sid) &&
+       denial.queue.is_empty() && denial.subject == "${c.inbox_base}r.*" {
+        c.mux_denied = true
+        denied.push(c.mux_sid)
+    }
+    // A server may omit the SID even with several matching subscriptions.
+    // Notify each affected listener once, without attributing the error to
+    // another queue or to a later subscription with a different SID.
+    for i in 0..c.subs.len() {
+        let sid = c.subs.keys_view()[i]
+        if denial.sid != 0 && denial.sid != sid { continue }
+        let subs = c.subs.values_view_mut()
+        if subs[i].subject != denial.subject || subs[i].queue != denial.queue { continue }
+        if !subs[i].stats.denied { denied.push(sid) }
+        subs[i].stats.denied = true
+    }
+    if denied.is_empty() { record_failure(mut c, e) }
+    for sid in denied {
+        let detail = e.clone()
+        detail.sid = sid
+        record_failure(mut c, detail)
+    }
+    true
+}
+
+priv fn denied_error() -> Error {
+    Error { kind: .Permission, reason: "server denied this subscription" }
+}
+
+priv fn permission_check(c: Client, sid: u64) fails { Error } {
+    if !c.has_denials || sid == std.u64.MAX { return }
+    if sid == 0 {
+        if !c.options.permission_err_on_subscribe { return }
+        let denied = false
+        for sub in c.subs.values_view() {
+            if sub.internal { continue }
+            if !sub.stats.denied { return }
+            denied = true
+        }
+        if denied { fail denied_error() }
+        return
+    }
+    let .Some(sub) = c.subs.get_view(sid) else { return }
+    if (sub.multiplexed && c.mux_denied) ||
+       (sub.stats.denied && (sub.internal || c.options.permission_err_on_subscribe)) {
+        let e = denied_error()
+        e.sid = sid
+        fail e
+    }
+}
+
+test "subscription denials are scoped to the exact subject and queue" {
+    let .Some(bad) = denied_subscription(r#"-ERR 'Permissions Violation for Subscription to "orders.*" using queue "q\"1" (sid "9")'"#) else { assert false; return }
+    assert bad.subject == "orders.*" && bad.sid == 9 && bad.queue == "q\"1"
+    let .Some(plain) = denied_subscription(r#"Permissions Violation for Subscription to "plain", too many tokens"#) else { assert false; return }
+    assert plain.subject == "plain" && plain.queue.is_empty() && plain.sid == 0
+    assert denied_subscription(r#"Permissions Violation for Publish to "orders.*""#).is_none()
+    assert denied_subscription(r#"Permissions Violation for Subscription to "unfinished"#).is_none()
+}
+

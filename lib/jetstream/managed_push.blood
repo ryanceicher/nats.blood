@@ -1,0 +1,117 @@
+namespace nats
+
+/// Create a subscription or join a compatible durable. Only an explicit
+/// unsubscribe or a completed drain removes a consumer created here.
+/// Releasing the local handle or closing the socket preserves the consumer.
+pub fn JetStream.managed_push(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig)
+    -> PushSubscription needs { Network } fails { Error } {
+    js.managed_push_with(mut c, stream, cfg, PushOptions {})?
+}
+
+pub fn Stream.managed_push(s: Stream, mut c: Client, cfg: ConsumerConfig)
+    -> PushSubscription needs { Network } fails { Error } {
+    s.js.managed_push(mut c, s.cache.config.name, cfg)?
+}
+
+priv fn attach_managed(js: JetStream, mut c: Client, info: ConsumerInfo, opts: PushOptions)
+    -> PushSubscription needs { Network } fails { Error } {
+    let sub = subscribe_existing(js, mut c, info)?
+    sub.auto_ack = !opts.manual_ack
+    sub
+}
+
+pub fn JetStream.managed_push_with(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig, opts: PushOptions)
+    -> PushSubscription needs { Network } fails { Error } {
+    managed_push_selected(js, mut c, stream, cfg, opts, RequestedPolicies {})?
+}
+
+priv fn managed_push_selected(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig, opts: PushOptions,
+                              requested: RequestedPolicies) -> PushSubscription needs { Network } fails { Error } {
+    let source = subscription_stream(js, mut c, stream, cfg)?
+    if !cfg.deliver_group.is_empty() {
+        if cfg.idle_heartbeat > 0 { fail invalid("queue subscriptions do not support idle heartbeat") }
+        if cfg.flow_control { fail invalid("queue subscriptions do not support flow control") }
+    }
+    if opts.bind_only && subscription_name(cfg).is_empty() { fail invalid("consumer name is required") }
+    if opts.skip_lookup && opts.bind_only {
+        if cfg.deliver_subject.is_empty() { fail invalid("binding without INFO requires a delivery subject") }
+        validate_consumer_config(cfg)?
+        let info = ConsumerInfo { stream_name: source, name: subscription_name(cfg), config: cfg.clone(), created: "" }
+        return attach_managed(js, mut c, info, opts)?
+    }
+    if !opts.skip_lookup {
+        if lookup_subscription(js, mut c, source, cfg, requested)? is .Some(info) {
+            return attach_managed(js, mut c, info, opts)?
+        }
+        if opts.bind_only { fail Error { kind: .NotFound, code: 404, err_code: 10014, reason: "consumer not found" } }
+    }
+    let config = subscription_defaults(c, cfg)?
+    if config.deliver_subject.is_empty() { config.deliver_subject = inbox(mut c) }
+    validate_consumer_config(config)?
+    let sid = listen_push(mut c, config)?
+    let created = if opts.skip_lookup { try js.create_or_update_consumer(mut c, source, config) }
+                  else { try js.create_consumer(mut c, source, config) }
+    let info = match created {
+        .Ok(value) => value,
+        .Err(e) => {
+            retire(mut c, sid)
+            // An independently starting queue member may have won CREATE.
+            if !opts.skip_lookup && e.is_conflict() && !cfg.deliver_group.is_empty() &&
+               lookup_subscription(js, mut c, source, cfg, requested)? is .Some(existing) {
+                return attach_managed(js, mut c, existing, opts)?
+            }
+            fail e
+        },
+    }
+    errdefer retire(mut c, sid)
+    if info.config.deliver_subject != config.deliver_subject { fail changed_option("deliver subject") }
+    let sub = push_handle(mut c, js, info, sid)
+    sub.auto_ack = !opts.manual_ack
+    // Skip-lookup upserts can refer to someone else's durable. Only claim
+    // ownership after a creation for which the identity is known.
+    if !opts.skip_lookup || subscription_name(cfg).is_empty() {
+        c.leases.insert(sid, ConsumerLease { js: js.clone(), key: info.consumer(), created: info.created })
+    }
+    sub
+}
+
+priv fn lease_call(mut c: Client, lease: ConsumerLease, op: str, until: u64)
+    -> Message needs { Network } fails { Error } {
+    let subject = js_subject(lease.js, "CONSUMER.$op.${lease.key.stream}.${lease.key.name}")?
+    let response = control_request(mut c, subject, "", until)?
+    verify_api(response)?
+    response
+}
+
+priv fn remove_lease(mut c: Client, sid: u64, deadline: u64) needs { Network } fails { Error } {
+    let .Some(lease) = c.leases.remove(sid) else { return }
+    let until = std.num.min(deadline, deadline_ms(lease.js.timeout_ms))
+    // A consumer may have been removed and recreated under the same name.
+    // Never claim a replacement or delete it on behalf of the old handle.
+    let msg = lease_call(mut c, lease, "INFO", until)?
+    let current = decode_json<ConsumerInfo>(msg.data.view_of())?
+    if current.created != lease.created || current.consumer() != lease.key {
+        fail Error { kind: .Conflict, reason: "consumer was replaced before unsubscribe" }
+    }
+    let deleted = lease_call(mut c, lease, "DELETE", until)?
+    let result = decode_json<Success>(deleted.data.view_of())?
+    if !result.success { fail Error { kind: .JetStream, reason: "consumer deletion failed" } }
+}
+
+priv fn remove_managed(mut c: Client, sub: PushSubscription) needs { Network } fails { Error } {
+    if c.leases.is_empty() { return }
+    check_push_owner(sub, c)?
+    remove_lease(mut c, sub.sid, std.u64.MAX)?
+}
+
+pub fn PushSubscription.unsubscribe(mut sub: PushSubscription, mut c: Client) needs { Network } fails { Error } {
+    check_push_owner(sub, c)?
+    sub.stop(mut c)
+    remove_managed(mut c, sub)?
+}
+
+priv fn drain_leases(mut c: Client, deadline: u64) needs { Network } fails { Error } {
+    if c.stats.pending_msgs != 0 || c.status != .Draining { return }
+    for sid in c.leases.keys() { remove_lease(mut c, sid, deadline)? }
+}
+

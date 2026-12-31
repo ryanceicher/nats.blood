@@ -1,0 +1,87 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Blood's iterator idiom is a loop around next_for. An idle interval is
+// recoverable and a denied subscription must continue reporting denial.
+priv fn denied_iteration(queue: str) needs { TestHost } fails { Error } {
+    let c = connect_with(denied_options(true)?)?
+    defer close(move c)
+    let sid = queue_subscribe(mut c, "foo", queue)?
+    want_error(try next_for(mut c, sid, 2000), .Permission)?
+    want_error(try next_for(mut c, sid, 100), .Permission)?
+}
+
+priv fn iterate_one(bus: SharedClient, timed: bool) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    post_n(bus, "foo", "Hello", 50)?
+    scope {
+        let publisher = fork {
+            for _ in 0..50 { bus.publish("foo", "Hello")?; wait_ms(10)? }
+        }
+        let received = try {
+            let count: u64 = 0
+            loop {
+                let m = bus.next_for(sid, if timed { 100 } else { 3000 }) catch {
+                    Error { kind: .Timeout, .. } => break,
+                    e => fail e,
+                }
+                check(m.text()? == "Hello", "iterator payload")?
+                count += 1
+                if !timed && count >= 100 { break }
+            }
+            check(count == 100, "iterator delivered $count")?
+        }
+        joined(std.tasks.Task.join(move publisher))?
+        joined(move received)?
+    }
+    for _ in 0..3 { want_error(try bus.next_for(sid, 50), .Timeout)? }
+    bus.unsubscribe(sid)?
+}
+
+// @go test/nats_iter.TestSubscribeIterator sub-permissions
+priv fn subscriber_iteration() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        iterate_one(bus, true)?
+        row_ok(0)
+        let empty = bus.subscribe("idle")?
+        for _ in 0..3 { want_error(try bus.next_for(empty, 50), .Timeout)? }
+        bus.unsubscribe(empty)?
+        row_ok(1)
+        iterate_one(bus, false)?
+        row_ok(2)
+        block_listener(bus, "next")?
+        row_ok(4)
+    }?
+    denied_iteration("")?
+    row_ok(3)
+}
+
+priv fn queue_iteration(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let subs: Vec<u64> = []
+    for _ in 0..4 { subs.push(bus.queue_subscribe("foo", "q")?) }
+    for i in 0..100 { bus.publish("foo", "$i")? }
+    let groups = std.tasks.par_map(subs.view_of()) { sid =>
+        let values: Vec<str> = []
+        while (try bus.next_for(sid, 100)) is .Ok(msg) { values.push(msg.text() ?? "") }
+        values
+    }
+    let ids: Set<str> = Set.new()
+    for group in groups {
+        for value in group { check(number(value)? < 100 && ids.insert(value.clone()), "duplicate queue delivery")? }
+    }
+    check(ids.len() == 100, "queue iterator count")?
+    for sid in subs { want_error(try bus.next_for(sid, 100), .Timeout)? }
+}
+
+// @go test/nats_iter.TestQueueSubscribeIterator sub-permissions
+priv fn queue_subscriber_iteration() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        queue_iteration(bus)?
+        row_ok(0)
+        let empty = bus.subscribe("foo")?
+        for _ in 0..3 { want_error(try bus.next_for(empty, 20), .Timeout)? }
+        row_ok(2)
+    }?
+    denied_iteration("q")?
+    row_ok(1)
+}

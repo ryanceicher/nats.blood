@@ -1,0 +1,64 @@
+namespace nats
+
+/// A bucket backed by the Messaging layer installed in the caller's scope.
+pub struct SharedKeyValue {
+    priv store: KeyValue,
+}
+
+pub fn SharedKeyValue.bucket(kv: SharedKeyValue) -> str { kv.store.bucket.clone() }
+pub fn KeyValue.shared(kv: KeyValue) -> SharedKeyValue { SharedKeyValue { store: kv.clone() } }
+
+pub fn SharedKeyValue.leader_reads(kv: SharedKeyValue) -> SharedKeyValue {
+    SharedKeyValue { store: kv.store.leader_reads() }
+}
+
+priv fn shared_bucket(s: SharedJetStream, info: StreamInfo) -> SharedKeyValue fails { Error } {
+    SharedKeyValue { store: open_bucket(s.context, info)? }
+}
+
+pub fn SharedJetStream.key_value(s: SharedJetStream, bucket: str) -> SharedKeyValue needs { Messaging } fails { Error } {
+    check_bucket(bucket)?
+    shared_bucket(s, s.stream_info("KV_$bucket")?)?
+}
+
+pub fn SharedJetStream.create_key_value(s: SharedJetStream, cfg: KeyValueConfig)
+    -> SharedKeyValue needs { Messaging } fails { Error } {
+    shared_bucket(s, s.create_stream(kv_config(cfg)?)?)?
+}
+
+pub fn SharedJetStream.update_key_value(s: SharedJetStream, cfg: KeyValueConfig)
+    -> SharedKeyValue needs { Messaging } fails { Error } {
+    shared_bucket(s, s.update_stream(kv_config(cfg)?)?)?
+}
+
+pub fn SharedJetStream.create_or_update_key_value(s: SharedJetStream, cfg: KeyValueConfig)
+    -> SharedKeyValue needs { Messaging } fails { Error } {
+    shared_bucket(s, s.create_or_update_stream(kv_config(cfg)?)?)?
+}
+
+pub fn SharedJetStream.delete_key_value(s: SharedJetStream, bucket: str) needs { Messaging } fails { Error } {
+    check_bucket(bucket)?
+    s.delete_stream("KV_$bucket")?
+}
+
+pub fn SharedKeyValue.status(kv: SharedKeyValue) -> KeyValueStatus needs { Messaging } fails { Error } {
+    bucket_status(kv.store.js.shared().stream_info(kv.store.stream)?)
+}
+
+pub fn SharedJetStream.iter_key_value_names(s: SharedJetStream) -> BucketNames fails { Error } {
+    s.context.iter_key_value_names()?
+}
+
+pub fn SharedJetStream.iter_key_value_stores(s: SharedJetStream) -> Stores<KeyValueStatus> fails { Error } {
+    s.context.iter_key_value_stores()?
+}
+
+pub fn SharedJetStream.key_value_names(s: SharedJetStream) -> Vec<str> needs { Messaging } fails { Error } {
+    let names = s.iter_key_value_names()?
+    names.collect_shared()?
+}
+
+pub fn SharedJetStream.key_value_stores(s: SharedJetStream) -> Vec<KeyValueStatus> needs { Messaging } fails { Error } {
+    let stores = s.iter_key_value_stores()?
+    stores.collect_shared()?
+}

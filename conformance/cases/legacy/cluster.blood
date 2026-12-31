@@ -1,0 +1,143 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn bind_cluster_member(js: SharedJetStream, key: Consumer, subs: std.sync.Channel<SharedPushSubscription>)
+    -> u64 needs { Messaging, Inboxes } fails { Error } {
+    for i in 0..5 {
+        let sub = js.bind_push(key) catch {
+            e => { if i == 4 { fail e }; wait_ms(1000)?; continue },
+        }
+        return legacy_keep_member(move sub, subs)?
+    }
+    fail invalid("no cluster members")
+}
+
+priv fn legacy_cluster_queue(bus: SharedClient, js: SharedJetStream, subject: str)
+    needs { Messaging, Inboxes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let subs = std.sync.Channel.new<SharedPushSubscription>(5)
+    defer std.sync.Channel.close_drain(move subs) { move item => release_shared_push(move item) }
+    let cfg = ConsumerConfig { filter_subject: subject.clone(), deliver_group: "wq", durable_name: "shared" }
+    let ids: Vec<u64> = [legacy_join_queue(js, subject, cfg, subs)?]
+    let key = port_consumer(subject, "shared")
+    let jobs = [1u64, 2, 3, 4]
+    let replies = std.tasks.par_map(jobs) { _ => try bind_cluster_member(js, key, subs) }
+    for item in move replies { ids.push(joined(move item)?) }
+    for _ in 0..10 { let _ = js.publish(subject, "test")? }
+    let delivered = 0u64
+    for id in ids { if bus.subscription_stats(id)?.queued > 0 { delivered += 1 } }
+    check(delivered >= 2, "only $delivered subscribers have pending messages")?
+}
+
+priv fn cluster_pull_member(js: SharedJetStream, name: str, attempts: u64)
+    -> Consumer needs { Messaging, std.sys.Random } fails { Error } {
+    let cfg = ConsumerConfig { filter_subject: name.clone(), durable_name: "shared" }
+    for i in 0..attempts {
+        let info = js.create_consumer(name, cfg) catch {
+            e => { if i + 1 == attempts { fail e }; wait_ms(1000)?; continue },
+        }
+        return info.consumer()
+    }
+    fail invalid("no attempts")
+}
+
+priv fn cluster_pull_worker(js: SharedJetStream, key: Consumer, total: std.sync.Atomic<u64>, end: u64)
+    -> u64 needs { Pulls, std.sys.Clock } fails { Error } {
+    let received = 0u64
+    while total.load(.Acquire) < 100 && std.sys.Clock.now() < end {
+        let batch = js.fetch(key, FetchOptions { batch: 2, wait_ms: 1000 }) catch {
+            Error { kind: .Timeout, .. } => continue,
+            e => fail e,
+        }
+        batch.check()?
+        if std.sys.Clock.now() > end { break }
+        received += batch.messages.len()
+        let _ = total.fetch_add(batch.messages.len(), .AcqRel)
+    }
+    received
+}
+
+priv fn publish_to_cluster(js: SharedJetStream, subject: str) needs { Messaging, std.sys.Clock } fails { Error } {
+    for i in 0..100 { let _ = js.publish(subject, "n:$i")?; wait_ms(1)? }
+}
+
+priv fn legacy_cluster_pull(js: SharedJetStream, subject: str, multi: bool)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    // Go gives multi-fetch a five-second parent context which starts
+    // before the four subscription requests, then three seconds to fetch.
+    let deadline = deadline_ms(5000)
+    let jobs: Vec<u64> = [1u64, 2, 3, 4]
+    if !multi { jobs.push(5) }
+    let members = std.tasks.par_map(jobs) { _ => try cluster_pull_member(js, subject, if multi { 1 } else { 5 }) }
+    let keys: Vec<Consumer> = []
+    for result in move members { keys.push(joined(move result)?) }
+    if !multi {
+        for _ in 0..10 { let _ = js.publish(subject, "test")? }
+        let delivered = 0u64
+        for key in keys {
+            for _ in 0..4 {
+                let page = js.fetch(key, FetchOptions { wait_ms: 250 }) catch {
+                    Error { kind: .Timeout, .. } => continue,
+                    e => fail e,
+                }
+                page.check()?
+                if page.messages.len() == 1 { delivered += 1; break }
+            }
+        }
+        check(delivered >= 2, "only $delivered active pull subscriptions")?
+        return
+    }
+    let total = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move total) }
+    let end = std.num.min(deadline, deadline_ms(3000))
+    scope {
+        let sender = fork { publish_to_cluster(js, subject)? }
+        let counts = std.tasks.par_map(keys) { key => try cluster_pull_worker(js, key, total, end) }
+        joined(std.tasks.Task.join(move sender))?
+        let idle = 0u64
+        for r in move counts { if joined(move r)? == 0 { idle += 1 } }
+        check(total.load(.Acquire) == 100, "expected 100, received ${total.load(.Acquire)}")?
+        check(idle == 0, "$idle idle pull subscribers")?
+    }
+}
+
+priv fn cluster_multiple_row(bus: SharedClient, nodes: u64, prefix: str)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let name = "$prefix${nodes}1"
+        let admin = JetStream { timeout_ms: 10000 }.shared()
+        let ready = deadline_ms(10000)
+        while (try admin.account_info()) is .Err(e) {
+            if std.sys.Clock.now() >= ready { fail e }
+            wait_ms(100)?
+        }
+        let cfg = StreamConfig { name: name.clone(), num_replicas: if prefix == "MSUB" { 1 } else { nodes } }
+        let end = deadline_ms(10000)
+        loop {
+            let result = try admin.create_stream(cfg)
+            if result.is_ok() { break }
+            if std.sys.Clock.now() >= end { let _ = joined(move result)? }
+            wait_ms(500)?
+        }
+        let js = SharedJetStream {}
+        if prefix == "MSUB" { legacy_cluster_queue(bus, js, name)? }
+        else { legacy_cluster_pull(js, name, prefix == "PFSUBN")? }
+    }
+}
+
+// @go test/js.TestJetStream_ClusterMultipleSubscribe js-subscription-cases
+priv fn legacy_multiple_subscribe() needs { TestHost } fails { Error } {
+    let errors = ""
+    let index = 0u64
+    for nodes in [1u64, 3] {
+        for prefix in ["MSUB", "PSUBN", "PFSUBN"] {
+            if index > 3 { control("fresh")? }
+            let o = test_cluster_options()?
+            if nodes == 1 { o.servers = [setting("PORT_SINGLE_$index")?] }
+            with_shared(o, SharedOptions {}) { bus =>
+                go_row(mut errors, index, try cluster_multiple_row(bus, nodes, prefix))
+                index += 1
+            }?
+        }
+    }
+    check(errors.is_empty(), errors)?
+}

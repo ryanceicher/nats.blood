@@ -1,0 +1,144 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn publish_limits(no_ack: bool) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { max_pending: 5 }
+    let _ = js.create_stream(mut c, StreamConfig { name: "foo", subjects: ["FOO.*"], no_ack })?
+    defer { let _ = try js.delete_stream(mut c, "foo") }
+    let p = js.publisher(mut c)?
+    defer release_publisher(mut c, move p)
+    let count = if no_ack { 5u64 } else { 20u64 }
+    for _ in 0..count {
+        let _ = p.publish_wait(mut c, "FOO.1", "msg", PublishOptions {}, if no_ack { 10 } else { 5000 }) { move r =>
+            let _ = r.ack()?
+        }?
+        check(p.pending() <= 5, "limit exceeded")?
+    }
+    if no_ack { stalled_publish(mut c, mut p, "FOO.1", 10)? }
+    else { p.complete_with(mut c) { move r => let _ = r.ack()? }? }
+}
+
+priv fn burst_during_stop(q: PublishQueue) {
+    for _ in 0..50 {
+        let r = try q.publish("FOO.1", "msg")
+        match move r { .Ok(f) => release_pub_ack(move f), .Err(_) => {} }
+    }
+}
+
+priv fn restart_burst(bus: SharedClient) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let _ = SharedJetStream {}.create_stream(stream_spec("foo", "FOO.*"))?
+    }
+    let q = JetStream {}.publish_queue()?
+    defer release_publish_queue(move q)
+    scope {
+        let driver = fork { q.run(bus)? }
+        let sender = fork { burst_during_stop(q) }
+        let restart = try control("restart 0")
+        std.tasks.Task.join_ok(move sender)
+        let done = try q.drain(10000)
+        q.stop()
+        let finished = std.tasks.Task.join(move driver)
+        joined(move restart)?
+        if done is .Err(e) && e.kind != .Disconnected { fail e.clone() }
+        if finished is .Err(e) && e.kind != .Disconnected { fail e.clone() }
+        check(q.finished() && q.pending() == 0, "publisher stalled on restart")?
+    }
+}
+
+// @go jetstream/test/publish.TestPublishMsgAsyncWithPendingMsgs js-control
+priv fn js_pending_limit() needs { TestHost } fails { Error } {
+    let issues = ""
+    go_row(mut issues, 0, try publish_limits(false))
+    go_row(mut issues, 1, try publish_limits(true))
+    let o = opts()?
+    o.max_reconnect = std.u64.MAX
+    let restart = try with_test_driver(o) { bus => restart_burst(bus)? }
+    go_row(mut issues, 2, restart)
+    check(issues.is_empty(), issues)?
+}
+
+priv fn verify_completion(cell: std.sync.Mutex<PubAckFuture>) fails { Error } {
+    let outcome = cell.with { mut f => try f.wait(5000) }
+    let ack = joined(move outcome) catch { e => fail js_diagnostic(move e, "wait for ack") }
+    if ack.result is .Err(e) && e.kind != .Disconnected && e.kind != .NoResponders { fail js_diagnostic(e.clone(), "ack result") }
+}
+
+priv fn parallel_acks(cells: Vec<std.sync.Mutex<PubAckFuture>>, started: std.sync.WaitFlag)
+    needs { std.tasks.Tasks } fails { Error } {
+    started.notify_all()
+    let results = std.tasks.par_map(cells) { cell => try verify_completion(cell) }
+    check(results.len() == 100, "lost acknowledgment future")?
+    for r in results { if r is .Err(e) { fail e.clone() } }
+}
+
+priv fn restart_with_waiters(cells: Vec<std.sync.Mutex<PubAckFuture>>)
+    needs { std.tasks.Tasks, std.sys.Stdio } fails { Error } {
+    let started = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move started)
+    scope {
+        let waiting = fork { parallel_acks(cells, started)? }
+        let restart = try { wait_started(started)?; control("restart 0")? }
+        let result = std.tasks.Task.join(move waiting)
+        joined(move restart)?
+        joined(move result)?
+    }
+}
+
+priv fn resolve_during_restart(bus: SharedClient, legacy: bool) needs { TestHost } fails { Error } {
+    let js = JetStream { timeout_ms: 10000 }
+    let subject = if legacy { "FOO" } else { "FOO.A" }
+    provide { Messaging.Shared(bus) } {
+        let _ = js.shared().create_stream(if legacy { stream_spec("TEST", "FOO") } else { stream_spec("foo", "FOO.*") })?
+    }
+    let q = bus.publish_queue(js)?
+    defer release_publish_queue(move q)
+    let futures: Vec<std.sync.Mutex<PubAckFuture>> = []
+    defer std.Vec.drain_with(move futures) { move cell => release_pub_ack(std.sync.Mutex.into_inner(move cell)) }
+    let before = bus.snapshot()?.subscriptions
+    scope {
+        let worker = fork { q.run(bus)? }
+        let result = try {
+            let submitted = deadline_ms(5000)
+            // nats.go registers its ack inbox on the first async publish.
+            // Start the queue's driver before injecting a disconnect to
+            // distinguish outstanding publications from an unstarted queue.
+            loop {
+                let current = bus.snapshot() catch { e => fail js_diagnostic(move e, "publisher startup") }
+                if current.subscriptions > before { break }
+                let _ = remaining(submitted)?
+                wait_ms(1)?
+            }
+            for i in 0..100 {
+                let future = q.publish(subject, "hello") catch { e => fail js_diagnostic(move e, "publish $i") }
+                futures.push(std.sync.Mutex.new(move future))
+            }
+            check(std.sys.Clock.now() < submitted, "publisher blocked before restart")?
+            if legacy {
+                control("stop 0")?
+                wait_ms(100)?
+                let left = q.pending()
+                let report = "connection ${bus.status()}, ${q.commands.len()} queued publishes, ${bus.commands.len()} queued driver commands"
+                control("start 0")?
+                for i in 0..futures.len() { verify_completion(futures[i])? }
+                check(left == 0, "$left acknowledgments still pending after disconnect ($report)")?
+            } else { restart_with_waiters(futures)? }
+        }
+        q.stop()
+        let finished = std.tasks.Task.join(move worker)
+        joined(move result)?
+        if finished is .Err(e) && e.kind != .Disconnected { fail js_diagnostic(e.clone(), "publisher driver") }
+        check(q.pending() == 0, "pending reservations after restart")?
+    }
+}
+
+// @go jetstream/test/publish.TestPublishAsyncResetPendingOnReconnect js-control
+// @go test/js.TestPublishAsyncResetPendingOnReconnect js-control
+priv fn js_clear_pending_on_disconnect() needs { TestHost } fails { Error } {
+    let legacy = legacy_test()
+    let o = opts()?
+    o.max_reconnect = std.u64.MAX
+    with_test_driver(o) { bus => resolve_during_restart(bus, legacy)? }?
+}

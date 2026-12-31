@@ -1,0 +1,331 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Exercise both the context-level and the stream-handle entry points.
+// The Go table runs twice, with and without a delivery subject.
+@derive(Copy, Eq)
+priv enum ConsumerWrite { Create, Update, Upsert }
+
+priv struct ConsumerCase {
+    cfg: ConsumerConfig,
+    stream: str = "foo",
+    observe: bool = false,
+    invalid: bool = false,
+    err_code: u64 = 0,
+    timeout_ms: u64 = 5000,
+}
+
+priv fn consumer_put(js: JetStream, mut c: Client, handle: Stream, global: bool, mode: ConsumerWrite,
+                     stream: str, cfg: ConsumerConfig) -> ConsumerInfo needs { Network } fails { Error } {
+    if !cfg.deliver_subject.is_empty() {
+        let created = if global {
+            match mode {
+                .Create => js.create_push_consumer(mut c, stream, cfg)?,
+                .Update => js.update_push_consumer(mut c, stream, cfg)?,
+                .Upsert => js.create_or_update_push_consumer(mut c, stream, cfg)?,
+            }
+        } else {
+            match mode {
+                .Create => handle.create_push_consumer(mut c, cfg)?,
+                .Update => handle.update_push_consumer(mut c, cfg)?,
+                .Upsert => handle.create_or_update_push_consumer(mut c, cfg)?,
+            }
+        }
+        return created.cache
+    }
+    if global {
+        match mode {
+            .Create => js.create_consumer(mut c, stream, cfg)?,
+            .Update => js.update_consumer(mut c, stream, cfg)?,
+            .Upsert => js.create_or_update_consumer(mut c, stream, cfg)?,
+        }
+    } else {
+        match mode {
+            .Create => handle.create_consumer(mut c, cfg)?,
+            .Update => handle.update_consumer(mut c, cfg)?,
+            .Upsert => handle.create_or_update_consumer(mut c, cfg)?,
+        }
+    }
+}
+
+priv fn consumer_lookup(js: JetStream, mut c: Client, s: Stream, global: bool, push: bool, key: Consumer)
+    -> ConsumerInfo needs { Network } fails { Error } {
+    if push {
+        let consumer = if global { js.push_consumer(mut c, key)? } else { s.push_consumer(mut c, key.name)? }
+        return consumer.cache
+    }
+    let consumer = if global { js.pull_consumer(mut c, key)? } else { s.consumer(mut c, key.name)? }
+    consumer.cache
+}
+
+priv fn consumer_trial(mut c: Client, handle: Stream, global: bool, push: bool, mode: ConsumerWrite, row: ConsumerCase)
+    needs { Network } fails { Error } {
+    let js = JetStream { timeout_ms: row.timeout_ms }
+    let cfg = row.cfg.clone()
+    if push { cfg.deliver_subject = "inbox" }
+    let subject = r"$JS.API.CONSUMER.CREATE.foo.*"
+    if !cfg.filter_subject.is_empty() { subject.push(".${cfg.filter_subject}") }
+    let sid = if row.observe { subscribe(mut c, subject)? } else { 0u64 }
+    let result = try consumer_put(js, mut c, handle, global, mode, row.stream, cfg)
+    if row.invalid { want_error(result, .Invalid)?; return }
+    if row.err_code != 0 {
+        let .Err(e) = result else { fail invalid("expected JS code ${row.err_code}") }
+        check(e.err_code == row.err_code, "wanted ${row.err_code}, got ${e.err_code} - ${e.reason}")?
+        return
+    }
+    let info = joined(move result)?
+    if row.observe {
+        let _ = next_for(mut c, sid, 1000)?
+        unsubscribe(mut c, sid)?
+    }
+    let actual = consumer_lookup(js, mut c, handle, global && mode == .Upsert, push, info.consumer())?.config
+    check(actual.ack_policy == cfg.ack_policy && actual.filter_subject == cfg.filter_subject &&
+          actual.filter_subjects == cfg.filter_subjects, "consumer ack policy or filters")?
+    check(actual.description == cfg.description && actual.deliver_subject == cfg.deliver_subject &&
+          actual.durable_name == cfg.durable_name, "consumer description, delivery subject or durable name")?
+    if !cfg.metadata.is_empty() {
+        check(actual.metadata.get_view("foo") == .Some("bar") && actual.metadata.get_view("baz") == .Some("quux"),
+              "consumer metadata")?
+    }
+}
+
+priv fn valid_consumer(cfg: ConsumerConfig) -> ConsumerCase {
+    ConsumerCase { cfg: cfg.clone(), observe: true, timeout_ms: 10000 }
+}
+
+priv fn consumer_write_cases(global: bool, mode: ConsumerWrite) -> Vec<ConsumerCase> {
+    let cases: Vec<ConsumerCase> = []
+    let with_meta = ConsumerConfig {}
+    with_meta.metadata.insert("foo", "bar")
+    with_meta.metadata.insert("baz", "quux")
+    if mode == .Update {
+        let cfg = ConsumerConfig { name: "testcons", description: "updated consumer" }
+        cases.push(valid_consumer(cfg))
+        if !global {
+            with_meta.name = "testcons"
+            with_meta.description = cfg.description.clone()
+            cases.push(valid_consumer(with_meta))
+        }
+        cases.push(ConsumerCase { cfg: ConsumerConfig { name: "testcons", ack_policy: .None }, err_code: 10012 })
+        cases.push(ConsumerCase { cfg: ConsumerConfig { name: "abc" }, err_code: 10149 })
+    } else {
+        let durable = ConsumerConfig { durable_name: "dur" }
+        cases.push(valid_consumer(durable))
+        if global && mode == .Upsert {
+            cases.push(valid_consumer(ConsumerConfig {}))
+            cases.push(ConsumerCase { cfg: ConsumerConfig {}, observe: true })
+        }
+        if !global {
+            if mode == .Create { cases.push(valid_consumer(durable)) }
+            cases.push(valid_consumer(ConsumerConfig { ack_policy: .None }))
+            cases.push(valid_consumer(ConsumerConfig { filter_subject: "FOO.A" }))
+            if mode == .Create { cases.push(valid_consumer(with_meta)) }
+            cases.push(valid_consumer(ConsumerConfig { filter_subjects: ["FOO.A", "FOO.B"] }))
+            cases.push(ConsumerCase { cfg: ConsumerConfig { filter_subjects: ["FOO.*", "FOO.B"] }, err_code: 10138 })
+            cases.push(ConsumerCase {
+                cfg: ConsumerConfig { filter_subject: "FOO.C", filter_subjects: ["FOO.A", "FOO.B"] }, invalid: true,
+            })
+            cases.push(ConsumerCase { cfg: ConsumerConfig { filter_subjects: ["FOO.A", ""] }, invalid: true })
+            if mode == .Create {
+                for bad in [".foo", "foo."] {
+                    cases.push(ConsumerCase { cfg: ConsumerConfig { filter_subject: bad.clone() }, invalid: true })
+                }
+            }
+        }
+        durable.description = "test consumer"
+        if mode == .Create { cases.push(ConsumerCase { cfg: durable, err_code: 10148 }) }
+        else {
+            cases.push(ConsumerCase { cfg: durable.clone() })
+            durable.ack_policy = .None
+            cases.push(ConsumerCase { cfg: durable, err_code: 10012 })
+        }
+        if !global {
+            cases.push(ConsumerCase { cfg: ConsumerConfig { durable_name: "dur.123" }, invalid: true })
+        }
+    }
+    if global {
+        let absent = ConsumerConfig {}
+        if mode == .Create { absent.durable_name = "dur" }
+        if mode == .Update { absent.name = "testcons" }
+        cases.push(ConsumerCase { stream: "abc", cfg: absent, err_code: 10059 })
+        cases.push(ConsumerCase { stream: "foo.1", cfg: ConsumerConfig {}, invalid: true })
+        if mode == .Upsert {
+            cases.push(ConsumerCase { cfg: ConsumerConfig { durable_name: "dur.123" }, invalid: true })
+        }
+    }
+    cases
+}
+
+// @go jetstream/test/jetstream.TestJetStream_CreateOrUpdateConsumer js-control
+// @go jetstream/test/jetstream.TestJetStream_CreateConsumer js
+// @go jetstream/test/jetstream.TestJetStream_UpdateConsumer js
+// @go jetstream/test/stream.TestCreateOrUpdateConsumer js
+// @go jetstream/test/stream.TestCreateConsumer js
+// @go jetstream/test/stream.TestUpdateConsumer js
+priv fn js_consumer_writes() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let id = port_id()
+    let global = id.contains("TestJetStream_")
+    let mode: ConsumerWrite = if id.ends_with("CreateOrUpdateConsumer") { .Upsert }
+                              else if id.ends_with("UpdateConsumer") { .Update } else { .Create }
+    let cases = consumer_write_cases(global, mode)
+    let index = 0u64
+    let errors = ""
+    for push in [false, true] {
+        let s = test_stream(mut c, "foo", "FOO.*")?
+        if mode == .Update {
+            let cfg = ConsumerConfig { name: "testcons" }
+            if push { cfg.deliver_subject = "inbox" }
+            let _ = consumer_put(s.js, mut c, s, false, .Create, "foo", cfg)?
+        }
+        for i in 0..cases.len() {
+            go_row(mut errors, index, try consumer_trial(mut c, s, global, push, mode, cases[i]))
+            index += 1
+        }
+        if global && mode == .Upsert {
+            let cfg = ConsumerConfig {}
+            if push { cfg.deliver_subject = "inbox" }
+            go_row(mut errors, index, try js_timeout() { short => try consumer_put(short, mut c, s, true, mode, "foo", cfg) })
+            index += 1
+        }
+        s.js.delete_stream(mut c, "foo")?
+    }
+    check(errors.is_empty(), errors)?
+}
+
+priv fn port_consumer(stream: str, name: str) -> Consumer {
+    Consumer { stream: stream.clone(), name: name.clone() }
+}
+
+// @go jetstream/test/jetstream.TestJetStream_Consumer js-control
+// @go jetstream/test/stream.TestConsumer js
+priv fn js_get_consumer() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let global = port_id().contains("TestJetStream_")
+    for push in [false, true] {
+        let base = if !push { 0u64 } else if global { 7u64 } else { 5u64 }
+        let s = test_stream(mut c, "foo", "FOO.*")?
+        let cfg = ConsumerConfig { durable_name: "dur", description: "desc", ack_policy: .All }
+        if push { cfg.deliver_subject = "inbox" }
+        let key = port_consumer("foo", "dur")
+        let _ = consumer_put(js, mut c, s, false, .Upsert, "foo", cfg)?
+        let info = consumer_lookup(js, mut c, s, global, push, key)?
+        check(info.name == "dur", "consumer name")?
+        row_ok(base)
+        api_failure(try consumer_lookup(js, mut c, s, global, push, port_consumer("foo", "abc")), .NotFound, 10014)?
+        row_ok(base + (if global { 2 } else { 1 }))
+        want_error(try consumer_lookup(js, mut c, s, global, push, port_consumer("foo", "dur.123")), .Invalid)?
+        row_ok(base + (if global { 3 } else { 2 }))
+        if global {
+            let def = JetStream {}
+            check(consumer_lookup(def, mut c, s, true, push, key)?.name == "dur", "default options")?
+            row_ok(base + 1)
+            api_failure(try consumer_lookup(js, mut c, s, true, push, port_consumer("abc", "dur")), .NotFound, 10059)?
+            row_ok(base + 4)
+            want_error(try consumer_lookup(js, mut c, s, true, push, port_consumer("foo.1", "dur")), .Invalid)?
+            row_ok(base + 5)
+            js_timeout() { short => try consumer_lookup(short, mut c, s, true, push, key) }?
+            row_ok(base + 6)
+        } else {
+            // The upstream table has two rows with this same empty argument.
+            for i in 0..2 {
+                want_error(try consumer_lookup(js, mut c, s, false, push, port_consumer("foo", "")), .Invalid)?
+                row_ok(base + 3 + i)
+            }
+        }
+        js.delete_stream(mut c, "foo")?
+    }
+}
+
+// @go jetstream/test/jetstream.TestJetStream_DeleteConsumer js-control
+// @go jetstream/test/stream.TestDeleteConsumer js
+priv fn js_remove_consumer() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let js = JetStream { timeout_ms: 10000 }
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let cfg = ConsumerConfig { durable_name: "dur", description: "desc", ack_policy: .All }
+    let _ = s.create_or_update_consumer(mut c, cfg)?
+    let key = port_consumer("foo", "dur")
+    if port_id().contains("TestJetStream_") {
+        cfg.durable_name = "dur2"
+        let _ = s.create_or_update_consumer(mut c, cfg)?
+        js.delete_consumer(mut c, key)?
+        let def = JetStream {}
+        def.delete_consumer(mut c, port_consumer("foo", "dur2"))?
+        api_failure(try s.consumer(mut c, "dur2"), .NotFound, 10014)?
+        row_ok(1)
+        api_failure(try js.delete_consumer(mut c, key), .NotFound, 10014)?
+        row_ok(2)
+        want_error(try js.delete_consumer(mut c, port_consumer("foo", "dur.123")), .Invalid)?
+        row_ok(3)
+        api_failure(try js.delete_consumer(mut c, port_consumer("abc", "dur")), .NotFound, 10059)?
+        row_ok(4)
+        want_error(try js.delete_consumer(mut c, port_consumer("foo.1", "dur")), .Invalid)?
+        row_ok(5)
+        js_timeout() { short => try short.delete_consumer(mut c, key) }?
+        row_ok(6)
+    } else {
+        s.delete_consumer(mut c, "dur")?
+        api_failure(try s.delete_consumer(mut c, "dur"), .NotFound, 10014)?
+        row_ok(1)
+        want_error(try s.delete_consumer(mut c, "dur.123"), .Invalid)?
+        row_ok(2)
+    }
+    api_failure(try s.consumer(mut c, "dur"), .NotFound, 10014)?
+    row_ok(0)
+}
+
+// @go jetstream/test/stream.TestConsumerPushVsPull js
+priv fn js_push_pull_types() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let _ = s.create_or_update_consumer(mut c, ConsumerConfig { name: "pull" })?
+    let _ = s.create_push_consumer(mut c, ConsumerConfig { name: "push", deliver_subject: "foo" })?
+    want_error(try s.create_push_consumer(mut c, ConsumerConfig {}), .Invalid)?
+    want_error(try s.consumer(mut c, "push"), .Invalid)?
+    want_error(try s.push_consumer(mut c, "pull"), .Invalid)?
+}
+
+priv fn consumer_page_size(mut c: Client, s: Stream, names: bool) -> u64 needs { Network } fails { Error } {
+    if names { return s.consumer_names(mut c)?.len() }
+    s.list_consumers(mut c)?.len()
+}
+
+// @go jetstream/test/stream.TestListConsumers js-control
+// @go jetstream/test/stream.TestConsumerNames js-control
+priv fn js_consumer_lists() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let names = port_id().ends_with("ConsumerNames")
+    let js = JetStream {}
+    let cfg = stream_spec("foo", "FOO.*")
+    if !names { cfg.max_consumers = 2000 }
+    let s = js.bind_stream(js.create_stream(mut c, cfg)?)?
+    check(consumer_page_size(mut c, s, names)? == 0, "no consumers")?
+    row_ok(if names { 2 } else { 3 })
+    for _ in 0..500 { let _ = s.create_or_update_consumer(mut c, ConsumerConfig {})? }
+    let end = deadline_ms(5000)
+    check(consumer_page_size(mut c, s, names)? == 500, "listing with 500 consumers")?
+    let _ = remaining_ms(end)?
+    row_ok(0)
+    check(consumer_page_size(mut c, s, names)? == 500, "listing with default context")?
+    row_ok(if names { 1 } else { 2 })
+    js_timeout() { short =>
+        let copy = s.clone()
+        copy.js = short.clone()
+        try consumer_page_size(mut c, copy, names)
+    }?
+    row_ok(if names { 3 } else { 4 })
+    if !names {
+        for _ in 500..1025 { let _ = s.create_or_update_consumer(mut c, ConsumerConfig {})? }
+        let until = deadline_ms(5000)
+        check(s.list_consumers(mut c)?.len() == 1025, "multi-page consumer listing")?
+        let _ = remaining_ms(until)?
+        row_ok(1)
+    }
+}

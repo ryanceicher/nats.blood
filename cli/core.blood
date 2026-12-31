@@ -1,0 +1,86 @@
+namespace natscli
+
+priv fn cli_rtt(ns: u64, out: Output) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.format != .Json { return output_line("$ns ns")? }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("rtt_ns", ns)
+    w.end_object()
+    output_line(w.finish())?
+}
+
+priv fn cli_info(c: nats.Client, out: Output) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let info = nats.server_info(c)
+    let multipath = nats.multipath_tcp(c)
+    if out.format == .Json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("url", nats.connected_url(c))
+        w.field_str("server_name", info.name)
+        w.field_str("server_id", info.id)
+        w.field_str("version", info.version)
+        w.field_u64("client_id", info.client_id)
+        w.field_str("cluster", info.cluster)
+        w.field_str("account", info.account)
+        w.field_bool("headers", info.headers)
+        w.field_bool("jetstream", info.jetstream)
+        w.field_u64("api_level", info.api_level)
+        w.field_u64("max_payload", info.max_payload)
+        w.field_u64("server_count", nats.servers(c).len())
+        w.field_bool("websocket", info.websocket)
+        w.field_bool("compression", info.compression)
+        w.field_str("tls_version", info.tls_version)
+        if nats.tls_state(c) is .Some(t) {
+            w.field_str("cipher", t.cipher)
+            w.field_str("peer_sha256", t.peer_sha256)
+        }
+        match multipath {
+            .Some(enabled) => w.field_bool("mptcp", enabled),
+            .None => w.field_null("mptcp"),
+        }
+        w.end_object()
+        return output_line(w.finish())?
+    }
+    let mp = match multipath {
+        .Some(true) => "true", .Some(false) => "false", .None => "unknown",
+    }
+    let tls = if nats.tls_state(c) is .Some(t) {
+        " cipher=${t.cipher} peer_sha256=${t.peer_sha256}"
+    } else { "" }
+    output_line(single_line("${nats.connected_url(c)} ${info.name} ${info.version} id=${info.id} client=${info.client_id} cluster=${info.cluster} headers=${info.headers} jetstream=${info.jetstream} api_level=${info.api_level} max_payload=${info.max_payload} tls=${info.tls_version} account=${info.account} servers=${nats.servers(c).len()} ws=${info.websocket} compression=${info.compression} mptcp=$mp$tls"))?
+}
+
+priv fn cli_demo(mut c: nats.Client, out: Output, timeout_ms: u64)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let sid = nats.subscribe(mut c, "hello.*")?
+    nats.publish(mut c, "hello.blood", "Hello from Blood!")?
+    nats.flush(mut c)?
+    print_message(out, nats.next_for(mut c, sid, timeout_ms)?)?
+    nats.unsubscribe(mut c, sid)?
+    nats.flush(mut c)?
+}
+
+priv fn cli_sub(mut c: nats.Client, opts: nats.SubscriptionOptions, response: Option<str>, out: Output)
+    needs { nats.Network, std.sys.Stdio } fails { nats.Error, std.sys.IoError } {
+    let sid = nats.subscribe_with(mut c, opts)?
+    nats.flush(mut c)?
+    // This connection has just one subscription. If every delivery was
+    // dropped while awaiting PONG, the auto limit may have retired its SID.
+    let stats = nats.stats(c)
+    if stats.dropped != 0 {
+        let limit = if stats.memory_drops != 0 { "connection memory budget" } else { "subscription pending limit" }
+        fail nats.Error { kind: .SlowConsumer, sid, reason: "$limit exceeded, dropped ${stats.dropped} before subscription was ready" }
+    }
+    if nats.subscription_stats(c, sid)?.denied { fail nats.Error { kind: .Permission, reason: "server denied subscription" } }
+    std.sys.Stdio.eprintln("Subscribed to ${single_line(opts.subject)}")
+    for i in 0..opts.auto_limit {
+        let msg = nats.next(mut c)?
+        if response is .Some(text) {
+            if text == "--echo" {
+                nats.publish_headers(mut c, msg.reply, "", msg.headers, msg.data.view_of())?
+                nats.send_pending(mut c)?
+            } else { nats.respond(mut c, msg, text)? }
+        } else { print_message(out, msg)? }
+    }
+    nats.flush(mut c)?
+}

@@ -1,0 +1,2 @@
+// Source boundary. run.py overlays these white-box cases on a clean copy of lib.
+Package { name: "nats" }

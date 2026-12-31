@@ -1,0 +1,114 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/test/ordered.TestOrderedConsumerInfo js
+priv fn js_ordered_info() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let p = s.js.ordered_consumer(mut c, "foo", OrderedConfig {})?
+    let feed = p.into_messages(mut c, ConsumeOptions {})?
+    defer release_messages(mut c, move feed)
+    let name = s.js.consumer_info(mut c, feed.consumer)?.name
+    s.js.delete_consumer(mut c, feed.consumer)?
+    // Drive the empty pull for the same recovery window as Go's worker.
+    want_error(try feed.consume(mut c, 50) { _conn, _msg => .Continue }, .Timeout)?
+    let info = s.js.consumer_info(mut c, feed.consumer)?
+    check(info.name != name, "ordered consumer name unchanged after reset")?
+}
+
+// @go jetstream/test/ordered.TestOrderedConsumerNextMaxWait js
+priv fn js_ordered_next_wait() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let p = s.ordered_consumer(mut c, OrderedConfig {})?
+    defer release_ordered(mut c, move p)
+    want_error(try p.next_msg(mut c, 1000), .Timeout)?
+}
+
+priv fn send_ordered_thousand(o: Options) needs { Network } fails { Error } {
+    let c = connect_with(o)?
+    defer close(move c)
+    let js = JetStream {}
+    for _ in 0..1000 { let _ = js.publish(mut c, "FOO.A", "1")? }
+}
+
+// @go jetstream/test/ordered.TestOrderedConsumerNextOrder js
+priv fn js_ordered_next_order() needs { TestHost } fails { Error } {
+    let o = opts()?
+    let c = connect_with(o)?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    scope {
+        let writer = fork { send_ordered_thousand(o)? }
+        let received = try {
+            let p = s.ordered_consumer(mut c, OrderedConfig {})?
+            defer release_ordered(mut c, move p)
+            for i in 1..=1000 {
+                let md = p.next_msg(mut c, 5000)?.metadata()?
+                check(md.stream_seq == i, "expected $i, got ${md.stream_seq}")?
+            }
+        }
+        let sent = std.tasks.Task.join(move writer)
+        joined(move sent)?
+        joined(move received)?
+    }
+}
+
+priv fn stop_while_consuming(bus: SharedClient) fails { Error } {
+    wait_ms(500)?
+    bus.stop()
+}
+
+priv fn terminate_ordered(bus: SharedClient) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let _ = js.create_stream(stream_spec("foo", "FOO.*"))?
+        let p = js.ordered_consumer("foo", OrderedConfig {})?
+        let feed = p.into_messages_shared(ConsumeOptions {})?
+        defer { let _ = release_shared_messages(move feed) }
+        scope {
+            let stop = fork { stop_while_consuming(bus)? }
+            let result = try feed.consume(2000) { _msg => .Continue }
+            let stopped = std.tasks.Task.join(move stop)
+            joined(move stopped)?
+            want_error(result, .Closed)?
+            check(feed.is_closed(), "ordered consumer did not close on connection close")?
+        }
+    }
+}
+
+// @go jetstream/test/ordered.TestOrderedConsumerCloseConn js
+priv fn js_ordered_close() needs { TestHost } fails { Error } {
+    with_test_driver(opts()?) { bus => terminate_ordered(bus)? }?
+}
+
+priv fn check_ordered_prefix(mut c: Client, s: Stream, reset: bool) needs { Network } fails { Error } {
+    let p = s.ordered_consumer(mut c, OrderedConfig { name_prefix: "test" })?
+    let name = p.cached_info().name.clone()
+    let key = p.key()
+    let feed = p.into_messages(mut c, ConsumeOptions {})?
+    defer release_messages(mut c, move feed)
+    if reset {
+        s.js.delete_consumer(mut c, key)?
+        let _ = s.js.publish(mut c, "TEST.B", "msg")?
+        let _ = feed.consume(mut c, 2000) { _conn, msg =>
+            let md = msg.metadata()?
+            check(md.consumer == "test_2", "expected test_2, got ${md.consumer}")?
+            .Stop
+        }?
+    }
+    check(name == "test_1", "expected test_1, got $name")?
+}
+
+// @go jetstream/test/ordered.TestOrderedConsumerCustomPrefix js
+priv fn js_ordered_prefix() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "TEST.*")?
+    let errors = ""
+    go_row(mut errors, 0, try check_ordered_prefix(mut c, s, false))
+    go_row(mut errors, 1, try check_ordered_prefix(mut c, s, true))
+    check(errors.is_empty(), errors)?
+}

@@ -1,0 +1,117 @@
+namespace nats
+
+/// Subscription options for configuration assembled at runtime. Durations
+/// other than heartbeat are in nanoseconds, like ConsumerConfig.
+pub enum SubscriptionOption {
+    Stream(str), Bind(Consumer), Durable(str), Name(str), Subject(str),
+    DeliverySubject(str), Queue(str), Description(str),
+    Delivery(DeliverPolicy), StartSequence(u64), StartTime(str), Replay(ReplayPolicy),
+    Ack(AckPolicy), AckWait(u64), ManualAck, MaxDeliver(i64),
+    MaxWaiting(i64), MaxAckPending(i64), RateLimit(u64), InactiveThreshold(i64),
+    HeartbeatMs(u64), FlowControl, HeadersOnly,
+}
+
+/// A reusable subscription with explicit settings. When joining a durable,
+/// omitted policies inherit the server's values. Explicit defaults must match.
+pub struct SubscriptionPlan {
+    priv stream: str = "",
+    priv cfg: ConsumerConfig = ConsumerConfig {},
+    priv push_options: PushOptions = PushOptions {},
+    priv requested: RequestedPolicies = RequestedPolicies { delivery: false, ack: false, replay: false, allow_unfiltered: true },
+}
+
+priv fn select_stream(mut plan: SubscriptionPlan, stream: str) fails { Error } {
+    if stream.is_empty() { fail invalid("stream name is required") }
+    valid_name(stream)?
+    if !plan.stream.is_empty() && stream != plan.stream {
+        fail invalid("duplicate stream name (${plan.stream} and $stream)")
+    }
+    plan.stream = stream.clone()
+}
+
+priv fn select_consumer(mut plan: SubscriptionPlan, name: str, durable: bool) fails { Error } {
+    if name.is_empty() { fail invalid("consumer name is required") }
+    valid_name(name)?
+    let existing = subscription_name(plan.cfg)
+    if !existing.is_empty() && existing != name {
+        fail invalid("duplicate consumer names ($existing and $name)")
+    }
+    if durable {
+        if !plan.cfg.durable_name.is_empty() { fail invalid("option Durable set more than once") }
+        plan.cfg.durable_name = name.clone()
+    } else { plan.cfg.name = name.clone() }
+}
+
+priv fn select_policy(mut plan: SubscriptionPlan, delivery: DeliverPolicy) {
+    plan.requested.delivery = true
+    plan.cfg.deliver_policy = delivery
+    plan.cfg.opt_start_time = .None
+    plan.cfg.opt_start_seq = 0
+}
+
+pub fn SubscriptionPlan.new(options: [SubscriptionOption]) -> SubscriptionPlan fails { Error } {
+    let plan = SubscriptionPlan {}
+    for option in options {
+        match option {
+            .Stream(name) => select_stream(mut plan, name)?,
+            .Bind(key) => {
+                select_stream(mut plan, key.stream)?
+                select_consumer(mut plan, key.name, false)?
+                plan.push_options.bind_only = true
+            },
+            .Durable(name) => select_consumer(mut plan, name, true)?,
+            .Name(name) => select_consumer(mut plan, name, false)?,
+            .Subject(subject) => {
+                validate_subject(subject, true)?
+                plan.cfg.filter_subject = subject.clone()
+            },
+            .DeliverySubject(subject) => {
+                validate_subject(subject, false)?
+                plan.cfg.deliver_subject = subject.clone()
+            },
+            .Queue(group) => {
+                validate_subject(group, false)?
+                plan.cfg.deliver_group = group.clone()
+            },
+            .Description(text) => plan.cfg.description = text.clone(),
+            .Delivery(policy) => select_policy(mut plan, policy),
+            .StartSequence(seq) => {
+                select_policy(mut plan, .ByStartSequence)
+                plan.cfg.opt_start_seq = seq
+            },
+            .StartTime(time) => {
+                select_policy(mut plan, .ByStartTime)
+                plan.cfg.opt_start_time = .Some(time.clone())
+            },
+            .Replay(policy) => { plan.requested.replay = true; plan.cfg.replay_policy = policy },
+            .Ack(policy) => { plan.requested.ack = true; plan.cfg.ack_policy = policy },
+            .AckWait(ns) => plan.cfg.ack_wait = ns,
+            .ManualAck => plan.push_options.manual_ack = true,
+            .MaxDeliver(n) => plan.cfg.max_deliver = n,
+            .MaxWaiting(n) => plan.cfg.max_waiting = n,
+            .MaxAckPending(n) => plan.cfg.max_ack_pending = n,
+            .RateLimit(rate) => plan.cfg.rate_limit_bps = rate,
+            .InactiveThreshold(ns) => {
+                if ns < 0 { fail invalid("invalid InactiveThreshold, must be nonnegative") }
+                plan.cfg.inactive_threshold = ns.to_u64()
+            },
+            .HeartbeatMs(ms) => {
+                if ms > 86400000 { fail invalid("heartbeat exceeds one day") }
+                plan.cfg.idle_heartbeat = ms * 1000000
+            },
+            .FlowControl => plan.cfg.flow_control = true,
+            .HeadersOnly => plan.cfg.headers_only = true,
+        }
+    }
+    plan
+}
+
+pub fn SubscriptionPlan.push(plan: SubscriptionPlan, js: JetStream, mut c: Client)
+    -> PushSubscription needs { Network } fails { Error } {
+    managed_push_selected(js, mut c, plan.stream, plan.cfg, plan.push_options, plan.requested)?
+}
+
+pub fn SubscriptionPlan.pull(plan: SubscriptionPlan, js: JetStream, mut c: Client)
+    -> PullConsumer needs { Network } fails { Error } {
+    managed_pull_selected(js, mut c, plan.stream, plan.cfg, plan.requested, plan.push_options.bind_only)?
+}

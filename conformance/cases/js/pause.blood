@@ -1,0 +1,114 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn future_timestamp(ms: i64) -> str needs { std.sys.Clock } fails { Error } {
+    let at = std.time.add(std.sys.Clock.wall(), std.time.millis(ms)) catch { _ => fail invalid("clock overflow") }
+    std.time.format_rfc3339(at)
+}
+
+// @go jetstream/test/stream.TestPauseConsumer js
+priv fn js_stream_pause_consumer() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    let until = future_timestamp(60000)?
+    let cfg = ConsumerConfig { durable_name: "durr", ack_policy: .All, description: "desc", pause_until: .Some(until.clone()) }
+    let _ = s.create_or_update_consumer(mut c, cfg)?
+    let info = s.consumer_info(mut c, "durr")?
+    check(info.paused && info.pause_remaining > 0, "initial pause ignored")?
+    row_ok(0)
+    api_failure(try s.pause_consumer(mut c, "durr1", until), .NotFound, 10014)?
+    row_ok(1)
+    cfg.durable_name = "durr2"
+    cfg.pause_until = .None
+    let _ = s.create_or_update_consumer(mut c, cfg)?
+    check(!s.consumer_info(mut c, "durr2")?.paused, "unexpected initial pause")?
+    let paused = s.pause_consumer(mut c, "durr2", until)?
+    check(paused.paused && paused.pause_remaining > 0 && paused.pause_until == until, "pause did not match $until")?
+    row_ok(2)
+    cfg.durable_name = "durr3"
+    cfg.pause_until = .Some(future_timestamp(1200000)?)
+    let _ = s.create_or_update_consumer(mut c, cfg)?
+    check(s.consumer_info(mut c, "durr3")?.paused, "expected durr3 paused")?
+    let resumed = s.resume_consumer(mut c, "durr3")?
+    check(!resumed.paused && resumed.pause_remaining == 0, "resume failed")?
+    row_ok(3)
+}
+
+// @go jetstream/test/consumer.TestJetStreamPauseAndResumeConsumer js
+priv fn js_pause_and_resume() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let p = test_pull(mut c, s, "cons")?
+    let until = future_timestamp(60000)?
+    let paused = s.js.pause_consumer(mut c, p.key, until)?
+    check(paused.paused && paused.pause_remaining > 0, "expected pause")?
+    row_ok(0)
+    let resumed = s.js.resume_consumer(mut c, p.key)?
+    check(!resumed.paused && resumed.pause_remaining == 0, "expected resume")?
+    row_ok(1)
+    let key = port_consumer("", "cons")
+    want_error(try s.js.pause_consumer(mut c, key, until), .Invalid)?
+    row_ok(2)
+    want_error(try s.js.resume_consumer(mut c, key), .Invalid)?
+    row_ok(3)
+}
+
+priv fn reset_fixture(mut c: Client) -> Stream needs { Network } fails { Error } {
+    let s = test_stream(mut c, "TEST", "foo")?
+    for i in 0..10 { let _ = s.js.publish(mut c, "foo", "msg-$i")? }
+    s
+}
+
+priv fn check_reset(mut c: Client, mut p: PullConsumer, info: ConsumerInfo, seq: u64) needs { Network } fails { Error } {
+    check(info.reset_seq == seq && info.name == "cons" && info.num_pending == 11 - seq,
+          "reset to ${info.reset_seq} with ${info.num_pending} pending")?
+    let next = p.fetch(mut c, FetchOptions {})?
+    next.check()?
+    check(next.messages.len() == 1 && next.messages[0].metadata()?.stream_seq == seq, "first message after reset")?
+}
+
+// @go jetstream/test/consumer.TestJetStreamResetConsumer js
+// @go jetstream/test/stream.TestStreamResetConsumer js
+// @go jetstream/test/stream.TestStreamResetConsumerToSequence js
+priv fn js_reset_delivery() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = reset_fixture(mut c)?
+    let api = port_id().ends_with("TestJetStreamResetConsumer")
+    let exact = port_id().ends_with("ToSequence")
+    let cfg = ConsumerConfig { durable_name: "cons" }
+    let p = s.js.bind_pull(if api { s.js.create_consumer(mut c, "TEST", cfg)? } else { s.create_or_update_consumer(mut c, cfg)? })?
+    if !exact {
+        let before = p.fetch(mut c, FetchOptions { batch: 5 })?
+        before.check()?
+        check(before.messages.len() == 5, "expected five unacknowledged messages")?
+        let reset = if api { s.js.reset_consumer(mut c, p.key, 0)? } else { s.reset_consumer(mut c, "cons", 0)? }
+        check_reset(mut c, mut p, reset, 1)?
+        if api { row_ok(0) }
+    }
+    if api || exact {
+        let reset = if api { s.js.reset_consumer(mut c, p.key, 7)? } else { s.reset_consumer(mut c, "cons", 7)? }
+        check_reset(mut c, mut p, reset, 7)?
+        if api { row_ok(1) }
+    }
+    if api {
+        let key = port_consumer("", "cons")
+        want_error(try s.js.reset_consumer(mut c, key, 0), .Invalid)?
+        row_ok(2)
+        want_error(try s.js.reset_consumer(mut c, key, 1), .Invalid)?
+        row_ok(3)
+    }
+}
+
+// @go jetstream/test/stream.TestStreamResetConsumerInvalidReset js
+priv fn js_invalid_consumer_reset() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = reset_fixture(mut c)?
+    let _ = s.create_or_update_consumer(mut c, ConsumerConfig {
+        durable_name: "cons", deliver_policy: .ByStartSequence, opt_start_seq: 5,
+    })?
+    api_failure(try s.reset_consumer(mut c, "cons", 3), .JetStream, 10204)?
+}

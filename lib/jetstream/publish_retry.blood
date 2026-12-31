@@ -1,0 +1,84 @@
+namespace nats
+
+@derive(Copy)
+priv struct PublishRetry {
+    attempts: u64,
+    wait_ms: u64,
+}
+
+priv fn default_retry(js: JetStream) -> PublishRetry {
+    PublishRetry { attempts: js.publish_retries, wait_ms: js.retry_wait_ms }
+}
+
+priv fn publication_retry(js: JetStream, opts: PublishOptions) -> PublishRetry fails { Error } {
+    if opts.retry_wait_ms is .Some(ms) && (ms == 0 || ms > 86400000) {
+        fail invalid("retry wait must be between 1 ms and one day")
+    }
+    PublishRetry {
+        attempts: opts.retry_attempts ?? js.publish_retries,
+        wait_ms: opts.retry_wait_ms ?? js.retry_wait_ms,
+    }
+}
+
+// Batch sequence numbers and commit requests are not independent publishes.
+priv fn batch_headers(opts: PublishOptions) -> Headers fails { Error } {
+    if opts.retry_attempts.is_some() || opts.retry_wait_ms.is_some() {
+        fail invalid("per-message retries are unavailable within a batch commit")
+    }
+    publication_headers(opts)?
+}
+
+priv struct RetainedPublish {
+    message: Message,
+    remaining: u64 = 0,
+    wait_ms: u64 = 0,
+    scheduled: bool = false,
+}
+
+// Compare due times first and keep ticket order for simultaneous retries.
+@derive(Copy, std.Eq, std.Ord)
+priv struct RetryTicket {
+    due: u64,
+    id: u64,
+}
+
+priv fn schedule_retry(mut p: PublishWindow, id: u64) -> bool needs { std.sys.Clock } {
+    let .Ok(i) = try p.retries.index_of(id) else { return false }
+    let values = p.retries.values_view_mut()
+    if values[i].scheduled { return true }
+    if values[i].remaining == 0 { return false }
+    values[i].scheduled = true
+    let due = deadline_ms(values[i].wait_ms)
+    // Late successes can leave stale timers. Rebuild only when the heap is
+    // at least twice the configured window, so cleanup stays amortized.
+    if p.schedule.len() >= 2 * p.context.max_pending {
+        let old = std.mem.replace(mut p.schedule, std.BinaryHeap.new())
+        let entries = old.into_vec()
+        entries.retain { entry => p.deadlines.contains(entry.value.id) }
+        p.schedule = std.BinaryHeap.from_vec(move entries)
+    }
+    p.schedule.push(std.Reverse.new(RetryTicket { id, due }))
+    true
+}
+
+priv fn retry_step(mut p: PublishWindow, until: u64) -> TicketStep needs { std.sys.Clock } {
+    while p.schedule.peek_cloned() is .Some(next) {
+        let id = next.value.id
+        let due = next.value.due
+        let .Some(expires) = p.deadlines.get_cloned(id) else {
+            let _ = p.schedule.pop()
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= until { return .Read(until) }
+        if due > now { return .Read(std.num.min(until, due)) }
+        let _ = p.schedule.pop()
+        if now >= expires { continue }
+        let .Ok(i) = try p.retries.index_of(id) else { continue }
+        let values = p.retries.values_view_mut()
+        values[i].scheduled = false
+        values[i].remaining -= 1
+        return .Retry(id)
+    }
+    .Read(until)
+}

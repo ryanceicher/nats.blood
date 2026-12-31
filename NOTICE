@@ -1,0 +1,9 @@
+NATS for Blood
+Copyright 2026 NATS for Blood contributors
+
+This is an independent community project.
+
+The conformance suite contains tests and fixtures adapted from nats.go
+v1.56.0, Copyright 2012-2026 The NATS Authors, under the Apache License,
+Version 2.0. The originals are at https://github.com/nats-io/nats.go.
+See conformance/LICENSE and conformance/upstream.tsv.

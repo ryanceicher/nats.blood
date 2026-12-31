@@ -1,0 +1,76 @@
+namespace natscli
+
+// Compare one continuously replenished individual-ack window against fast
+// ingestion on the same stream type. Both runs include the final confirmation.
+priv fn rolling_ingest(js: nats.JetStream, mut c: nats.Client, subject: str, mut data: std.bytes.Bytes,
+                       offset: u64, count: u64, window: u64) needs { nats.Network } fails { nats.Error } {
+    let p = js.publisher(mut c)?
+    defer nats.release_publisher(mut c, move p)
+    let done: u64 = 0
+    for i in 1..count + 1 {
+        if i > window {
+            done += 1
+            let ack = p.wait_ack(mut c, done)?
+            if ack.seq != offset + done || ack.duplicate { fail invalid("rolling ingest sequence mismatch") }
+        }
+        data.put_u64_le(0, offset + i)
+        let ticket = p.publish(mut c, subject, data.view_of())?
+        if ticket != i { fail invalid("rolling ingest ticket mismatch") }
+    }
+    while done < count {
+        done += 1
+        let ack = p.wait_ack(mut c, done)?
+        if ack.seq != offset + done || ack.duplicate { fail invalid("rolling ingest final sequence mismatch") }
+    }
+}
+
+priv fn ingest(js: nats.JetStream, mut c: nats.Client, stream: str, subject: str, mode: str,
+               mut data: std.bytes.Bytes, offset: u64, count: u64, window: u64) needs { nats.Network } fails { nats.Error } {
+    if mode == "rolling" {
+        rolling_ingest(js, mut c, subject, mut data, offset, count, window)?
+        return
+    }
+    let opts = nats.FastOptions {
+        max_flow: if window == 1 { 1 } else { window / 2 },
+        outstanding: if window == 1 { 1 } else { 2 },
+    }
+    let b = js.begin_fast(mut c, stream, opts)?
+    defer nats.release_fast(mut c, move b)
+    for i in 1..count + 1 {
+        data.put_u64_le(0, offset + i)
+        b.append(mut c, subject, data.view_of())?
+    }
+    let final_ack = b.commit(mut c)?
+    if final_ack.ack.count != count || final_ack.ack.seq != offset + count || final_ack.status.rejected != 0 {
+        fail invalid("fast ingest sequence mismatch")
+    }
+}
+
+priv fn benchmark_ingest(js: nats.JetStream, mut c: nats.Client, name: str, subject: str,
+                         mode: str, total: u64, size: u64, window: u64)
+    needs { nats.Network, std.sys.Stdio, std.sys.Env } fails { nats.Error, std.sys.IoError } {
+    let cfg = nats.StreamConfig {
+        name: name.clone(), subjects: [subject.clone()], storage: bench_storage(), allow_batched: .Some(true),
+    }
+    let _ = js.create_stream(mut c, cfg)?
+    defer cleanup_bench(js, mut c, name)
+    let data = std.bytes.Bytes.new()
+    data.resize(size, 120)
+    let warm = std.num.min(1024, 1048576 / size)
+    ingest(js, mut c, name, subject, mode, mut data, 0, warm, window)?
+    nats.flush(mut c)?
+    let start = std.perf.now_ns()
+    ingest(js, mut c, name, subject, mode, mut data, warm, total, window)?
+    nats.flush(mut c)?
+    let elapsed = std.perf.now_ns() - start
+    let state = js.stream_info(mut c, name)?.state
+    if state.messages != total + warm || state.last_seq != total + warm { fail invalid("stream count mismatch") }
+    for i in [warm + 1, warm + total / 2 + 1, warm + total] {
+        let stored = js.get_msg(mut c, name, i)?
+        data.put_u64_le(0, i)
+        if stored.subject != subject || !std.bytes.eq(stored.data.view_of(), data.view_of()) {
+            fail invalid("wrong stored payload")
+        }
+    }
+    std.sys.Stdio.write_out("$total $elapsed 0 0\n")?
+}

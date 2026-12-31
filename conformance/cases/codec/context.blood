@@ -1,0 +1,123 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+@derive(Copy, std.Json)
+priv struct PortResponse { code: u64 }
+
+priv fn encoded_request(bus: SharedClient, ctx: Option<RequestContext>, subject: str, text: str)
+    -> PortResponse needs { std.sys.Clock } fails { Error } {
+    let ec = EncodedClient.new(.Some(bus), "json")?
+    let source = Binding.single(JsonValue { value: PortBody { message: text.clone() } })
+    let response = ec.request_with_context<JsonValue<PortBody>, JsonValue<PortResponse>>(ctx, subject, source)?
+    response.value
+}
+
+priv fn respond_encoded(bus: SharedClient, sid: u64, expected: str, ms: u64)
+    needs { std.sys.Clock } fails { Error } {
+    let m = bus.next_for(sid, 1500)?
+    check(m.decode_json<PortBody>()?.message == expected, "encoded request content")?
+    wait_ms(ms)?
+    let ec = EncodedClient.new(.Some(bus), "json")?
+    ec.publish(m.reply, Binding.single(JsonValue { value: PortResponse { code: 200 } }))?
+}
+
+priv fn encoded_call(bus: SharedClient, sid: u64, subject: str, ctx: RequestContext)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    scope {
+        let service = fork { respond_encoded(bus, sid, "Hello", 40)? }
+        let outcome = try encoded_request(bus, .Some(ctx), subject, "Hello")
+        joined(std.tasks.Task.join(move service))?
+        check(joined(move outcome)?.code == 200, "expected response code 200")?
+    }
+}
+
+priv fn encoded_deadline(bus: SharedClient, cancel: bool) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let subject = if cancel { "fast" } else { "slow" }
+    let sid = bus.subscribe(subject)?
+    let ctx = RequestContext.after_ms(100)
+    encoded_call(bus, sid, subject, ctx)?
+    if cancel {
+        scope {
+            std.tasks.scope_token().cancel()
+            for _ in 0..2 {
+                want_error(try encoded_request(bus, .Some(ctx), subject, "Hello"), .Cancelled)?
+            }
+        }
+    } else {
+        encoded_call(bus, sid, subject, ctx)?
+        want_error(try encoded_call(bus, sid, subject, ctx), .DeadlineExceeded)?
+        want_error(try encoded_request(bus, .Some(ctx), subject, "Hello"), .DeadlineExceeded)?
+    }
+    bus.flush()?
+    check(bus.subscription_stats(sid)?.queued == 0, "expired or cancelled request leaked onto the wire")?
+}
+
+// @go test/enc.TestContextEncodedRequestWithTimeout core
+// @go test/enc.TestContextEncodedRequestWithTimeoutCanceled core
+// @go test/enc.TestContextEncodedRequestWithDeadline core
+priv fn enc_timeout() needs { TestHost } fails { Error } {
+    let cancel = port_id().ends_with("Canceled")
+    with_shared(opts()?, SharedOptions {}) { bus => encoded_deadline(bus, cancel)? }?
+}
+
+priv fn reset_on_slower(bus: SharedClient, sid: u64, timer: std.sync.Atomic<u64>)
+    needs { std.sys.Clock } fails { Error } {
+    for _ in 0..10 {
+        let m = bus.next_for(sid, 1000)?
+        check(m.decode_json<PortBody>()?.message == "World", "slower request")?
+        timer.store(deadline_ms(100), .Release)
+        wait_ms(90)?
+        bus.respond_json(m, PortResponse { code: 200 })?
+    }
+}
+
+priv fn encoded_cancellation(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let slow = bus.subscribe("slow")?
+    let slower = bus.subscribe("slower")?
+    let expiry = std.sync.Atomic.new(deadline_ms(100))
+    defer { let _ = std.sync.Atomic.into_inner(move expiry) }
+    scope {
+        let token = std.tasks.scope_token()
+        let timer = fork {
+            loop {
+                let current = expiry.load(.Acquire)
+                if std.sys.Clock.now() >= current {
+                    if expiry.load(.Acquire) == current { token.cancel(); break }
+                } else if token.wait_timeout(remaining(current) ?? 1) { break }
+            }
+        }
+        let server = fork { reset_on_slower(bus, slower, expiry)? }
+        let trial = try {
+            for _ in 0..2 { encoded_call(bus, slow, "slow", .Scoped)? }
+            for _ in 0..10 {
+                let r = encoded_request(bus, .Some(.Scoped), "slower", "World")?
+                check(r.code == 200, "unexpected slower response")?
+            }
+            let late = try encoded_request(bus, .Some(.Scoped), "slow", "Hello")
+            want_error(late, .Cancelled)?
+        }
+        token.cancel()
+        std.tasks.Task.join_ok(move timer)
+        let served = std.tasks.Task.join(move server)
+        joined(move trial)?
+        joined(move served)?
+    }
+}
+
+// @go test/enc.TestContextEncodedRequestWithCancel core
+priv fn enc_cancel() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => encoded_cancellation(bus)? }?
+}
+
+// @go test/enc.TestEncodedContextInvalid reject-core
+priv fn enc_nil_context() needs { TestHost } fails { Error } {
+    type_rejected("optional_timeout", "type_mismatch")?
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let sid = bus.subscribe("slow")?
+        let r = try encoded_request(bus, .None, "slow", "Hello")
+        let .Err(e) = r else { fail invalid("nil context accepted") }
+        check(e.kind == .Invalid && e.reason == "invalid context", "wrong invalid context error")?
+        bus.flush()?
+        check(bus.subscription_stats(sid)?.queued == 0, "request sent with nil context")?
+    }?
+}

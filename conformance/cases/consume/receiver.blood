@@ -1,0 +1,93 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn graceful_reader(r: MessageReceiver, read: std.sync.WaitFlag) needs { Messaging, std.sys.Clock } fails { Error } {
+    for i in 1..=5 {
+        let .Some(m) = r.next(5000)? else { fail invalid("closed before message $i") }
+        check(m.text()? == "m$i", "order at $i")?
+        m.ack_shared()?
+    }
+    read.notify_all()
+    check(r.next(5000)?.is_none(), "expected closed while waiting for message six")?
+}
+
+priv fn interrupt_idle_reader(r: MessageReceiver, drain: bool)
+    needs { Messaging, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let read = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move read)
+    scope {
+        let task = fork { graceful_reader(r, read)? }
+        let ready = read.wait_timeout(5000000000)
+        let delay = try wait_ms(10)
+        if drain { r.drain() } else { r.stop() }
+        joined(std.tasks.Task.join(move task))?
+        joined(move delay)?
+        check(ready && r.is_closed() && r.wait_closed(5000), "reader did not close")?
+    }
+}
+
+priv fn timed_delivery(mut m: Message, started: std.sync.WaitFlag, delay: u64, count: std.sync.Atomic<u64>)
+    needs { Messaging } fails { Error } {
+    started.notify_all()
+    wait_ms(delay)?
+    m.ack_shared()?
+    let n = count.fetch_add(1, .AcqRel) + 1
+    check(m.text()? == "m$n", "out of order at $n")?
+}
+
+priv fn timed_reader(r: MessageReceiver, callbacks: bool, started: std.sync.WaitFlag, delay: u64, count: std.sync.Atomic<u64>)
+    needs { Messaging, std.sys.Clock } fails { Error } {
+    if callbacks {
+        let received = r.consume(2000, { _r, _e => }) { m =>
+            timed_delivery(mut m, started, delay, count)?
+            .Continue
+        }?
+        check(received == count.load(.Acquire), "callback count")?
+    } else {
+        while r.next(2000)? is .Some(m) { timed_delivery(mut m, started, delay, count)? }
+    }
+}
+
+// Stop or drain on the controlling task while the slow handler is asleep.
+priv fn parallel_control(r: MessageReceiver, row: str, callbacks: bool)
+    needs { Messaging, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let drain = row.contains("drain")
+    let delay = if row == "stop" { 80u64 } else { 50u64 }
+    let count = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move count) }
+    let started = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move started)
+    scope {
+        let task = fork { timed_reader(r, callbacks, started, delay, count)? }
+        let ready = started.wait_timeout(2000000000)
+        let before = try wait_ms(100)
+        if drain { r.drain() } else { r.stop() }
+        let after = try { if row == "stop" || row == "already closed" { wait_ms(100)? } }
+        let closed = r.wait_closed(5000)
+        let at_close = count.load(.Acquire)
+        joined(std.tasks.Task.join(move task))?
+        joined(move before)?
+        joined(move after)?
+        check(ready && closed && r.is_closed() && r.next(1000)?.is_none(), "expected closed iterator")?
+        let n = count.load(.Acquire)
+        if callbacks { check(n == at_close, "callback still running after close")? }
+        if drain { check(n == 5, "drained $n of 5")? }
+        else if row == "stop" { check(n == 2, "received $n before stop")? }
+        else { check(n >= 1 && n <= 3, "expected 1 to 3, got $n")? }
+    }
+}
+
+priv fn control_readers(bus: SharedClient, p: PullConsumer, row: str, callbacks: bool) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let feed = p.messages_shared(ConsumeOptions {})?
+        with_receiver(feed.receiver(128)) { r =>
+            if row.starts_with("graceful") { interrupt_idle_reader(r, row == "graceful drain")? }
+            else { parallel_control(r, row, callbacks)? }
+        }?
+    }
+}
+
+priv fn test_feed_control(mut c: Client, p: PullConsumer, row: str, callbacks: bool) needs { TestHost } fails { Error } {
+    push_five(mut c, p.js)?
+    with_shared(opts()?, SharedOptions {}) { bus => control_readers(bus, p, row, callbacks)? }?
+}

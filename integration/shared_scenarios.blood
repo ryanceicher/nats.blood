@@ -1,0 +1,310 @@
+namespace verify
+
+priv fn result_ok(result: Result<(), nats.Error>) fails { nats.Error } {
+    if result is .Err(e) { fail e.clone() }
+}
+
+priv fn request_loop(bus: nats.SharedClient, id: u64, count: u64)
+    needs { std.sys.Clock } fails { nats.Error } {
+    for i in 0..count {
+        let text = "worker-$id-$i"
+        let m = bus.request("work.echo", text, 2000)?
+        expect(m.text()? == text, "crossed shared client replies")?
+    }
+}
+
+priv fn respond_loop(bus: nats.SharedClient, sid: u64, count: u64)
+    needs { std.sys.Clock } fails { nats.Error } {
+    for _ in 0..count {
+        let m = bus.next_for(sid, 2000)?
+        bus.respond(m, m.data.view_of())?
+    }
+}
+
+priv fn shared_examples(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    expect(bus.server_info()?.headers, "shared handshake")?
+    let sid = bus.queue_subscribe("work.echo", "workers")?
+    let idle = bus.subscribe("idle")?
+    bus.flush()?
+    let n: u64 = 100
+    scope {
+        let responder = fork { respond_loop(bus, sid, 3 * n)? }
+        let a = fork { request_loop(bus, 1, n)? }
+        let b = fork { request_loop(bus, 2, n)? }
+        let c = fork { request_loop(bus, 3, n)? }
+        let timeout = try bus.next_for(idle, 40)
+        let r1 = std.tasks.Task.join(move a)
+        let r2 = std.tasks.Task.join(move b)
+        let r3 = std.tasks.Task.join(move c)
+        let r4 = std.tasks.Task.join(move responder)
+        result_ok(r1)?
+        result_ok(r2)?
+        result_ok(r3)?
+        result_ok(r4)?
+        expect(timeout is .Err(nats.Error { kind: .Timeout, .. }), "shared read deadline")?
+    }
+    expect(bus.subscription_stats(sid)?.delivered == 3 * n, "shared deliveries")?
+    bus.unsubscribe(sid)?
+    bus.flush()?
+    let missing = try bus.request("work.echo", "", 500)
+    expect(missing is .Err(nats.Error { kind: .NoResponders, .. }), "shared 503")?
+    bus.auto_unsubscribe(idle, 1)?
+    bus.post("idle", "posted")?
+    bus.flush()?
+    expect(bus.next_for(idle, 2000)?.text()? == "posted", "async publication")?
+    expect(bus.stats()?.in_msgs == 6 * n + 2, "shared stats")?
+}
+
+priv fn shared_reconnect(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("any")?
+    let old = bus.server_info()?.id
+    bus.flush()?
+    scope {
+        let waiting = fork { bus.next_for(sid, 2500)? }
+        let reconnect = try bus.force_reconnect(1500)
+        let posted = try bus.publish("any", "after reconnect")
+        let value = std.tasks.Task.join(move waiting)
+        result_ok(reconnect)?
+        result_ok(posted)?
+        let .Ok(m) = value else { fail invalid("shared read across reconnect") }
+        expect(m.text()? == "after reconnect", "shared reconnect message")?
+    }
+    expect(old != bus.server_info()?.id && bus.stats()?.reconnects == 1, "shared handover")?
+    let seen = false
+    while bus.next_event() is .Some(e) { if e.kind == .Reconnected { seen = true } }
+    expect(seen, "no reconnect event")?
+}
+
+priv fn shared_slow(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    let sid = bus.subscribe("queued")?
+    for _ in 0..64 { bus.post("queued", "msg")? }
+    bus.flush()?
+    let info = bus.subscription_stats(sid)?
+    expect(info.queued == 3 && info.dropped == 61, "shared pending limits")?
+    let slow = false
+    while bus.next_event() is .Some(e) { if e.kind == .SlowConsumer { slow = true } }
+    expect(slow, "shared slow subscriber event")?
+    expect((try bus.next_for(sid, 1000)) is .Err(nats.Error { kind: .SlowConsumer, .. }), "missing drop notification")?
+    for _ in 0..3 { let _ = bus.next_for(sid, 1000)? }
+    expect(bus.stats()?.pending_msgs == 0, "shared pending stats")?
+    let bad = try bus.publish("bad.*", "x")
+    expect(bad is .Err(nats.Error { kind: .Invalid, .. }), "shared publish validation")?
+    bus.flush()?
+}
+
+priv fn shared_idle(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    bus.flush()?
+    std.sys.Clock.sleep(std.time.millis(320))
+    bus.flush()?
+}
+
+priv fn shared_scenarios(mode: str) needs { nats.Network, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { nats.Error } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        randomize: false, max_reconnect: 2, reconnect_wait_ms: 20, reconnect_jitter_ms: 0,
+        ping_interval_ms: 100, max_pings: 10,
+    }
+    if mode == "shared-suspended-publish" { suspended_publish(opts)?; return }
+    if mode == "shared-permissions" { opts.permission_err_on_subscribe = true }
+    if mode.starts_with("shared-pressure-") {
+        if mode.starts_with("shared-pressure-burst") {
+            opts.max_pending_memory = 1024
+            opts.ping_interval_ms = 0
+        } else if !mode.ends_with("-bytes") && !mode.ends_with("-retained") { opts.max_pending_memory = 1 }
+        if mode.ends_with("-legacy") { opts.legacy_requests = true }
+    }
+    if mode == "shared-slow" { opts.pending_messages = 3 }
+    if mode == "shared-managed" { opts.pending_messages = 7; opts.subscription_ack_limit = 9 }
+    if mode == "shared-pubqueue-tiny" { opts.max_payload = 1024 }
+    if mode == "shared-lost" { opts.max_reconnect = 0 }
+    if mode == "shared-cluster" { opts.max_reconnect = 20; opts.ping_interval_ms = 2000 }
+    if mode == "shared-index" { opts.ping_interval_ms = 0; opts.pending_bytes = 1 }
+    // In the delayed delivery scripts the PING after UNSUB must be the explicit flush.
+    if mode == "shared-long-fetch" || mode == "shared-long-prefetch" { opts.ping_interval_ms = 0 }
+    if mode == "shared-legacy" || mode == "shared-futures-legacy" { opts.legacy_requests = true }
+    if mode.ends_with("late-drain") { opts.ping_interval_ms = 0 }
+    if mode.ends_with("handover") { opts.ping_interval_ms = 0; opts.max_reconnect = 0 }
+    if mode == "shared-backoff" || mode == "shared-replace" {
+        opts.max_reconnect = 20
+        opts.reconnect_wait_ms = 5000
+    }
+    let settings = nats.SharedOptions { capacity: 128, timeout_ms: 2000 }
+    if mode.ends_with("-tiny") { settings.max_queued_bytes = 2048 }
+    if mode == "shared-long-fetch" { settings.timeout_ms = 150 }
+    let bus = nats.SharedClient.with_options(settings)?
+    defer nats.release_shared(move bus)
+    if mode == "shared-auth" { shared_auth_failure(bus, opts)?; return }
+    scope {
+        let driver = fork { bus.run(opts)? }
+        if mode == "shared-cancel" {
+            let ready = try bus.flush()
+            std.tasks.Task.cancel(move driver)
+            result_ok(ready)?
+        } else {
+            let outcome = try {
+                if mode == "shared-reconnect" { shared_reconnect(bus)? }
+                else if mode == "shared-cluster" { shared_cluster(bus)? }
+                else if mode == "shared-listing" { shared_listing(bus)? }
+                else if mode == "shared-index" { shared_requests(bus)? }
+                else if mode == "shared-batch" { shared_core_batch(bus)? }
+                else if mode == "shared-js-batch" { shared_js_batch(bus)? }
+                else if mode == "shared-pubqueue" { shared_pubqueue(bus)? }
+                else if mode == "shared-pubqueue-tiny" { shared_small_queue(bus)? }
+                else if mode.starts_with("shared-futures") { shared_futures(bus)? }
+                else if mode == "shared-request-drain" { interrupted_requests(bus, true)? }
+                else if mode == "shared-request-reconnect" { interrupted_requests(bus, false)? }
+                else if mode.ends_with("handover") {
+                    force_in_flight(bus, std.sys.Env.var("NATS_NEXT") ?? "", mode == "shared-abort-handover")?
+                }
+                // Flush the deferred release before stop() can abandon the final write.
+                else if mode == "shared-long-fetch" { long_shared_fetch(bus)?; bus.flush()? }
+                else if mode == "shared-long-prefetch" { long_prefetch(bus)?; bus.flush()? }
+                else if mode == "shared-receiver-hb" { receiver_heartbeat(bus)? }
+                else if mode == "shared-hb" || mode == "shared-lost" { shared_fault(bus, mode == "shared-lost")? }
+                else if mode == "shared-permissions" { shared_permissions(bus)? }
+                else if mode == "shared-replace" { shared_replace(bus, std.sys.Env.var("NATS_NEXT") ?? "")? }
+                else if mode == "shared-waiters" { shared_waiters(bus)? }
+                else if mode == "shared-cancellation" { shared_cancellation(bus)? }
+                else if mode == "shared-race" { shared_delivery_race(bus)? }
+                else if mode == "shared-channels" { shared_channels(bus)? }
+                else if mode == "shared-barrier" { barrier_scenario(bus)? }
+                else if mode == "shared-gather" { shared_gather(bus)? }
+                else if mode == "shared-managed" { shared_managed(bus, opts)? }
+                else if mode == "shared-push" { shared_push(bus)? }
+                else if mode == "shared-ordered-push" { shared_ordered_push(bus)? }
+                else if mode == "shared-backup" { shared_backup(bus)? }
+                else if mode == "shared-handles" { shared_handles(bus)? }
+                else if mode == "shared-direct" { shared_direct(bus)? }
+                else if mode == "shared-window" { shared_window(bus)? }
+                else if mode == "shared-atomic" || mode == "shared-atomic-tiny" { shared_atomic(bus)? }
+                else if mode == "shared-fast" || mode == "shared-fast-tiny" { shared_fast(bus)? }
+                else if mode == "shared-fast-wire" { shared_fast_wire(bus)? }
+                else if mode == "shared-receipts" { shared_receipt_checks(bus)? }
+                else if mode == "shared-service" { shared_services(bus)? }
+                else if mode == "shared-service-pool" { service_pool(bus)? }
+                else if mode == "shared-micro-drain" { shared_micro_drain(bus)? }
+                else if mode == "shared-serve-go" { serve_shared_go(bus)? }
+                else if mode == "shared-service-limits" { shared_service_limits(bus, false)? }
+                else if mode == "shared-service-denied" { shared_service_limits(bus, true)? }
+                else if mode == "shared-callbacks" { shared_callbacks(bus)? }
+                else if mode == "shared-feeds" { shared_iterators(bus)? }
+                else if mode == "shared-receiver" { shared_receiver(bus)? }
+                else if mode == "shared-pull" { shared_pull(bus)? }
+                else if mode.starts_with("shared-priority") { shared_rolling_priority(bus, mode.ends_with("-bad"))? }
+                else if mode.starts_with("shared-pair") { shared_priority_pair(bus, mode)? }
+                else if mode == "shared-prefetch" { shared_prefetch(bus)? }
+                else if mode.starts_with("shared-retry-pull") { shared_retry_reader(bus, mode.ends_with("-stream"))? }
+                else if mode == "shared-lost-pull" { lost_shared_pull(bus)? }
+                else if mode == "shared-cursor" { shared_cursor(bus)? }
+                else if mode == "shared-trace" { shared_trace(bus)? }
+                else if mode == "shared-kv" { shared_kv(bus)? }
+                else if mode == "shared-snapshot" { shared_snapshot(bus)? }
+                else if mode == "shared-watch" { shared_watch_scenario(bus)? }
+                else if mode == "shared-objects" { shared_objects(bus)? }
+                else if mode == "shared-object-one" { shared_single_chunk(bus, false)? }
+                else if mode == "shared-object-wire" { shared_single_chunk(bus, true)? }
+                else if mode == "shared-files" { shared_files(bus)? }
+                else if mode == "shared-js" { shared_jetstream(bus)? }
+                else if mode == "shared-encoded" { encoded_routes(bus)?; encoded_requests(bus)?; encoded_channels(bus)? }
+                else if mode == "shared-json" { shared_json(bus)? }
+                else if mode == "shared-layer" { shared_messaging(bus)? }
+                else if mode == "shared-drain" { shared_drain(bus)? }
+                else if mode == "shared-graceful" { graceful_shared(bus, opts)? }
+                else if mode.ends_with("late-drain") { cancelled_drain(bus, mode == "shared-global-late-drain")? }
+                else if mode.starts_with("shared-pressure-burst") { pressure_burst(bus, mode.ends_with("-headers"))? }
+                else if mode.starts_with("shared-pressure-") { shared_pressure(bus, mode)? }
+                else if mode == "shared-slow" { shared_slow(bus)? }
+                else if mode == "shared-idle" { shared_idle(bus)? }
+                else if mode == "shared-backoff" {
+                    bus.flush()?
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    bus.publish("offline", "one")?
+                }
+                else { shared_examples(bus)? }
+            }
+            bus.stop()
+            let done = std.tasks.Task.join(move driver)
+            if mode == "shared-lost" {
+                expect(done is .Err(nats.Error { kind: .Disconnected, .. }), "missing driver failure")?
+            } else { result_ok(done)? }
+            result_ok(outcome)?
+        }
+    }
+    expect(bus.is_closed(), "driver stop")?
+    if mode == "shared-lost" { return }
+    let closed = try bus.flush()
+    expect(closed is .Err(nats.Error { kind: .Closed, .. }), "use after shutdown")?
+}
+
+
+
+priv fn shared_drain(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    let state = bus.snapshot()?
+    expect(state.status == .Connected && state.max_payload > 0 && state.subscriptions == 0, "initial shared state")?
+    bus.set_server_pool([state.url.clone()])?
+    expect(bus.server_pool()?.len() == 1 && bus.rtt_ns()? > 0, "shared connection pool")?
+    let inbox = bus.inbox()?
+    let a = bus.subscribe("messages.a")?
+    let b = bus.subscribe("messages.b")?
+    bus.set_pending_limits(a, nats.PendingLimits { messages: 6 })?
+    bus.publish_request("messages.a", inbox, "one")?
+    bus.post("messages.b", "two")?
+    bus.post("messages.a", "three")?
+    bus.drain_subscription(a)?
+    let stat = bus.subscription_stats(a)?
+    expect(stat.draining && stat.queued == 2 && stat.limits.messages == 6, "shared subscription drain")?
+    bus.clear_max_pending(a)?
+    expect(bus.subscription_stats(a)?.max_queued == 0, "clear shared high water mark")?
+    bus.start_drain()?
+    expect(bus.snapshot()?.status == .Draining, "shared drain state")?
+    expect((try bus.finish_drain()).is_err(), "drained with unconsumed deliveries")?
+    expect((try bus.subscribe("later")).is_err(), "subscribed while draining")?
+    let first = bus.next_timeout(500)?
+    expect(first.sid == a && first.reply == inbox && first.text()? == "one", "wrong global delivery")?
+    expect(bus.next_timeout(500)?.sid == b, "lost global arrival order")?
+    expect(bus.next_for(a, 500)?.text()? == "three", "lost last queued delivery")?
+    expect(bus.snapshot()?.subscriptions == 0 && bus.queued_bytes() == 0, "shared drain leaked state")?
+    bus.finish_drain()?
+}
+
+priv fn shared_auth_failure(bus: nats.SharedClient, opts: nats.Options)
+    needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    bus.post("startup", "queued")?
+    scope {
+        let driver = fork { bus.run(opts)? }
+        let started = try bus.flush()
+        let failure = std.tasks.Task.join(move driver)
+        expect(started is .Err(nats.Error { kind: .Authentication, .. }), "startup error lost by caller")?
+        expect(failure is .Err(nats.Error { kind: .Authentication, .. }), "startup error lost by driver")?
+    }
+    let readiness = try bus.wait_connected(500)
+    expect(readiness is .Err(nats.Error { kind: .Authentication, .. }), "readiness lost terminal cause")?
+    expect(bus.failure() is .Some(nats.Error { kind: .Authentication, .. }), "missing terminal error")?
+    expect(bus.queued_bytes() == 0 && bus.queued_commands() == 0, "startup failure leaked command budget")?
+}
+
+priv fn application_request(id: u64) needs { nats.Messaging } fails { nats.Error } {
+    let body = "application-$id"
+    let reply = nats.Messaging.request("app.echo", nats.Headers {}, body, 2000)?
+    expect(reply.text()? == body, "application reply")?
+}
+
+priv fn shared_messaging(bus: nats.SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let sid = bus.subscribe("app.echo")?
+    bus.flush()?
+    provide { nats.Messaging.Shared(bus) } {
+        scope {
+            let responder = fork { respond_loop(bus, sid, 2)? }
+            let a = fork { application_request(1)? }
+            let b = fork { application_request(2)? }
+            let left = std.tasks.Task.join(move a)
+            let right = std.tasks.Task.join(move b)
+            let stopped = std.tasks.Task.join(move responder)
+            result_ok(left)?
+            result_ok(right)?
+            result_ok(stopped)?
+        }
+        nats.Messaging.flush(500)?
+    }
+    bus.unsubscribe(sid)?
+}

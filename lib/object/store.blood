@@ -1,0 +1,189 @@
+namespace nats
+
+pub const DEFAULT_CHUNK_SIZE: u64 = 131072
+
+@derive(std.Json)
+pub struct ObjectStoreConfig {
+    bucket: str,
+    description: str = "",
+    max_age: u64 = 0,
+    max_bytes: i64 = -1,
+    storage: Storage = .File,
+    num_replicas: u64 = 1,
+    placement: Option<Placement> = .None,
+    compression: bool = false,
+    metadata: Map<str, str> = Map.new(),
+}
+
+pub struct ObjectStore {
+    bucket: str,
+    priv js: JetStream,
+    priv stream: str,
+    priv allow_direct: bool,
+    priv leader_only: bool = false,
+    priv mirror_origin: str,
+}
+
+/// Return a handle that gets metadata through STREAM.MSG.GET and reads
+/// chunks using an ordered consumer. The policy follows cross-bucket links.
+/// A mirror has its own leader and can still lag behind the origin.
+pub fn ObjectStore.leader_reads(store: ObjectStore) -> ObjectStore {
+    let selected = store.clone()
+    selected.leader_only = true
+    selected
+}
+
+// The server's capability belongs to this bucket. Only the caller's
+// explicit read preference follows a link to another bucket.
+priv fn use_direct_object_reads(store: ObjectStore) -> bool {
+    store.allow_direct && !store.leader_only
+}
+
+pub struct ObjectStoreStatus {
+    bucket: str,
+    size: u64,
+    sealed: bool,
+    info: StreamInfo,
+}
+
+@derive(std.Json)
+pub struct ObjectLink {
+    bucket: str,
+    @std.Json(omit_empty) name: str = "",
+}
+
+@derive(std.Json)
+pub struct ObjectMetaOptions {
+    @std.Json(omit_empty) link: Option<ObjectLink> = .None,
+    max_chunk_size: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct ObjectMeta {
+    name: str,
+    @std.Json(omit_empty) description: str = "",
+    @std.Json(omit_empty) headers: Map<str, Vec<str>> = Map.new(),
+    @std.Json(omit_empty) metadata: Map<str, str> = Map.new(),
+    options: ObjectMetaOptions = ObjectMetaOptions {},
+}
+
+@derive(std.Json)
+pub struct ObjectInfo {
+    @std.Json(flatten) meta: ObjectMeta,
+    bucket: str,
+    nuid: str,
+    size: u64 = 0,
+    chunks: u64 = 0,
+    mtime: str = "0001-01-01T00:00:00Z",
+    @std.Json(omit_empty) digest: str = "",
+    deleted: bool = false,
+}
+
+pub fn ObjectInfo.is_link(info: ObjectInfo) -> bool { info.meta.options.link.is_some() }
+
+priv fn object_config(cfg: ObjectStoreConfig) -> StreamConfig fails { Error } {
+    check_bucket(cfg.bucket)?
+    StreamConfig {
+        name: "OBJ_${cfg.bucket}", description: cfg.description.clone(),
+        subjects: ["$$O.${cfg.bucket}.C.>", "$$O.${cfg.bucket}.M.>"],
+        max_age: cfg.max_age, max_bytes: if cfg.max_bytes == 0 { -1 } else { cfg.max_bytes },
+        storage: cfg.storage, num_replicas: std.num.max(cfg.num_replicas, 1),
+        placement: cfg.placement.clone(), metadata: cfg.metadata.clone(),
+        discard: .New, allow_rollup_hdrs: true, allow_direct: true,
+        compression: if cfg.compression { .S2 } else { .None },
+    }
+}
+
+// Object metadata is JSON, so the broker rewrites the subject of a
+// mirrored message without changing the bucket inside the manifest.
+// Only accept the exact bucket mapped by this stream's configuration.
+priv fn object_origin(config: StreamConfig, bucket: str) -> str {
+    let .Some(mirror) = config.mirror else { return "" }
+    if !mirror.name.starts_with("OBJ_") { return "" }
+    let origin = bucket_name(mirror.name, "OBJ_")
+    if !valid_bucket(origin) { return "" }
+    for rule in mirror.subject_transforms {
+        if rule.src == "$$O.$origin.>" && rule.dest == "$$O.$bucket.>" { return origin }
+    }
+    ""
+}
+
+priv fn open_store(js: JetStream, info: StreamInfo) -> ObjectStore {
+    let bucket = bucket_name(info.config.name, "OBJ_")
+    let mirror_origin = object_origin(info.config, bucket)
+    ObjectStore {
+        bucket, mirror_origin,
+        js: js.clone(), stream: info.config.name.clone(), allow_direct: info.config.allow_direct,
+    }
+}
+
+pub fn JetStream.object_store(js: JetStream, mut c: Client, bucket: str)
+    -> ObjectStore needs { Network } fails { Error } {
+    check_bucket(bucket)?
+    open_store(js, js.stream_info(mut c, "OBJ_$bucket")?)
+}
+
+pub fn JetStream.create_object_store(js: JetStream, mut c: Client, cfg: ObjectStoreConfig)
+    -> ObjectStore needs { Network } fails { Error } {
+    js.create_object_store_with(mut c, .Some(cfg))?
+}
+
+/// Accept a configuration supplied by an optional external source.
+pub fn JetStream.create_object_store_with(js: JetStream, mut c: Client, config: Option<view ObjectStoreConfig>)
+    -> ObjectStore needs { Network } fails { Error } {
+    let .Some(cfg) = config else { fail invalid("object store configuration required") }
+    open_store(js, js.create_stream(mut c, object_config(cfg)?)?)
+}
+
+pub fn JetStream.update_object_store(js: JetStream, mut c: Client, cfg: ObjectStoreConfig)
+    -> ObjectStore needs { Network } fails { Error } {
+    open_store(js, js.update_stream(mut c, object_config(cfg)?)?)
+}
+
+pub fn JetStream.create_or_update_object_store(js: JetStream, mut c: Client, cfg: ObjectStoreConfig)
+    -> ObjectStore needs { Network } fails { Error } {
+    open_store(js, js.create_or_update_stream(mut c, object_config(cfg)?)?)
+}
+
+pub fn JetStream.delete_object_store(js: JetStream, mut c: Client, bucket: str)
+    needs { Network } fails { Error } {
+    check_bucket(bucket)?
+    js.delete_stream(mut c, "OBJ_$bucket")?
+}
+
+priv fn store_status(move info: StreamInfo) -> ObjectStoreStatus {
+    ObjectStoreStatus {
+        bucket: bucket_name(info.config.name, "OBJ_"),
+        size: info.state.bytes, sealed: info.config.sealed, info,
+    }
+}
+
+pub fn ObjectStore.status(store: ObjectStore, mut c: Client) -> ObjectStoreStatus
+    needs { Network } fails { Error } {
+    store_status(store.js.stream_info(mut c, store.stream)?)
+}
+
+pub fn ObjectStore.seal(store: ObjectStore, mut c: Client) needs { Network } fails { Error } {
+    let info = store.js.stream_info(mut c, store.stream)?
+    info.config.sealed = true
+    let _ = store.js.update_stream(mut c, info.config)?
+}
+
+pub fn JetStream.iter_object_store_names(js: JetStream) -> BucketNames fails { Error } {
+    BucketNames { pages: js.iter_stream_names(r"$O.*.C.>")?, prefix: "OBJ_" }
+}
+
+pub fn JetStream.iter_object_stores(js: JetStream) -> Stores<ObjectStoreStatus> fails { Error } {
+    Stores<ObjectStoreStatus> { pages: js.iter_streams(r"$O.*.C.>")?, prefix: "OBJ_" }
+}
+
+pub fn JetStream.object_store_names(js: JetStream, mut c: Client) -> Vec<str> needs { Network } fails { Error } {
+    let names = js.iter_object_store_names()?
+    names.collect(mut c)?
+}
+
+pub fn JetStream.object_stores(js: JetStream, mut c: Client) -> Vec<ObjectStoreStatus>
+    needs { Network } fails { Error } {
+    let stores = js.iter_object_stores()?
+    stores.collect(mut c)?
+}

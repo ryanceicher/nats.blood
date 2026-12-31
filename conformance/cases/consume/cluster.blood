@@ -1,0 +1,161 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+
+priv fn test_cluster_options() -> Options needs { std.sys.Env } fails { Error } {
+    let o = Options { max_reconnect: std.u64.MAX }
+    o.servers = [setting("PORT_ADDR_0")?, setting("PORT_ADDR_1")?, setting("PORT_ADDR_2")?]
+    o
+}
+
+priv fn push_five_shared(js: SharedJetStream) needs { Messaging, std.sys.Clock } fails { Error } {
+    for i in 1..=5 { let _ = js.publish("FOO.123", "m$i")? }
+}
+
+// A replica without a leader can answer STREAM.INFO before the stream
+// can accept another publication. Match Go's waitForStream on the very
+// same connection as the live consumer, including the 2s lookup limit.
+priv fn restart_stream(stream: str, cluster: bool) needs { Messaging, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    control("stop 0")?
+    if cluster { control("stop 1")? }
+    control("start 0")?
+    if cluster { control("start 1")? }
+    let until = deadline_ms(30000)
+    let js = JetStream { timeout_ms: 2000 }.shared()
+    loop {
+        let info = try js.stream_info(stream)
+        if info is .Ok(si) {
+            if si.cluster is .Some(group) && group.leader.is_empty() {
+                if std.sys.Clock.now() >= until { fail invalid("leaderless stream $stream") }
+            } else { return }
+        } else if std.sys.Clock.now() >= until { let _ = joined(move info)? }
+        wait_ms(100)?
+    }
+}
+
+@derive(Copy)
+priv struct PullScenario {
+    replicas: u64 = 0,
+    callbacks: bool = true,
+    short_next: bool = false,
+    restart: bool = true,
+    ack: bool = true,
+}
+
+priv fn restart_reader(p: PullConsumer, row: PullScenario, ready: std.sync.WaitFlag, done: std.sync.WaitFlag)
+    needs { Messaging, Pulls, std.sys.Random, std.sys.Clock } fails { Error } {
+    defer done.notify_all()
+    let options = ConsumeOptions {}
+    if row.replicas > 0 && row.restart {
+        options.fetch = FetchOptions { batch: 128, wait_ms: 1000, heartbeat_ms: .Some(500) }
+    }
+    let feed = p.messages_shared(options)?
+    defer { let _ = release_shared_messages(move feed) }
+    let goal = if row.restart { 10u64 } else { 5u64 }
+    let n = 0u64
+    if row.callbacks {
+        let _ = feed.consume(20000) { msg =>
+            if row.ack { msg.ack_shared()? }
+            check(msg.text()? == "m${n % 5 + 1}", "message order at $n")?
+            n += 1
+            if n == 5 { ready.notify_all() }
+            if n == goal { .Stop } else { .Continue }
+        }?
+    } else {
+        let end = deadline_ms(20000)
+        while n < goal {
+            let wait = if row.short_next { std.num.min(remaining_ms(end)?, 100u64) } else { remaining_ms(end)? }
+            let next = feed.next(wait) catch {
+                Error { kind: .Timeout, .. } if row.short_next => continue,
+                e => fail e,
+            }
+            let .Some(msg) = next else { fail invalid("iterator closed after $n") }
+            msg.ack_shared()?
+            check(msg.text()? == "m${n % 5 + 1}", "message order at $n")?
+            n += 1
+            if n == 5 { ready.notify_all() }
+        }
+    }
+    check(n == goal, "received $n of $goal")?
+}
+
+priv fn run_pull_scenario(p: PullConsumer, row: PullScenario)
+    needs { Messaging, Pulls, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let js = p.js.shared()
+    let cluster = row.replicas > 0
+    let publish_first = !cluster && !row.short_next
+    if publish_first { push_five_shared(js)? }
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    scope {
+        let reader = fork { restart_reader(p, row, ready, done)? }
+        let sent = try {
+            if !publish_first { push_five_shared(js)? }
+            if row.restart {
+                if row.short_next {
+                    // Upstream polls received.Load() at 50 ms intervals.
+                    // Let the next 100 ms call begin before stopping the server.
+                    let wait_until = deadline_ms(5000)
+                    while !ready.is_set() && std.sys.Clock.now() < wait_until { wait_ms(50)? }
+                    check(ready.is_set(), "missing first five messages before restart")?
+                } else if cluster {
+                    check(ready.wait_cancel(.Some(5000000000)), "missing first five messages before restart")?
+                }
+                if !row.short_next { wait_ms(10)? }
+                restart_stream(p.key.stream, cluster)?
+                push_five_shared(js)?
+                if row.short_next { check(done.wait_cancel(.Some(10000000000)), "iterator silent after reconnect")? }
+            }
+        }
+        let errors = ""
+        test_issues(mut errors, "producer", sent)
+        test_issues(mut errors, "consumer", std.tasks.Task.join(move reader))
+        check(errors.is_empty(), errors)?
+    }
+}
+
+priv fn pull_scenario_on_bus(bus: SharedClient, row: PullScenario)
+    needs { std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = JetStream { timeout_ms: 20000 }.shared()
+        let name = if row.replicas > 0 { "cluster" } else { "foo" }
+        if row.replicas > 0 {
+            let until = deadline_ms(10000)
+            while (try js.account_info()) is .Err(e) {
+                if std.sys.Clock.now() >= until { fail e }
+                wait_ms(100)?
+            }
+        }
+        let _ = js.create_stream(StreamConfig { name: name.clone(), subjects: ["FOO.*"], num_replicas: std.num.max(1u64, row.replicas) })?
+        defer { let _ = try js.delete_stream(name) }
+        let s = js.stream(name)?
+        let cfg = ConsumerConfig {}
+        if row.replicas > 0 && row.restart { cfg.inactive_threshold = 10000000000 }
+        if row.short_next { cfg.durable_name = "cons" }
+        let p = s.js.bind_pull(s.create_or_update_consumer_shared(cfg)?)?
+        run_pull_scenario(p, row)?
+        if !row.restart && row.ack { wait_ms(10)?; run_pull_scenario(p, row)? }
+    }
+}
+
+priv fn pull_scenario(row: PullScenario) needs { TestHost } fails { Error } {
+    let o = if row.replicas > 0 { test_cluster_options()? } else { opts()? }
+    o.max_reconnect = std.u64.MAX
+    with_shared(o, SharedOptions {}) { bus => pull_scenario_on_bus(bus, row)? }?
+}
+
+// @go jetstream/test/pull.TestPullConsumerConsume_WithCluster js-cluster-cases
+priv fn js_cluster_consumption() needs { TestHost } fails { Error } {
+    let errors = ""
+    for replicas in [1u64, 3] {
+        for i in 0..3 {
+            let index = if replicas == 1 { i } else { i + 3 }
+            if index > 0 { control("fresh")? }
+            let row = PullScenario { replicas, ack: i != 0, restart: i == 2 }
+            go_row(mut errors, index, try pull_scenario(row))
+        }
+    }
+    check(errors.is_empty(), errors)?
+}

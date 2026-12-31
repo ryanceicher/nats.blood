@@ -1,0 +1,50 @@
+namespace nats
+
+priv fn listen_inbox(mut c: Client, subject: str, queue: str, group: Option<DeliveryInbox>, limits: Option<PendingLimits>)
+    -> DeliveryInbox fails { Error } {
+    if group is .Some(first) { check_group_inbox(c, first)? }
+    let sid = persistent_sub(mut c, subject, queue)?
+    errdefer retire(mut c, sid)
+    let i = subscription_index(c, sid)?
+    let subs = c.subs.values_view_mut()
+    subs[i].group = if group is .Some(anchor) { anchor.sid } else { sid }
+    if limits is .Some(value) { subs[i].stats.limits = value }
+    delivery_inbox(c, sid, true)
+}
+
+priv fn check_group_inbox(c: Client, box: DeliveryInbox) fails { Error } {
+    if c.inbox_id != box.owner || box.sid == 0 { fail invalid("service belongs to another connection") }
+    if c.subs.get_view(box.sid) is .Some(anchor) && anchor.internal && anchor.group == box.sid { return }
+    // During drain an empty control subscription is retired immediately.
+    // Other routes can still contain deliveries from before the barrier.
+    for sub in c.subs.values_view() {
+        if sub.internal && sub.group == box.sid && sub.stats.draining { return }
+    }
+    fail no_subscription()
+}
+
+// Service inboxes stay in arrival order with one wait per instance.
+// A pending-limit error is reported once per observed increase in drops.
+priv fn group_delivery(mut c: Client, group: DeliveryInbox) -> Option<u64> fails { Error } {
+    check_group_inbox(c, group)?
+    let order = std.u64.MAX
+    let choice: Option<u64> = .None
+    let values = c.subs.values_view_mut()
+    for i in 0..values.len() {
+        if values[i].group != group.sid { continue }
+        if values[i].stats.denied {
+            let err = denied_error()
+            err.sid = c.subs.keys_view()[i]
+            fail err
+        }
+        if values[i].reported_drops < values[i].stats.dropped {
+            values[i].reported_drops = values[i].stats.dropped
+            fail Error { kind: .SlowConsumer, reason: "service pending limit exceeded", sid: c.subs.keys_view()[i] }
+        }
+        if values[i].pending.front() is .Some(p) && p.order < order {
+            order = p.order
+            choice = .Some(i)
+        }
+    }
+    choice
+}

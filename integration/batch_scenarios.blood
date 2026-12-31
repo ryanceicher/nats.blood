@@ -1,0 +1,105 @@
+namespace verify
+
+priv fn numbered(count: u64) -> Vec<nats.Message> fails { nats.Error } {
+    let items: Vec<nats.Message> = Vec.with_capacity(count)
+    for i in 0..count {
+        let m = nats.Message.new("bulk", "item-$i")
+        if i % 5 == 0 { m.headers.add("Position", "$i")? }
+        items.push(m)
+    }
+    items
+}
+
+priv fn direct_batch() needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL], max_payload: 1024, write_buffer: 64,
+    }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let sid = nats.subscribe(mut c, "bulk")?
+    let good = numbered(37)?
+    let bad = good.clone()
+    bad[36].data.resize(1025, 0)
+    expect((try nats.publish_batch(mut c, bad)) is .Err(nats.Error { kind: .MaxPayload, .. }), "size accepted")?
+    bad[36] = nats.Message.new("bulk", "")
+    bad[36].headers.fields.push(nats.Header { name: "invalid name", value: "x" })
+    expect((try nats.publish_batch(mut c, bad)) is .Err(nats.Error { kind: .Invalid, .. }), "header accepted")?
+    expect(nats.stats(c).out_msgs == 0, "prefix sent before validation")?
+    nats.publish_batch(mut c, good)?
+    for m in good {
+        let echoed = nats.next_for(mut c, sid, 1000)?
+        expect(echoed.equal(m) && m.size() == echoed.size(), "batch delivery")?
+    }
+    nats.unsubscribe(mut c, sid)?
+}
+
+priv fn shared_core_batch(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    let sid = bus.subscribe("bulk")?
+    let bad = numbered(64)?
+    bad[63].reply = "not valid"
+    expect((try bus.publish_batch(move bad)) is .Err(nats.Error { kind: .Invalid, .. }), "invalid reply")?
+    expect((try bus.post_batch(numbered(1025)?)) is .Err(nats.Error { kind: .Invalid, .. }), "unbounded batch")?
+    expect(bus.stats()?.out_msgs == 0, "sent invalid batch")?
+    let values = numbered(221)?
+    bus.publish_batch(values.clone())?
+    bus.post_batch(values.clone())?
+    bus.flush()?
+    let n: u64 = 0
+    while n < 442 {
+        let group = bus.next_batch(sid, 100, 1000)?
+        expect(group.len() == std.num.min(100u64, 442 - n), "batch did not use queued messages")?
+        for echoed in group {
+            expect(values[n % 221].equal(echoed), "shared batch delivery")?
+            n += 1
+        }
+    }
+    expect((try bus.next_batch(sid, 0, 1000)).is_err(), "zero batch")?
+    expect((try bus.next_batch(sid, 3, 10)) is .Err(nats.Error { kind: .Timeout, .. }), "timeout")?
+    let tail = bus.subscribe("tail")?
+    bus.auto_unsubscribe(sid, 445)?
+    bus.publish_batch(numbered(4)?)?
+    bus.publish("tail", "must survive")?
+    bus.flush()?
+    expect(bus.next_batch(sid, 7, 1000)?.len() == 3, "batch crossed auto-unsubscribe")?
+    expect(bus.next_for(tail, 1000)?.text()? == "must survive", "selected the wrong subscription")?
+    bus.unsubscribe(tail)?
+    expect(bus.queued_bytes() == 0 && bus.stats()?.pending_msgs == 0, "retained driver work")?
+}
+
+priv fn shared_js_batch(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.JetStream { max_pending: 10, retain_published: true }.shared()
+        let cfg = nats.StreamConfig { name: "BULK", subjects: ["bulk"], storage: .Memory }
+        let _ = js.create_stream(cfg)?
+        let p = js.publisher()?
+        defer nats.release_shared_publisher(move p)
+        let one = p.publish("bulk", "first")?
+        let size = p.retained_bytes()
+        let overflow = try p.publish_batch(numbered(10)?)
+        expect(overflow is .Err(nats.Error { kind: .SlowConsumer, .. }), "ticket limit ignored")?
+        expect(p.pending() == 1 && p.retained_bytes() == size, "rolled back unrelated ticket")?
+        let broken = numbered(5)?
+        broken[2].subject = "invalid."
+        let issue = try p.publish_batch(move broken)
+        expect(issue is .Err(nats.Error { kind: .Invalid, .. }), "driver validation")?
+        expect(p.pending() == 1 && p.wait_ack(one)?.seq == 1, "leaked failed bulk submission")?
+        let entries = numbered(10)?
+        entries[5].headers.set("Nats-Expected-Last-Sequence", "0")?
+        let tickets = p.publish_batch(entries.clone())?
+        expect(tickets.len() == 10 && tickets[0] > 10, "reused tickets after rollback")?
+        for i in 0..10 {
+            let j = 9 - i
+            let result = p.wait_result(tickets[j])?
+            let .Some(msg) = result.take_message() else { fail invalid("lost original message") }
+            expect(msg.equal(entries[j]), "receipt mismatch")?
+            if j == 5 {
+                expect(result.result is .Err(nats.Error { kind: .Conflict, .. }), "missed rejection")?
+            } else {
+                let ack = result.ack()?
+                expect(ack.seq == if j < 5 { j + 2 } else { j + 1 }, "bad bulk ack sequence")?
+            }
+        }
+        expect(p.pending() == 0 && p.retained_bytes() == 0, "pending batch")?
+        expect(js.stream_info("BULK")?.state.messages == 10, "partial bulk result count")?
+    }
+}

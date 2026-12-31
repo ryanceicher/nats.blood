@@ -1,0 +1,55 @@
+namespace verify
+
+priv fn permission_scenarios(mode: str) needs { nats.Network, std.sys.Env } fails { nats.Error } {
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL],
+        permission_err_on_subscribe: mode != "permissions-default",
+        randomize: false, max_reconnect: 1,
+    }
+    let c = nats.connect_with(opts)?
+    defer nats.close(move c)
+    let denied = nats.queue_subscribe(mut c, "events", "forbidden")?
+    let stream = nats.watch_events(c, nats.EventFilter { sid: denied, kinds: [.ServerError] })?
+    defer nats.release_listener(move stream)
+    let other = nats.queue_subscribe(mut c, "events", "allowed")?
+    nats.publish(mut c, "events", "ok")?
+    expect(nats.next_for(mut c, other, 500)?.text()? == "ok", "denial interrupted another SID")?
+    expect(nats.subscription_stats(c, denied)?.denied && !nats.subscription_stats(c, other)?.denied, "queue-specific status")?
+    for _ in 0..2 {
+        let result = try nats.next_for(mut c, denied, 40)
+        if opts.permission_err_on_subscribe {
+            expect(result is .Err(nats.Error { kind: .Permission, .. }), "expected sticky permission error")?
+        } else {
+            expect(result is .Err(nats.Error { kind: .Timeout, .. }), "default should report denial via events")?
+        }
+    }
+    let seen = false
+    while nats.next_event(mut c) is .Some(event) { if event.kind == .ServerError { seen = true } }
+    expect(seen, "missing permissions event")?
+    let .Some(item) = stream.next(200)? else { fail invalid("permission listener ended early") }
+    let .Some(e) = item.error() else { fail invalid("missing typed permission error") }
+    expect(item.sid == denied && e.sid == denied && e.kind == .Permission, "permission error owner")?
+    if mode == "permissions-default" { return }
+    for _ in 0..2 {
+        let rejected = try nats.request(mut c, "unused", "", 250)
+        expect(rejected is .Err(nats.Error { kind: .Permission, .. }), "multiplexed inbox permission")?
+    }
+    nats.force_reconnect(mut c, 1500)?
+    expect(!nats.subscription_stats(c, denied)?.denied, "permission state retained on reconnect")?
+    nats.publish(mut c, "events", "restored")?
+    expect(nats.next_for(mut c, denied, 500)?.text()? == "restored", "failed to restore allowed subscription")?
+    let req = try nats.request(mut c, "unused", "", 500)
+    expect(req is .Err(nats.Error { kind: .NoResponders, .. }), "mux state retained after reconnect")?
+}
+
+priv fn shared_permissions(bus: nats.SharedClient) needs { std.sys.Clock } fails { nats.Error } {
+    let denied = bus.queue_subscribe("events", "bad")?
+    let other = bus.queue_subscribe("events", "allowed")?
+    let result = try bus.next_for(denied, 1000)
+    expect(result is .Err(nats.Error { kind: .Permission, .. }), "shared denial ignored")?
+    bus.publish("events", "ok")?
+    expect(bus.next_for(other, 500)?.text()? == "ok", "shared queue routing")?
+    let rejected = try bus.request("unused", "", 500)
+    expect(rejected is .Err(nats.Error { kind: .Permission, .. }), "shared denied inbox")?
+}
+

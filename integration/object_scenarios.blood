@@ -1,0 +1,201 @@
+namespace verify
+
+priv fn competing_uploads(store: nats.ObjectStore, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let meta = nats.ObjectMeta { name: "race" }
+    let a = store.begin_upload(mut c, meta)?
+    defer nats.release_upload(mut c, move a)
+    let b = store.begin_upload(mut c, meta)?
+    defer nats.release_upload(mut c, move b)
+    a.write(mut c, "first")?
+    b.write(mut c, "second")?
+    let _ = a.finish(mut c)?
+    let result = try b.finish(mut c)
+    expect(result is .Err(nats.Error { kind: .Conflict, .. }), "overlapping upload was accepted")?
+}
+
+priv fn interrupted_upload(store: nats.ObjectStore, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let w = store.begin_upload(mut c, nats.ObjectMeta { name: "race" })?
+    defer nats.release_upload(mut c, move w)
+    w.write(mut c, "abandoned")?
+}
+
+priv fn interrupted_stream(store: nats.ObjectStore, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let meta = nats.ObjectMeta { name: "race", options: nats.ObjectMetaOptions { max_chunk_size: 3 } }
+    let reads: u64 = 0
+    let result = try store.put_from(mut c, meta) { buf, limit =>
+        if reads >= 20 { fail invalid("interrupted source") }
+        reads += 1
+        expect(limit > 0 && limit <= 3, "invalid read window")?
+        buf.push_byte(0)
+        1u64
+    }
+    expect(result is .Err(nats.Error { reason: "interrupted source", .. }), "source failure")?
+    let sink = try store.get_to(mut c, "race") { chunk =>
+        expect(std.bytes.eq(chunk, "first"), "old version was replaced")?
+        fail invalid("interrupted sink")
+    }
+    expect(sink is .Err(nats.Error { reason: "interrupted sink", .. }), "sink failure")?
+    expect(store.status(mut c)?.info.state.consumer_count == 0, "stream sink leaked consumer")?
+}
+
+priv fn read_slices(store: nats.ObjectStore, mut c: nats.Client, name: str, expected: [u8])
+    needs { nats.Network } fails { nats.Error } {
+    let r = store.open_reader(mut c, name)?
+    defer nats.release_reader(mut c, move r)
+    let buf = [255u8; 509]
+    expect(r.read(mut c, mut buf[0..0])? == 0 && r.chunks_read == 0, "zero read consumed data")?
+    let at: u64 = 0
+    loop {
+        let n = r.read(mut c, mut buf[0..508])?
+        if n == 0 { break }
+        expect(buf[508] == 255 && std.bytes.eq(buf[0..n], expected[at..at + n]), "short object read")?
+        at += n
+        if at == 508 {
+            let .Some(rest) = r.next_chunk(mut c)? else { fail invalid("missing chunk remainder") }
+            expect(std.bytes.eq(rest, expected[at..2048]), "partial chunk not preserved")?
+            at += rest.len()
+        }
+        expect(r.bytes_read == at && r.verified == (at == expected.len()), "early object verification")?
+    }
+    expect(at == expected.len() && r.verified && r.failure().is_none(), "missing object data")?
+    expect(r.next_chunk(mut c)?.is_none() && r.read(mut c, mut buf)? == 0, "EOF not stable")?
+}
+
+priv fn read_marker(store: nats.ObjectStore, mut c: nats.Client, name: str, target: str)
+    needs { nats.Network } fails { nats.Error } {
+    let reader = store.open_reader_including_deleted(mut c, name)?
+    defer nats.release_reader(mut c, move reader)
+    expect(reader.info.deleted && reader.info.meta.name == target && reader.verified, "expected a tombstone")?
+    let buf = [77u8; 1]
+    expect(reader.read(mut c, mut buf)? == 0 && buf[0] == 77, "read changed a tombstone buffer")?
+    expect(reader.next_chunk(mut c)?.is_none() && reader.failure().is_none(), "deleted object EOF")?
+}
+
+priv fn scenario_objects(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let cfg = nats.ObjectStoreConfig { bucket: "art", storage: .Memory }
+    let store = js.create_object_store(mut c, cfg)?
+    let other = js.create_object_store(mut c, nats.ObjectStoreConfig { bucket: "links" })?
+    expect(js.object_store_names(mut c)?.contains("art") && js.object_stores(mut c)?.len() == 2, "object store listing")?
+    competing_uploads(store, mut c)?
+    interrupted_upload(store, mut c)?
+    interrupted_stream(store, mut c)?
+    expect(store.get_string(mut c, "race")? == "first", "lost previous object")?
+    expect(store.status(mut c)?.info.state.messages == 2, "abandoned chunk leak")?
+    let meta = nats.ObjectMeta {
+        name: "photo/雪 ?.jpg", description: "snow", options: nats.ObjectMetaOptions { max_chunk_size: 2048 },
+    }
+    meta.headers.insert("Tag", ["east", "winter"])
+    meta.metadata.insert("place", "日本")
+    let data = std.bytes.Bytes.zeroed(100003)
+    for i in 0..data.len() / 8 { data.put_u64_le(i * 8, i) }
+    let info = store.put(mut c, meta, data.view_of())?
+    expect(info.size == data.len() && info.chunks == 49 && info.digest.starts_with("SHA-256="), "object metadata")?
+    read_slices(store, mut c, meta.name, data.view_of())?
+    let got = store.get_bytes(mut c, meta.name)?
+    expect(std.bytes.eq(got.view_of(), data.view_of()), "multi-chunk binary data")?
+    let too_big = try store.get_bytes_limited(mut c, meta.name, 100)
+    expect(too_big is .Err(nats.Error { kind: .MaxPayload, .. }), "object download size limit")?
+    let changed = store.update_meta(mut c, meta.name, nats.ObjectMeta { name: "photo", description: "renamed" })?
+    expect(changed.meta.description == "renamed" && changed.meta.options.max_chunk_size == 2048, "update metadata")?
+    let old = try store.info(mut c, meta.name)
+    expect(old is .Err(nats.Error { kind: .NotFound, .. }), "rename left the old metadata")?
+    let link = other.add_link(mut c, "alias", changed)?
+    expect(link.is_link() && other.get_bytes(mut c, "alias")?.len() == data.len(), "object link")?
+    let _ = other.add_bucket_link(mut c, "collection", store)?
+    let no_data = try other.get_bytes(mut c, "collection")
+    expect(no_data is .Err(nats.Error { kind: .Invalid, .. }), "bucket link used as an object")?
+    let empty = store.put_bytes(mut c, "empty", "")?
+    read_slices(store, mut c, "empty", "")?
+    expect(empty.size == 0 && store.get_bytes(mut c, "empty")?.len() == 0, "empty object")?
+    store.delete(mut c, "photo")?
+    expect(store.info_including_deleted(mut c, "photo")?.deleted, "missing tombstone")?
+    let deleted = try store.info(mut c, "photo")
+    expect(deleted is .Err(nats.Error { kind: .Deleted, .. }), "deleted object still visible")?
+    read_marker(store, mut c, "photo", "photo")?
+    read_marker(other, mut c, "alias", "photo")?
+    expect((try other.get_bytes(mut c, "alias")) is .Err(nats.Error { kind: .Deleted, .. }), "visible through link")?
+    expect(store.status(mut c)?.info.state.messages == 4, "deleted chunks still present")?
+    store.seal(mut c)?
+    expect(store.status(mut c)?.sealed, "seal store")?
+    js.delete_object_store(mut c, "art")?
+    js.delete_object_store(mut c, "links")?
+}
+
+
+priv fn scenario_object_interop(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let go_store = js.object_store(mut c, "go")?
+    let store = js.create_object_store(mut c, nats.ObjectStoreConfig { bucket: "blood" })?
+    let w = store.watch(mut c, nats.WatchOptions {})?
+    defer nats.release_object_watcher(mut c, move w)
+    expect(w.next(mut c, 1000)? is .Ready, "empty object watch")?
+    let go_obj = go_store.info(mut c, "from/Go 🌲.bin")?
+    expect(go_obj.meta.metadata.get_cloned("lang") == .Some("Go"), "Go metadata")?
+    expect(go_obj.meta.headers.len() == 1 && go_obj.meta.options.max_chunk_size == 8192, "Go headers")?
+    let bytes = go_store.get_bytes(mut c, go_obj.meta.name)?
+    let hash = std.crypto.Sha256.new()
+    hash.update(bytes.view_of())
+    expect(nats.object_digest(mut hash) == go_obj.digest, "Go object digest formatting")?
+    expect(bytes.len() == 500015 && bytes.view_of()[1] == 255, "Go object payload")?
+    expect(go_store.get_bytes(mut c, "nothing")?.len() == 0, "Go zero-length object")?
+    let meta = go_obj.meta.clone()
+    meta.name = "from Blood.bin"
+    meta.metadata.insert("lang", "Blood")
+    let at: u64 = 0
+    let info = store.put_from(mut c, meta) { out, limit =>
+        let n = std.num.min(509u64, std.num.min(bytes.len() - at, limit))
+        out.push_bytes(bytes.view_range(at, at + n))
+        at += n
+        n
+    }?
+    expect(info.chunks == 62, "unexpected fragmented object chunk count")?
+    expect(info.digest == go_obj.digest, "digest mismatch with Go")?
+    let _ = store.add_link(mut c, "go/link", go_obj)?
+    let _ = store.put_bytes(mut c, "empty", "")?
+    for name in ["from Blood.bin", "go/link", "empty"] {
+        let .Entry(update) = w.next(mut c, 1000)? else { fail invalid("repeated initial event") }
+        expect(update.meta.name == name && !update.mtime.is_empty(), "object watch order")?
+    }
+}
+
+priv fn scenario_object_verify(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let store = js.object_store(mut c, "blood")?
+    expect(store.list(mut c, false)?.len() == 2 && store.list(mut c, true)?.len() == 3, "object listing")?
+    expect(store.info_including_deleted(mut c, "empty")?.deleted, "Go object deletion")?
+    read_marker(store, mut c, "empty", "empty")?
+    let info = store.info(mut c, "renamed")?
+    expect(info.meta.description == "from Go" && store.get_bytes(mut c, "renamed")?.len() == 500015, "Go rename")?
+}
+
+priv fn scenario_object_files() needs { nats.Network, std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    let c = nats.connect_url(std.sys.Env.var("NATS_ADDR") ?? nats.DEFAULT_URL)?
+    defer nats.close(move c)
+    let js = nats.JetStream {}
+    let store = js.create_object_store(mut c, nats.ObjectStoreConfig { bucket: "files", storage: .Memory })?
+    let source = std.sys.Env.var("TEST_SOURCE") ?? ""
+    let target = std.sys.Env.var("TEST_TARGET") ?? ""
+    let data = nats.ObjectMeta { name: "file" }
+    let info = store.put_file(mut c, data, source)?
+    let saved = store.get_file(mut c, "file", target)?
+    expect(saved.digest == info.digest, "file digest")?
+    // Publish a manifest with the correct lengths and a wrong digest.
+    info.digest = "SHA-256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    let opts = nats.PublishOptions { rollup: "sub" }
+    let _ = js.publish_with(mut c, r"$O.files.M.ZmlsZQ==", std.json.encode(info), opts)?
+    let corrupt = try store.get_bytes(mut c, "file")
+    expect(corrupt is .Err(nats.Error { kind: .DigestMismatch, .. }), "digest error ignored")?
+    let caught = false
+    try {
+        let _ = store.get_file(mut c, "file", "$target.keep")?
+    } catch {
+        nats.Error { kind: .DigestMismatch, .. } => { caught = true },
+        _ => ?,
+    }
+    expect(caught, "corrupt file accepted")?
+    let reader = store.open_reader(mut c, "file")?
+    defer nats.release_reader(mut c, move reader)
+    let buf = [0u8; 4096]
+    let check = try { while reader.read(mut c, mut buf)? != 0 {} }
+    expect(check is .Err(nats.Error { kind: .DigestMismatch, .. }) && !reader.verified &&
+           reader.failure() is .Some(nats.Error { kind: .DigestMismatch, .. }), "lost read error")?
+    expect((try reader.next_chunk(mut c)) is .Err(nats.Error { kind: .DigestMismatch, .. }), "corrupt retry")?
+}

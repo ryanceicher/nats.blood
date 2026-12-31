@@ -1,0 +1,60 @@
+namespace verify
+
+// Subscribe to the old consumer's exact NEXT subject. This guarantees that a
+// missing consumer receives neither a response nor the 503 no-responders hint.
+priv fn orphan_next(key: nats.Consumer) -> str { "$$JS.API.CONSUMER.MSG.NEXT.${key.stream}.${key.name}" }
+
+priv fn lost_options() -> nats.ConsumeOptions {
+    nats.ConsumeOptions { fetch: nats.FetchOptions { batch: 2, wait_ms: 500 }, prefetch: 1, stop_after: 2 }
+}
+
+priv fn lost_pull(js: nats.JetStream, mut c: nats.Client) needs { nats.Network } fails { nats.Error } {
+    let _ = js.create_stream(mut c, prefetch_stream())?
+    let _ = js.publish(mut c, "work", "first")?
+    let _ = js.publish(mut c, "work", "second")?
+    let (p, sid) = {
+        let p = js.ordered_consumer(mut c, "THRESHOLD", nats.OrderedConfig {})?
+        errdefer nats.release_ordered(mut c, move p)
+        let sid = nats.subscribe(mut c, orphan_next(p.key()))?
+        js.delete_consumer(mut c, p.key())?
+        (move p, sid)
+    }
+    let feed = p.into_messages(mut c, lost_options())?
+    defer nats.release_messages(mut c, move feed)
+    for expected in ["first", "second"] {
+        let .Some(m) = feed.next(mut c, 1200)? else { fail invalid("lost ordered delivery") }
+        expect(m.text()? == expected, "wrong resumed delivery")?
+    }
+    let orphan = nats.next_for(mut c, sid, 800)?
+    expect(orphan.text()?.contains("idle_heartbeat") && feed.recoveries == 1, "missing ordered heartbeat recovery")?
+    nats.unsubscribe(mut c, sid)?
+}
+
+priv fn orphan_shared(bus: nats.SharedClient)
+    needs { nats.Messaging, nats.Pulls, std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    let js = nats.SharedJetStream {}
+    let _ = js.create_stream(prefetch_stream())?
+    let _ = js.publish("work", "first")?
+    let _ = js.publish("work", "second")?
+    let (p, sid) = {
+        let p = js.ordered_consumer("THRESHOLD", nats.OrderedConfig {})?
+        errdefer { let _ = nats.release_shared_ordered(move p) }
+        let sid = bus.subscribe(orphan_next(p.key()))?
+        js.delete_consumer(p.key())?
+        (move p, sid)
+    }
+    let feed = p.into_messages_shared(lost_options())?
+    defer { let _ = nats.release_shared_messages(move feed) }
+    for expected in ["first", "second"] {
+        let .Some(m) = feed.next(1200)? else { fail invalid("lost shared ordered delivery") }
+        expect(m.text()? == expected, "wrong shared resumed delivery")?
+    }
+    let orphan = bus.next_for(sid, 800)?
+    expect(orphan.text()?.contains("idle_heartbeat") && feed.recoveries == 1, "missing shared heartbeat recovery")?
+    bus.unsubscribe(sid)?
+}
+
+priv fn lost_shared_pull(bus: nats.SharedClient)
+    needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } { orphan_shared(bus)? }
+}

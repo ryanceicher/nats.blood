@@ -1,0 +1,75 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn port_deflate(s: str) -> Vec<u8> {
+    let b = std.compress.deflate.deflate_level(s, 1)
+    b.push(0)
+    b
+}
+
+// @go ws.TestWSDecompressor wire.ws-eof
+priv fn ws_decompression_reader() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    let inputs = ["ABCDE", "FGHIJ", "KLMNO", "UVWXYZ", "ABC"]
+    let parts: Vec<Vec<str>> = [["ABCDE"], ["FG", "HIJ"], ["KL", "MNO"], ["UVWX", "Y", "Z"], ["ABC"]]
+    for i in 0..inputs.len() {
+        w.ws = WebSocket { compress: true }
+        ws_frame_bytes(mut w, 194, port_deflate(inputs[i]))
+        if i == 4 {
+            w.partial.message.data.clear()
+            append_ws_fragment(mut w, 0, deadline_ms(1000))?
+            check(w.partial.message.data.len() == 0, "zero-length read")?
+        }
+        for part in parts[i] { ws_consume(mut w, part)? }
+        for n in [100u64, 1u64] {
+            want_error(try append_ws_fragment(mut w, n, deadline_ms(1000)), .Disconnected)?
+        }
+    }
+}
+
+// @go ws.TestWSCompressionWithContinuationFrames wire.ws-sink
+priv fn ws_fragmented_deflate() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    w.ws.compress = true
+    let text = "this is an uncompressed message with AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let b = port_deflate(text)
+    check(b.len() >= 30, "compressed message too short")?
+    ws_frame_bytes(mut w, 66, b[0..10])
+    w.ws.rx.push_bytes([0u8, 10u8])
+    w.ws.rx.push_bytes(b[10..11])
+    // A read with only 15 input bytes must not expose a partial deflate stream.
+    want_error(try read_ws(mut w, deadline_ms(15)), .Timeout)?
+    check(w.rx.len() == 0 && w.ws.encoded.len() == 11, "partial compressed data")?
+    w.ws.rx.push_bytes(b[11..20])
+    ws_frame_bytes(mut w, 128, b[20..b.len()])
+    read_ws(mut w, deadline_ms(1000))?
+    check(std.bytes.eq(w.rx.view_of(), text), "decompressed continuation")?
+}
+
+// @go ws.TestWSCompressionWithEmptyFrames wire.ws-sink
+priv fn ws_empty_deflate_fragments() needs { TestHost } fails { Error } {
+    let w = raw_ws()?
+    defer close_wire(move w)
+    let b = [202u8, 72u8, 205u8, 201u8, 201u8, 7u8, 0u8]
+    for i in 0..4 {
+        w.ws = WebSocket { compress: true }
+        w.rx.clear()
+        if i == 0 {
+            ws_frame_bytes(mut w, 194, "")
+            want_error(try read_ws(mut w, deadline_ms(1000)), .Protocol)?
+            row_ok(i)
+            continue
+        }
+        if i == 1 { ws_frame_bytes(mut w, 66, ""); ws_frame_bytes(mut w, 128, b) }
+        else if i == 2 {
+            ws_frame_bytes(mut w, 66, b[0..2])
+            ws_frame_bytes(mut w, 0, "")
+            ws_frame_bytes(mut w, 128, b[2..7])
+        } else { ws_frame_bytes(mut w, 66, b); ws_frame_bytes(mut w, 128, "") }
+        read_ws(mut w, deadline_ms(1000))?
+        check(std.bytes.eq(w.rx.view_of(), "hello"), "empty fragment $i")?
+        row_ok(i)
+    }
+}

@@ -1,0 +1,50 @@
+namespace sample
+
+// Prometheus text exposition for one live connection. Keep label values
+// bounded. No subject, address, credential, payload or error text is needed.
+priv fn metric(mut text: str, name: str, kind: str, help: str, value: u64) {
+    let key = "nats_client_$name"
+    text.push("# HELP $key $help\n# TYPE $key $kind\n$key $value\n")
+}
+
+priv fn format_metrics(stats: nats.Stats, queue: nats.CommandQueueStats) -> str {
+    let text = ""
+    metric(mut text, "received_messages_total", "counter", "Inbound messages.", stats.in_msgs)
+    metric(mut text, "published_messages_total", "counter", "Outgoing publications.", stats.out_msgs)
+    metric(mut text, "dropped_messages_total", "counter", "Deliveries dropped locally.", stats.dropped)
+    metric(mut text, "reconnects_total", "counter", "Successful reconnects.", stats.reconnects)
+    metric(mut text, "lost_events_total", "counter", "Connection events lost to overflow.", stats.lost_events)
+    metric(mut text, "pending_delivery_bytes", "gauge", "Estimated pending delivery memory.", stats.pending_memory)
+    metric(mut text, "queued_commands", "gauge", "Commands waiting for the driver.", queue.queued_commands)
+    metric(mut text, "reserved_bytes", "gauge", "Memory reserved by commands.", queue.reserved_bytes)
+    text.push("# HELP nats_client_rejected_commands_total Commands refused by the queue or driver.\n")
+    text.push("# TYPE nats_client_rejected_commands_total counter\n")
+    text.push("nats_client_rejected_commands_total{reason=\"full\"} ${queue.full_rejections}\n")
+    text.push("nats_client_rejected_commands_total{reason=\"bytes\"} ${queue.byte_rejections}\n")
+    text.push("nats_client_rejected_commands_total{reason=\"busy\"} ${queue.driver_busy}")
+    text
+}
+
+priv fn metrics(opts: nats.Options) -> str needs { nats.Network, std.tasks.Tasks } fails { nats.Error } {
+    let limits = nats.SharedOptions { max_queued_bytes: 4096 }
+    nats.with_shared(opts, limits) { bus =>
+        let subject = bus.inbox()?
+        let sid = bus.subscribe(subject)?
+        // Force one local rejection. Even unused capacity belongs to the
+        // queued message. No publication reaches the broker on this error.
+        let large = nats.Message.new(subject, "skip")
+        large.data.reserve(limits.max_queued_bytes)
+        let result = try bus.post_msg(move large)
+        if !(result is .Err(nats.Error { kind: .Busy, .. })) {
+            fail nats.Error { kind: .Invalid, reason: "expected a byte budget rejection" }
+        }
+        bus.publish(subject, "ok")?
+        if bus.next_for(sid, 1000)?.text()? != "ok" {
+            fail nats.Error { kind: .Invalid, reason: "unexpected delivery" }
+        }
+        bus.unsubscribe(sid)?
+        // stats() goes through the driver. queue_stats() remains available
+        // even when a service cannot submit a new command.
+        format_metrics(bus.stats()?, bus.queue_stats())
+    }?
+}

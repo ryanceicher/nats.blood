@@ -1,0 +1,116 @@
+namespace nats
+
+/// Limit work in a single driver command so reads and timers keep moving.
+pub const MAX_SHARED_BATCH: u64 = 1024
+
+priv fn check_shared_batch(count: u64) fails { Error } {
+    if count > MAX_SHARED_BATCH { fail invalid("too many messages for one shared batch") }
+}
+
+// Choose a bounded slice before copying any payload. Include reserved
+// header slots, protocol-specific headers and the generated reply. For a
+// single large message fall back to send_on and its exact byte check.
+priv fn staged_count(box: DeliveryInbox, messages: [Message], extra: u64) -> u64 {
+    let count: u64 = 0
+    let remaining = box.batch_bytes.to_u64()
+    for m in messages {
+        let size = message_charge(m) + std.mem.size_of<Message>() + extra
+        if size > remaining { break }
+        remaining -= size
+        count += 1
+        if count >= MAX_SHARED_BATCH { break }
+    }
+    std.num.max(count, 1u64)
+}
+
+// Vec may round up capacity, especially for short vectors. Check the
+// actual charge before submitting. Never retry a command after submission.
+priv fn send_staged(box: DeliveryInbox, move items: Vec<Message>) needs { Inboxes } fails { Error } {
+    if batch_charge(items) <= box.batch_bytes.to_u64() {
+        Inboxes.send_batch_on(box, move items)?
+    } else {
+        for m in items { Inboxes.send_on(box, m.subject, m.reply, m.headers, m.data.view_of())? }
+    }
+}
+
+priv fn submit_batch(bus: SharedClient, box: Option<DeliveryInbox>, move messages: Vec<Message>)
+    needs { std.sys.Clock } fails { Error } {
+    check_shared_batch(messages.len())?
+    let job = Job.PublishBatch { box, messages }
+    if box is .Some(inbox) { send_window(bus, inbox, move job)? }
+    else { let _ = call_driver(bus, move job, bus.timeout_ms)? }
+}
+
+/// Submit up to MAX_SHARED_BATCH messages in one command and wait for
+/// local validation. Flush to confirm that the server processed the write.
+pub fn SharedClient.publish_batch(bus: SharedClient, move messages: Vec<Message>)
+    needs { std.sys.Clock } fails { Error } {
+    submit_batch(bus, .None, move messages)?
+}
+
+/// Nonblocking version. The queue accounts for reserved vector and payload
+/// capacity. Broker and transport failures are reported via events.
+pub fn SharedClient.post_batch(bus: SharedClient, move messages: Vec<Message>) fails { Error } {
+    check_shared_batch(messages.len())?
+    for m in messages { let _ = validate_batch_entry(m)? }
+    let job = Job.PublishBatch { box: .None, messages }
+    submit(bus, Command { job, deadline: std.u64.MAX, sender: .None })?
+}
+
+/// Reserve one asynchronous ticket per message, submit a single driver
+/// command, then collect each ordinary JetStream result independently.
+/// A failed submission abandons every ticket without reusing their IDs.
+pub fn SharedAsyncPublisher.publish_batch(mut p: SharedAsyncPublisher, move messages: Vec<Message>)
+    -> Vec<u64> needs { Inboxes, std.sys.Clock } fails { Error } {
+    check_shared_batch(messages.len())?
+    let tickets: Vec<u64> = Vec.with_capacity(messages.len())
+    let retry = default_retry(p.window.context)
+    errdefer discard_batch(mut p.window, tickets)
+    for m in mut messages {
+        if !m.reply.is_empty() { fail invalid("JetStream publish owns the reply subject") }
+        let reply = ""
+        let id = queue_publication(mut p.window, m.subject, m.data.view_of(), m.headers, retry) { _, subject =>
+            reply = subject.clone()
+        }?
+        m.reply = reply
+        tickets.push(id)
+    }
+    if !messages.is_empty() { Inboxes.send_batch_on(p.window.inbox, move messages)? }
+    tickets
+}
+
+priv fn discard_batch(mut window: PublishWindow, tickets: [u64]) {
+    for ticket in tickets { remove_ticket(mut window, ticket) }
+}
+
+/// Wait for the first message, then take up to limit already queued on
+/// this subscription. A timeout never consumes a partial result.
+pub fn SharedClient.next_batch(bus: SharedClient, sid: u64, limit: u64, timeout_ms: u64)
+    -> Vec<Message> needs { std.sys.Clock } fails { Error } {
+    receive_batch(bus, sid, limit, .None, deadline_ms(timeout_ms))?
+}
+
+priv fn receive_batch(bus: SharedClient, sid: u64, limit: u64, inbox: Option<DeliveryInbox>, deadline: u64)
+    -> Vec<Message> needs { std.sys.Clock } fails { Error } {
+    if limit == 0 || limit > MAX_SHARED_BATCH { fail invalid("invalid receive batch size") }
+    let job = Job.NextBatch { sid, limit, inbox }
+    let .Deliveries(items) = call_before(bus, move job, deadline)? else { fail driver_closed() }
+    items
+}
+
+// Win the cancellation race before removing the first message. The index
+// remains valid through the last removal, which can retire an auto-UNSUB.
+priv fn deliver_batch(cell: ReplyCell, mut c: Client, index: u64, limit: u64) -> Completion {
+    cell.slot.with { mut slot =>
+        if cell.ready.is_set() { return .Sent }
+        let count = std.num.min(limit, c.subs.values_view()[index].stats.queued)
+        let items: Vec<Message> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let .Some(m) = take_queued_at(mut c, index) else { break }
+            items.push(m)
+        }
+        slot = .Some(.Ok(.Deliveries(items)))
+        cell.ready.notify_all()
+        .Sent
+    }
+}

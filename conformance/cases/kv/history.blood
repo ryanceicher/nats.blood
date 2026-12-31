@@ -1,0 +1,129 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go jetstream/test/kv.TestKeyValueDeleteVsPurge js
+// @go test/kv.TestKeyValueDeleteVsPurge js
+priv fn kv_delete_vs_purge() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let kv = test_bucket(mut c, "KVS", 10)?
+    let names = ["derek", "ivan", "rip"]
+    let ages = ["22", "33", "44"]
+    for i in 0..3 {
+        let _ = kv.put(mut c, "name", names[i])?
+        let _ = kv.put(mut c, "age", ages[i])?
+    }
+    let _ = kv.delete(mut c, "age")?
+    let history = kv.history(mut c, "age")?
+    check(history.len() == 4 && history[3].operation == .Delete, "delete retains history")?
+    let opts = DeleteOptions { purge: true, revision: .Some(4) }
+    want_error(try kv.delete_with(mut c, "name", opts), .Conflict)?
+    opts.revision = .Some(5)
+    let _ = kv.delete_with(mut c, "name", opts)?
+    expect_missing(try kv.get(mut c, "name"))?
+    let entries = kv.history(mut c, "name")?
+    check(entries.len() == 1 && entries[0].operation == .Purge, "purge leaves a single marker")?
+}
+
+// @go jetstream/test/kv.TestKeyValueDeleteTombstones js
+// @go test/kv.TestKeyValueDeleteTombstones js
+priv fn kv_purge_all_deletes() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let kv = test_bucket(mut c, "KVS", 10)?
+    let data = repeated("ABC", 33)
+    for i in 1..101 { let _ = kv.put(mut c, "key-$i", data)? }
+    for i in 1..101 { let _ = kv.delete(mut c, "key-$i")? }
+    let _ = kv.purge_deletes(mut c, -1)?
+    check(kv.status(mut c)?.info.state.messages == 0, "marker cleanup")?
+    kv.js.timeout_ms = 1000
+    let deadline = deadline_ms(1000)
+    let _ = kv.purge_deletes(mut c, 0)?
+    let _ = remaining_ms(deadline)?
+}
+
+// @go jetstream/test/kv.TestKeyValuePurgeDeletesMarkerThreshold js
+// @go test/kv.TestKeyValuePurgeDeletesMarkerThreshold js
+priv fn kv_purge_threshold() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let kv = test_bucket(mut c, "KVS", 10)?
+    let _ = kv.put(mut c, "foo", "foo1")?
+    let _ = kv.put(mut c, "bar", "bar1")?
+    let _ = kv.put(mut c, "foo", "foo2")?
+    let _ = kv.delete(mut c, "foo")?
+    wait_ms(200)?
+    let _ = kv.delete(mut c, "bar")?
+    let _ = kv.purge_deletes(mut c, 100)?
+    expect_missing(try kv.history(mut c, "foo"))?
+    let bar = kv.history(mut c, "bar")?
+    check(bar.len() == 1 && bar[0].operation == .Delete, "only recent marker remains")?
+}
+
+// @go jetstream/test/kv.TestKeyValueUpdateRevisionMismatch js
+// @go test/kv.TestKeyValueUpdateRevisionMismatch js
+// @go jetstream/test/kv.TestKeyValueDeleteRevisionMismatch js
+// @go test/kv.TestKeyValueDeleteRevisionMismatch js
+priv fn kv_revision_conflicts() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let kv = test_bucket(mut c, "TEST", 1)?
+    let rev = kv.create(mut c, "key", "1")?
+    if port_id().contains("UpdateRevision") {
+        api_failure(try kv.update(mut c, "key", "2", rev + 1), .Conflict, 10071)?
+    } else {
+        let opts = DeleteOptions { revision: .Some(rev + 1) }
+        api_failure(try kv.delete_with(mut c, "key", opts), .Conflict, 10071)?
+        opts.purge = true
+        want_error(try kv.delete_with(mut c, "key", opts), .Conflict)?
+        let _ = kv.delete_with(mut c, "key", DeleteOptions { revision: .Some(rev) })?
+    }
+}
+
+// @go jetstream/test/kv.TestKeyValueGetRevision js
+priv fn kv_get_by_revision() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let kv = test_bucket(mut c, "TEST", 5)?
+    let _ = kv.put(mut c, "key", "value1")?
+    let _ = kv.put(mut c, "key", "value2")?
+    let first = kv.get_revision(mut c, "key", 1)?
+    check(first.text()? == "value1" && first.revision == 1, "first value")?
+    let _ = kv.delete(mut c, "key")?
+    expect_missing(try kv.get_revision(mut c, "key", 3))?
+}
+
+priv fn kv_marker_case(mut c: Client, explicit_purge: bool) needs { Network } fails { Error } {
+    let js = JetStream {}
+    let bucket = if explicit_purge { "PURGED" } else { "KVS" }
+    let kv = js.create_key_value(mut c, KeyValueConfig { bucket: bucket.clone(), limit_marker_ttl: 1000000000 })?
+    if explicit_purge { let _ = kv.create(mut c, "age", "22")? }
+    else { let _ = kv.create_with_ttl(mut c, "age", "22", "1s")? }
+    let w = kv.watch_all(mut c, WatchOptions { updates_only: true })?
+    defer release_watcher(mut c, move w)
+    if explicit_purge { let _ = kv.delete_with(mut c, "age", DeleteOptions { purge: true, ttl: "1s" })? }
+    else { let _ = kv.get(mut c, "age")?; wait_ms(1500)? }
+    expect_missing(try kv.get(mut c, "age"))?
+    let marker = js.get_last_msg(mut c, "KV_$bucket", "$$KV.$bucket.age")?
+    let expected = if explicit_purge { "" } else { "MaxAge" }
+    check(marker.headers.get("Nats-Marker-Reason") == expected, "marker reason")?
+    check(marker.headers.get("Nats-TTL") == "1s", "marker TTL")?
+    wait_ms(if explicit_purge { 1500 } else { 1000 })?
+    expect_missing(try kv.get(mut c, "age"))?
+    if !explicit_purge { expect_missing(try js.get_last_msg(mut c, "KV_$bucket", "$$KV.$bucket.age"))? }
+    let update = w.next(mut c, 2000) catch { e => fail js_diagnostic(move e, "watch lost purge after TTL") }
+    let .Entry(entry) = update else { fail invalid("expected purge after TTL") }
+    check(entry.key == "age" && entry.operation == .Purge, "unexpected watcher event")?
+}
+
+// @go jetstream/test/kv.TestKeyValueLimitMarkerTTL js
+priv fn kv_marker_ttl() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let create = try kv_marker_case(mut c, false)
+    let purge = try kv_marker_case(mut c, true)
+    let errors = ""
+    go_row(mut errors, 0, create)
+    go_row(mut errors, 1, purge)
+    check(errors.is_empty(), errors)?
+}

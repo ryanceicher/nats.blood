@@ -1,0 +1,24 @@
+namespace nats
+
+/// Join a managed push consumer with a caller-owned channel. The same
+/// durable and queue join the existing delivery subject. Control messages
+/// stay in the client and acknowledgements belong to the application.
+pub fn JetStream.channel_push(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig,
+                              output: std.sync.Channel<Message>) -> PushSubscription
+    needs { Network } fails { Error } {
+    if output.is_closed() { fail invalid("cannot subscribe a closed channel") }
+    let sub = js.managed_push_with(mut c, stream, cfg, PushOptions { manual_ack: true })?
+    attach_channel(mut c, sub.sid, output.sink(), sub.ack_none)
+    sub.channel = true
+    forward_queued_push(mut c, sub.sid)
+    sub
+}
+
+/// A dynamically installed handler is required before any lookup or SUB.
+pub fn JetStream.serve_push(js: JetStream, mut c: Client, stream: str, cfg: ConsumerConfig, idle_ms: u64)
+    -> u64 needs { Network, PushHandler } fails { Error } {
+    if !PushHandler.installed() { fail handler_required() }
+    let sub = js.managed_push(mut c, stream, cfg)?
+    defer release_push(mut c, move sub)
+    sub.consume(mut c, idle_ms) { _conn, mut m => PushHandler.handle(mut m)? }?
+}

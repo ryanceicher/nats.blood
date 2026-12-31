@@ -1,0 +1,116 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/js.TestPullSubscribeConsumerDoesNotExist js
+priv fn legacy_deleted_before_pull() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let p = ephemeral_pull(mut c, s, "")?
+    let info = s.js.consumer_info(mut c, p.key)?
+    s.js.delete_consumer(mut c, info.consumer())?
+    want_error(try p.fetch(mut c, FetchOptions { batch: 5 }), .NoResponders)?
+    let until = deadline_ms(1000)
+    let fetch = s.js.start_fetch(mut c, p.key, FetchOptions { batch: 5 })?
+    defer release_fetch(mut c, move fetch)
+    want_error(try fetch.next(mut c), .NoResponders)?
+    check(fetch.finished() && std.sys.Clock.now() < until, "batch still open after no responders")?
+}
+
+priv fn remove_legacy_consumer(o: Options, key: Consumer, stream: bool) needs { Network } fails { Error } {
+    wait_ms(50)?
+    let c = connect_with(o)?
+    defer close(move c)
+    let js = JetStream {}
+    if stream { js.delete_stream(mut c, key.stream)? } else { js.delete_consumer(mut c, key)? }
+}
+
+// @go test/js.TestPullSubscribeConsumerDeleted js
+priv fn legacy_deleted_in_pull() needs { TestHost } fails { Error } {
+    let o = opts()?
+    let c = connect_with(o)?
+    defer close(move c)
+    let s = test_stream(mut c, "TEST", "foo")?
+    let _ = s.js.publish(mut c, "foo", "msg")?
+    for stream in [false, true] {
+        let p = test_pull(mut c, s, "cons")?
+        let first = p.fetch(mut c, FetchOptions { wait_ms: 10 })?
+        first.check()?
+        check(first.messages.len() == 1, "first message")?
+        let key = p.key.clone()
+        scope {
+            let deleter = fork { remove_legacy_consumer(o, key, stream)? }
+            let outcome = try p.fetch(mut c, FetchOptions { wait_ms: 100 })
+            joined(std.tasks.Task.join(move deleter))?
+            want_error(outcome, .Deleted)?
+        }
+        row_ok(if stream { 1 } else { 0 })
+    }
+}
+
+priv fn disconnect_shared_pull(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    wait_ms(100)?
+    bus.force_reconnect(3000)?
+}
+
+priv fn pull_between_connections(bus: SharedClient, batch: bool) needs { TestHost } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let _ = js.create_stream(stream_spec("foo", "FOO.*"))?
+        let ci = js.create_consumer("foo", ConsumerConfig { durable_name: "bar", filter_subject: "FOO.123" })?
+        let key = ci.consumer()
+        scope {
+            let restart = fork { disconnect_shared_pull(bus)? }
+            let result = try {
+                if batch {
+                    let f = js.start_fetch(key, FetchOptions { wait_ms: 1000, heartbeat_ms: .Some(100) })?
+                    defer release_shared_fetch(move f)
+                    want_error(try f.next(), .Disconnected)?
+                    check(f.finished(), "streaming fetch remained open")?
+                } else { want_error(try js.fetch(key, FetchOptions { wait_ms: 1000 }), .Disconnected)? }
+            }
+            joined(std.tasks.Task.join(move restart))?
+            joined(move result)?
+        }
+    }
+}
+
+// @go test/js.TestJetStreamPullSubscribeFetchErrOnReconnect js
+// @go test/js.TestJetStreamPullSubscribeFetchBatchErrOnReconnect js
+priv fn legacy_pull_reconnect() needs { TestHost } fails { Error } {
+    let batch = port_id().contains("FetchBatch")
+    with_shared(quick_options()?, SharedOptions {}) { bus => pull_between_connections(bus, batch)? }?
+}
+
+priv fn try_push_creation(mut c: Client, js: JetStream, subject: str) needs { Network } fails { Error } {
+    let sub = js.subscribe_push(mut c, "foo", ConsumerConfig { filter_subject: subject.clone() })?
+    release_push(mut c, move sub)
+}
+
+priv fn create_at_deadline(mut c: Client, subject: str, ctx: Option<RequestContext>, wait: Option<u64>)
+    needs { Network } fails { Error } {
+    let js = JetStream { timeout_ms: 10000 }
+    let cfg = ConsumerConfig { filter_subject: subject.clone() }
+    let sub = js.subscribe_push_with_context(mut c, "foo", cfg, ctx, wait)?
+    release_push(mut c, move sub)
+}
+
+// @go test/js.TestJetStreamSubscribeConsumerCreateTimeout js-control
+// @go test/js.TestJetStreamSubscribeShortTimeoutWithContext js-control
+priv fn legacy_creation_timeout() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let _ = test_stream(mut c, "foo", "FOO.*")?
+    let before = num_subscriptions(c)
+    if port_id().ends_with("CreateTimeout") {
+        want_error(try create_at_deadline(mut c, "", .Some(RequestContext.after_ns(1)), .None), .DeadlineExceeded)?
+        check(before == num_subscriptions(c), "expired request retained interest")?
+        js_timeout() { short => try try_push_creation(mut c, short, "") }?
+    } else {
+        want_error(try create_at_deadline(mut c, "FOO.123", .None, .Some(1)), .DeadlineExceeded)?
+        want_error(try create_at_deadline(mut c, "FOO.123", .Some(.Background), .Some(1)), .DeadlineExceeded)?
+        check(before == num_subscriptions(c), "short subscription retained interest")?
+        js_timeout() { short => try try_push_creation(mut c, short, "FOO.123") }?
+        scope { js_timeout() { short => try try_push_creation(mut c, short, "FOO.123") }? }
+    }
+}

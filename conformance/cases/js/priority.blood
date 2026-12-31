@@ -1,0 +1,279 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn policy_consumer(mut c: Client, s: Stream, policy: PriorityPolicy, ttl: u64)
+    -> PullConsumer needs { Network } fails { Error } {
+    let cfg = ConsumerConfig { priority_policy: .Some(policy), priority_groups: ["A"], priority_timeout: ttl }
+    if policy != .Overflow { cfg.durable_name = "cons"; cfg.description = "test consumer" }
+    let p = s.js.bind_pull(s.create_or_update_consumer(mut c, cfg)?)?
+    check(p.cached_info().config.priority_policy == .Some(policy) &&
+          p.cached_info().config.priority_timeout == ttl, "priority policy or TTL")?
+    p
+}
+
+priv fn priority_publish(mut c: Client, count: u64) needs { Network } fails { Error } {
+    let js = JetStream {}
+    for _ in 0..count { let _ = js.publish(mut c, "FOO.bar", "hello")? }
+}
+
+priv fn expect_count(count: std.sync.Atomic<u64>, n: u64, timeout: u64) needs { std.sys.Clock } fails { Error } {
+    let end = deadline_ms(timeout)
+    while count.load(.Acquire) < n && std.sys.Clock.now() < end { wait_ms(2)? }
+    let actual = count.load(.Acquire)
+    check(actual == n, "expected $n deliveries, got $actual")?
+}
+
+priv fn wait_for_pulls(mut c: Client, p: PullConsumer, lo: u64, hi: u64, timeout: u64) needs { Network } fails { Error } {
+    let end = deadline_ms(timeout)
+    loop {
+        let waiting = p.js.consumer_info(mut c, p.key)?.num_waiting
+        if waiting >= lo && waiting <= hi { return }
+        if std.sys.Clock.now() >= end { fail invalid("expected $lo..$hi waiting pulls, got $waiting") }
+        wait_ms(10)?
+    }
+}
+
+priv fn overflow_fetch(mut c: Client, mut p: PullConsumer) needs { Network } fails { Error } {
+    priority_publish(mut c, 100)?
+    let opts = FetchOptions { group: "A", batch: 10, min_pending: 110, wait_ms: 500 }
+    let blocked = p.fetch(mut c, opts)?
+    blocked.check()?
+    check(blocked.messages.is_empty(), "delivered below minimum pending")?
+    priority_publish(mut c, 100)?
+    opts.wait_ms = 5000
+    let batch = p.fetch(mut c, opts)?
+    batch.check()?
+    check(batch.messages.len() == 10, "expected 10 above pending threshold")?
+    for m in move batch.messages { m.double_ack(mut c, 1000)? }
+    opts.min_pending = 0
+    opts.min_ack_pending = 10
+    opts.wait_ms = 500
+    let below = p.fetch(mut c, opts)?
+    below.check()?
+    check(below.messages.is_empty(), "below ack threshold")?
+    let pending = p.fetch(mut c, FetchOptions { group: "A", batch: 10 })?
+    pending.check()?
+    check(pending.messages.len() == 10, "unacked batch")?
+    opts.wait_ms = 5000
+    let ready = p.fetch(mut c, opts)?
+    ready.check()?
+    check(ready.messages.len() == 10, "expected 10 above ack threshold")?
+    for m in move ready.messages { m.ack(mut c)? }
+}
+
+priv fn overflow_feed(mut c: Client, p: PullConsumer, callbacks: bool, ack: bool)
+    needs { Network, Messaging, Pulls, std.tasks.Tasks } fails { Error } {
+    let js = p.js.shared()
+    let options = ConsumeOptions { fetch: FetchOptions { group: "A", batch: 20 } }
+    if ack { options.fetch.min_ack_pending = 5 } else {
+        options.fetch.min_pending = 110
+        if callbacks { options.fetch.wait_ms = 1000 }
+    }
+    let count = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move count) }
+    let done = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move done) }
+    scope {
+        let worker = fork { priority_reader(p, options, callbacks, false, count, done)? }
+        let exercise = try {
+            wait_for_pulls(mut c, p, 1, 1, 2000)?
+            wait_ms(if !ack && callbacks { 3000 } else { 100 })?
+            expect_count(count, 0, 0)?
+            if ack {
+                let unacked = js.fetch(p.key, FetchOptions { group: "A", batch: 10 })?
+                unacked.check()?
+                check(unacked.messages.len() == 10, "expected ten unacknowledged")?
+            } else {
+                for i in 100..200 { let _ = js.publish("FOO.bar", "hello $i")? }
+            }
+            wait_ms(100)?
+            expect_count(count, if ack { 99 } else { 91 }, 0)?
+        }
+        done.store(1, .Release)
+        let r = std.tasks.Task.join(move worker)
+        joined(move r)?
+        joined(move exercise)?
+    }
+}
+
+priv fn overflow_shared(bus: SharedClient, mut c: Client, p: PullConsumer, callbacks: bool)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        for j in 0..100 { let _ = p.js.shared().publish("FOO.bar", "hello $j")? }
+        overflow_feed(mut c, p, callbacks, false)?
+        overflow_feed(mut c, p, callbacks, true)?
+    }
+}
+
+priv fn overflow_case(i: u64) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    let p = policy_consumer(mut c, s, .Overflow, 0)?
+    if i == 0 { overflow_fetch(mut c, mut p)?; return }
+    with_shared(opts()?, SharedOptions {}) { bus => overflow_shared(bus, mut c, p, i == 1)? }?
+}
+
+// @go jetstream/test/consumer.TestConsumerOverflow js
+priv fn js_consumer_overflow() needs { TestHost } fails { Error } {
+    let errors = ""
+    go_row(mut errors, 0, try overflow_case(0))
+    go_row(mut errors, 1, try overflow_case(1))
+    go_row(mut errors, 2, try overflow_case(2))
+    check(errors.is_empty(), errors)?
+}
+
+priv fn prioritized_fetch(mut c: Client, one: PullConsumer, two: PullConsumer) needs { Network } fails { Error } {
+    let low = one.js.start_fetch(mut c, one.key, FetchOptions { group: "A", priority: 1, batch: 100, wait_ms: 1000 })?
+    defer release_fetch(mut c, move low)
+    let high = two.js.start_fetch(mut c, two.key, FetchOptions { group: "A", priority: 0, batch: 75, wait_ms: 1000 })?
+    defer release_fetch(mut c, move high)
+    priority_publish(mut c, 100)?
+    let n = 0u64
+    while low.next(mut c)?.is_some() { n += 1 }
+    check(n == 25, "lower priority got $n of 25")?
+    n = 0
+    while high.next(mut c)?.is_some() { n += 1 }
+    check(n == 75, "higher priority got $n of 75")?
+}
+
+// The two consumers and all their publications must share one connection.
+// A separate control connection observes the server's outstanding pulls.
+priv fn priority_reader(p: PullConsumer, options: ConsumeOptions, callbacks: bool, pinned: bool,
+                        count: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let buffered_ack = p.cached_info().config.priority_policy is .Some(.Prioritized)
+    let feed = p.messages_shared(options)?
+    defer { let _ = release_shared_messages(move feed) }
+    let timeout = if pinned { 1500u64 } else { 1000u64 }
+    while done.load(.Acquire) == 0 {
+        if callbacks {
+            let result = try feed.consume(timeout) { m =>
+                if buffered_ack { m.ack_buffered_shared()? } else { m.ack_shared()? }
+                let n = count.fetch_add(1, .AcqRel) + 1
+                if done.load(.Acquire) > 0 || (pinned && n == 1000) { .Stop } else { .Continue }
+            }
+            if result is .Err(e) {
+                if e.kind != .Timeout { fail e.clone() }
+            } else { break }
+        } else {
+            let msg = feed.next(timeout) catch {
+                Error { kind: .Timeout, .. } => continue,
+                e => fail e,
+            }
+            let .Some(m) = msg else { break }
+            if buffered_ack { m.ack_buffered_shared()? } else { m.ack_shared()? }
+            let n = count.fetch_add(1, .AcqRel) + 1
+            if pinned && n == 1000 { break }
+        }
+    }
+    feed.stop()
+    check(feed.next(50)?.is_none(), "iterator still open")?
+}
+
+priv fn priority_on_bus(mut c: Client, one: PullConsumer, two: PullConsumer, callbacks: bool, pinned: bool)
+    needs { Network, Messaging, Pulls, std.tasks.Tasks } fails { Error } {
+    let publish_js = one.js.shared()
+    let fast = ConsumeOptions { fetch: FetchOptions { group: "A", batch: if pinned { 128 } else { 10 } } }
+    if pinned && !callbacks { fast.fetch.heartbeat_ms = .Some(500) }
+    let slow = fast.clone()
+    if pinned && callbacks { fast.prefetch = 10 }
+    if !pinned { slow.fetch.priority = 1 }
+    let first = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move first) }
+    let second = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move second) }
+    let halt_first = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move halt_first) }
+    let halt_second = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move halt_second) }
+    scope {
+        let a = fork { priority_reader(one, fast, callbacks, pinned, first, halt_first)? }
+        let before = try {
+            if pinned {
+                let end = deadline_ms(5000)
+                while first.load(.Acquire) == 0 { let _ = remaining(end)?; wait_ms(1)? }
+            } else { wait_for_pulls(mut c, one, 1, 1, 2000)? }
+            if pinned || !callbacks { wait_ms(100)? }
+        }
+        let b = fork { priority_reader(two, slow, callbacks, pinned, second, halt_second)? }
+        let check_both = try {
+            if before.is_ok() {
+                if !pinned {
+                    wait_for_pulls(mut c, one, 2, 2, 2000)?
+                    for _ in 0..100 { let _ = publish_js.publish("FOO.bar", "hello")? }
+                    let end = deadline_ms(10000)
+                    while first.load(.Acquire) + second.load(.Acquire) < 100 && std.sys.Clock.now() < end { wait_ms(2)? }
+                } else {
+                    wait_for_pulls(mut c, one, 1, 2, 2000)?
+                }
+                expect_count(second, 0, 0)?
+                expect_count(first, if pinned { 1000 } else { 100 }, if pinned { 10000 } else { 0 })?
+            }
+        }
+        halt_first.store(1, .Release)
+        let result_a = std.tasks.Task.join(move a)
+        let takeover = try {
+            if pinned && result_a.is_ok() && before.is_ok() && check_both.is_ok() {
+                wait_for_pulls(mut c, one, 0, 1, 5000)?
+                for _ in 0..100 { let _ = publish_js.publish("FOO.bar", "hello")? }
+                wait_ms(100)?
+                expect_count(second, 0, 0)?
+                expect_count(second, 100, 10000)?
+                expect_count(first, 1000, 0)?
+            }
+        }
+        halt_second.store(1, .Release)
+        let result_b = std.tasks.Task.join(move b)
+        joined(move result_a)?
+        joined(move result_b)?
+        joined(move before)?
+        joined(move check_both)?
+        joined(move takeover)?
+    }
+}
+
+priv fn priority_clients(bus: SharedClient, mut c: Client, one: PullConsumer, two: PullConsumer,
+                        callbacks: bool, pinned: bool) needs { Network, std.tasks.Tasks } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        priority_on_bus(mut c, one, two, callbacks, pinned)?
+        if !pinned {
+            // Like Go's Ack, admission to the output buffer is asynchronous.
+            // Confirm the broker received every ACK before retiring the feed.
+            bus.flush()?
+            let end = deadline_ms(1000)
+            loop {
+                let info = one.js.consumer_info(mut c, one.key)?
+                if info.num_ack_pending == 0 && info.ack_floor.consumer_seq == 100 { break }
+                let _ = remaining(end)?
+                wait_ms(1)?
+            }
+        }
+    }
+}
+
+priv fn competing_consumers(mut c: Client, one: PullConsumer, two: PullConsumer, callbacks: bool, pinned: bool)
+    needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => priority_clients(bus, mut c, one, two, callbacks, pinned)? }?
+}
+
+priv fn priority_case(i: u64) needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    let _ = policy_consumer(mut c, s, .Prioritized, 0)?
+    let a = s.consumer(mut c, "cons")?
+    let b = s.consumer(mut c, "cons")?
+    if i == 0 { prioritized_fetch(mut c, a, b)? } else { competing_consumers(mut c, a, b, i == 1, false)? }
+}
+
+// @go jetstream/test/consumer.TestConsumerPrioritized js
+priv fn js_consumer_prioritized() needs { TestHost } fails { Error } {
+    let errors = ""
+    go_row(mut errors, 1, try priority_case(0))
+    go_row(mut errors, 0, try priority_case(1))
+    go_row(mut errors, 2, try priority_case(2))
+    check(errors.is_empty(), errors)?
+}

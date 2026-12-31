@@ -1,0 +1,93 @@
+namespace verify
+
+// A scripted peer sends three deliveries, then interleaves the rest
+// across both pulls. The second pull must be capped by stop_after.
+priv fn pair_options(mode: str = "") -> nats.ConsumeOptions {
+    let options = nats.ConsumeOptions {
+        fetch: nats.FetchOptions { batch: 6, group: "workers", priority: 2, wait_ms: 3000 },
+        prefetch: 3, stop_after: 10,
+    }
+    if mode.ends_with("-expire") {
+        options.fetch.wait_ms = 150
+        options.fetch.heartbeat_ms = .Some(0)
+    }
+    if mode.ends_with("-pulse") { options.fetch.heartbeat_ms = .Some(160) }
+    options
+}
+
+priv fn direct_pair(js: nats.JetStream, mut c: nats.Client, mode: str)
+    needs { nats.Network } fails { nats.Error } {
+    let interrupted = mode.ends_with("-expire") || mode.ends_with("-pulse")
+    let reader = js.messages(mut c, retry_key(), pair_options(mode))?
+    defer nats.release_messages(mut c, move reader)
+    for i in 0..10 {
+        let .Some(m) = reader.next(mut c, 2500)? else { fail invalid("short priority window") }
+        expect(m.text()? == "$i", "direct priority order at $i")?
+        if i == 3 {
+            expect(reader.outstanding_pulls() == 2, "second direct pull missing")?
+            if mode.ends_with("-drain") { reader.drain(mut c)? }
+            if interrupted {
+                let timeout = try reader.next(mut c, 20)
+                expect(timeout is .Err(nats.Error { kind: .Timeout, .. }) && reader.recoveries == 0,
+                       "short caller timeout retired a live pull")?
+            }
+        }
+    }
+    if interrupted { expect(reader.recoveries == 1, "wrong direct priority retry count")? }
+    expect(reader.next(mut c, 100)?.is_none() && reader.is_closed(c), "direct priority window did not close")?
+    nats.flush(mut c)?
+    expect(nats.num_subscriptions(c) == 0, "direct priority window leaked a subscription")?
+}
+
+priv fn shared_priority_pair(bus: nats.SharedClient, mode: str)
+    needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    provide { nats.Messaging.Shared(bus) } {
+        let js = nats.SharedJetStream {}
+        let interrupted = mode.ends_with("-expire") || mode.ends_with("-pulse")
+        let reader = js.messages(retry_key(), pair_options(mode))?
+        defer { let _ = nats.release_shared_messages(move reader) }
+        for i in 0..10 {
+            let .Some(m) = reader.next(2500)? else { fail invalid("short shared priority window") }
+            expect(m.text()? == "$i", "shared priority order at $i")?
+            if i == 3 {
+                expect(reader.outstanding_pulls() == 2, "second shared pull missing")?
+                if mode.ends_with("-drain") { reader.drain()? }
+                if interrupted {
+                    let timeout = try reader.next(20)
+                    expect(timeout is .Err(nats.Error { kind: .Timeout, .. }) && reader.recoveries == 0,
+                           "short caller timeout retired a live shared pull")?
+                }
+            }
+        }
+        if interrupted { expect(reader.recoveries == 1, "wrong shared priority retry count")? }
+        expect(reader.next(100)?.is_none() && reader.is_closed(), "shared priority window did not close")?
+        bus.flush()?
+        expect(bus.snapshot()?.subscriptions == 0, "shared priority window leaked a subscription")?
+    }
+}
+
+priv fn shared_rolling_priority(bus: nats.SharedClient, corrupt: bool)
+    needs { std.sys.Clock, std.sys.Random } fails { nats.Error } {
+    let js = nats.JetStream {}
+    let cfg = nats.ConsumerConfig { priority_policy: .Some(.Prioritized), priority_groups: ["workers"] }
+    let p = js.bind_pull(nats.ConsumerInfo { stream_name: "ORDERS", name: "worker", created: "", config: cfg })?
+    let options = pair_options()
+    options.prefetch = 0
+    provide { nats.Messaging.Shared(bus) } {
+        let reader = p.messages_shared(options)?
+        defer { let _ = nats.release_shared_messages(move reader) }
+        if corrupt {
+            let first = try reader.next(500)
+            expect(first is .Err(nats.Error { kind: .Invalid, .. }), "accepted invalid pending count")?
+            reader.stop()
+        } else {
+            for i in 0..10 {
+                let .Some(m) = reader.next(500)? else { fail invalid("priority window ended early") }
+                expect(m.text()? == "$i", "rolling priority order at $i")?
+            }
+        }
+        expect(reader.next(100)?.is_none(), "priority stop_after failed")?
+        bus.flush()?
+        expect(bus.snapshot()?.subscriptions == 0, "rolling priority reader retained inbox")?
+    }
+}

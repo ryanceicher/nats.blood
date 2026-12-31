@@ -1,0 +1,137 @@
+namespace nats
+
+priv fn validate_stream_config(config: StreamConfig) fails { Error } {
+    if config.name.is_empty() { fail invalid("stream name is required") }
+    valid_name(config.name)?
+    for subject in config.subjects { validate_subject(subject, true)? }
+}
+
+// Older servers may silently ignore unknown fields on create or update.
+// Do not let the caller proceed under an incorrect persistence assumption.
+// A successful API mutation has already happened, so never delete the stream.
+priv fn check_stream_result(cfg: StreamConfig, move info: StreamInfo) -> StreamInfo fails { Error } {
+    verify_stream_name(info, cfg.name)?
+    let actual = info.config
+    if (cfg.allow_msg_ttl && !actual.allow_msg_ttl) ||
+       (cfg.subject_delete_marker_ttl != 0 && actual.subject_delete_marker_ttl == 0) ||
+       (cfg.allow_msg_counter && !actual.allow_msg_counter) ||
+       (cfg.allow_atomic && !actual.allow_atomic) ||
+       (cfg.allow_msg_schedules && !actual.allow_msg_schedules) ||
+       (cfg.allow_batched == .Some(true) && actual.allow_batched != .Some(true)) {
+        fail Error { kind: .Unsupported, reason: "stream exists but server did not apply requested features" }
+    }
+    info
+}
+
+priv fn put_stream(js: JetStream, mut c: Client, operation: str, config: StreamConfig) -> StreamInfo
+    needs { Network } fails { Error } {
+    validate_stream_config(config)?
+    let suffix = "STREAM.$operation.${config.name}"
+    let info: StreamInfo = js.call(mut c, suffix, std.json.encode(config))?
+    check_stream_result(config, move info)?
+}
+
+pub fn JetStream.create_stream(js: JetStream, mut c: Client, config: StreamConfig) -> StreamInfo
+    needs { Network } fails { Error } {
+    put_stream(js, mut c, "CREATE", config)?
+}
+
+pub fn JetStream.update_stream(js: JetStream, mut c: Client, config: StreamConfig) -> StreamInfo
+    needs { Network } fails { Error } {
+    put_stream(js, mut c, "UPDATE", config)?
+}
+
+pub fn JetStream.create_or_update_stream(js: JetStream, mut c: Client, config: StreamConfig) -> StreamInfo
+    needs { Network } fails { Error } {
+    js.update_stream(mut c, config) catch {
+        Error { err_code: 10059, .. } => js.create_stream(mut c, config)?,
+        e => fail e,
+    }
+}
+
+pub fn JetStream.stream_info(js: JetStream, mut c: Client, name: str) -> StreamInfo
+    needs { Network } fails { Error } {
+    valid_name(name)?
+    let info: StreamInfo = js.call(mut c, "STREAM.INFO.$name", "")?
+    verify_stream_name(info, name)?
+    info
+}
+
+/// Request a single page, including deleted sequence details and/or a
+/// subject histogram. offset and total are reported by the server.
+pub fn JetStream.stream_info_page(js: JetStream, mut c: Client, name: str, opts: StreamInfoOptions) -> StreamInfo
+    needs { Network } fails { Error } {
+    valid_name(name)?
+    if !opts.subjects_filter.is_empty() { validate_subject(opts.subjects_filter, true)? }
+    let info: StreamInfo = js.call(mut c, "STREAM.INFO.$name", std.json.encode(opts))?
+    verify_stream_name(info, name)?
+    info
+}
+
+pub fn JetStream.stream_details(js: JetStream, mut c: Client, name: str, filter: str, deleted: bool) -> StreamInfo
+    needs { Network } fails { Error } {
+    collect_subjects(filter, deleted) { opts => js.stream_info_page(mut c, name, opts)? }?
+}
+
+pub fn JetStream.delete_stream(js: JetStream, mut c: Client, name: str) needs { Network } fails { Error } {
+    valid_name(name)?
+    check_success(js, mut c, "STREAM.DELETE.$name", "")?
+}
+
+@derive(Copy, std.Json)
+priv struct PurgeResult {
+    success: bool,
+    purged: u64,
+}
+
+/// Delete all messages matching filter. A nonzero seq removes messages
+/// before that sequence. A nonzero keep retains the newest matching messages.
+pub fn JetStream.purge_stream(js: JetStream, mut c: Client, name: str, opts: PurgeOptions) -> u64
+    needs { Network } fails { Error } {
+    valid_name(name)?
+    if opts.seq > 0 && opts.keep > 0 { fail invalid("purge takes either seq or keep") }
+    if !opts.filter.is_empty() { validate_subject(opts.filter, true)? }
+    let response: PurgeResult = js.call(mut c, "STREAM.PURGE.$name", std.json.encode(opts))?
+    if !response.success { fail Error { kind: .JetStream, reason: "stream purge failed" } }
+    response.purged
+}
+
+@derive(std.Json)
+priv struct ListRequest {
+    offset: u64,
+    @std.Json(omit_empty) subject: str = "",
+}
+
+@derive(std.Json)
+pub struct StreamPage {
+    total: u64,
+    offset: u64,
+    limit: u64,
+    streams: Vec<StreamInfo> = [],
+    missing: Vec<str> = [],
+}
+
+pub fn JetStream.stream_page(js: JetStream, mut c: Client, filter: str, offset: u64) -> StreamPage
+    needs { Network } fails { Error } {
+    if !filter.is_empty() { validate_subject(filter, true)? }
+    let req = ListRequest { offset, subject: filter.clone() }
+    js.call(mut c, "STREAM.LIST", std.json.encode(req))?
+}
+
+pub fn JetStream.list_streams(js: JetStream, mut c: Client, filter: str) -> Vec<StreamInfo>
+    needs { Network } fails { Error } {
+    let items = js.iter_streams(filter)?
+    items.collect(mut c)?
+}
+
+pub fn JetStream.stream_names(js: JetStream, mut c: Client, filter: str) -> Vec<str>
+    needs { Network } fails { Error } {
+    let items = js.iter_stream_names(filter)?
+    items.collect(mut c)?
+}
+
+pub fn JetStream.stream_name_by_subject(js: JetStream, mut c: Client, subject: str) -> str
+    needs { Network } fails { Error } {
+    validate_subject(subject, true)?
+    one_stream(js.stream_names(mut c, subject)?)?
+}

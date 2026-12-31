@@ -1,0 +1,72 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Every participant owns an independent worker and closes that same
+// worker's subscription from the application task during delivery or reset.
+priv fn sid_race_worker(js: SharedJetStream, duration: u64, ready: std.sync.Atomic<u64>, gate: std.sync.WaitFlag)
+    needs { Messaging, Inboxes, PushEvents, Pulls, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let cfg = OrderedConfig { filter_subjects: ["a"] }
+    let opts = OrderedPushOptions { heartbeat_ms: 100, max_recoveries: 1000 }
+    js.with_ordered_push("SIDRACE", cfg, opts, 256) { sub =>
+        if ready.fetch_add(1, .AcqRel) == 11 { gate.notify_all() }
+        check(gate.wait_cancel(.Some(5000000000)), "not all twelve subscriptions started")?
+        wait_ms(duration)?
+        sub.stop()
+        if sub.failure() is .Some(e) { fail e }
+    }?
+}
+
+priv fn sid_race_round(js: SharedJetStream, duration: u64)
+    needs { Messaging, Inboxes, PushEvents, Pulls, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let ids = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let gate = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move gate)
+    let ready = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move ready) }
+    let results = std.tasks.par_map(ids) { _ => try sid_race_worker(js, duration, ready, gate) }
+    for r in move results { joined(move r)? }
+}
+
+priv fn sid_race_work(bus: SharedClient, plan: std.sync.Mutex<LossPlan>)
+    needs { std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = SharedJetStream {}
+        let _ = js.create_stream(StreamConfig { name: "SIDRACE", subjects: ["a"], storage: .Memory, max_consumers: 5000 })?
+        scope {
+            let pub = js.publisher()?
+            defer release_shared_publisher(move pub)
+            for _ in 0..200 { let _ = pub.publish("a", "hello")? }
+            let end = deadline_ms(5000)
+            pub.complete_with { move r => let _ = r.ack()? }?
+            let _ = remaining_ms(end)?
+        }
+        bus.flush()?
+        let initial = bus.snapshot()?.subscriptions
+        let rng = std.rand.seeded(91197)
+        for round in 1..=15 {
+            let before = loss_count(plan)?
+            sid_race_round(js, 20 + rng.below(60))?
+            bus.flush()?
+            let live = bus.snapshot()?.subscriptions
+            check(live == initial, "round $round started at $initial and ended at $live subscriptions")?
+            check(loss_count(plan)? > before, "no injected drops during round $round")?
+        }
+    }
+}
+
+priv fn sid_race_filter(o: Options, plan: std.sync.Mutex<LossPlan>)
+    needs { Network, std.tasks.Tasks } fails { Error } {
+    let options = o.clone()
+    options.filter_subject = "a"
+    provide { PortLoss(plan) } {
+        with_shared(options, SharedOptions {}) { bus => sid_race_work(bus, plan)? }?
+    }
+}
+
+// @go test/js_internal.TestJetStreamOrderedConsumerSIDRace js
+priv fn internal_sid_race() needs { TestHost } fails { Error } {
+    let plan = std.sync.Mutex.new(LossPlan { pattern: "race" })
+    defer { let _ = std.sync.Mutex.into_inner(move plan) }
+    sid_race_filter(opts()?, plan)?
+    check(loss_count(plan)? > 0, "no gaps exercised")?
+}

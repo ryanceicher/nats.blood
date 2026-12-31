@@ -1,0 +1,11 @@
+namespace sample
+
+priv fn core(opts: nats.Options) -> str needs { nats.Network } fails { nats.Error } {
+    nats.with_client(opts) { c =>
+        let subject = nats.inbox(mut c)
+        let sid = nats.subscribe(mut c, subject)?
+        nats.publish(mut c, subject, "Hello from Blood!")?
+        let message = nats.next_for(mut c, sid, 1000)?
+        message.text()?
+    }?
+}

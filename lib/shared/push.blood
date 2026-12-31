@@ -1,0 +1,198 @@
+namespace nats
+
+/// A push subscription with a private delivery inbox on the shared driver.
+/// Release stops local delivery. Durable consumer state remains on the server.
+pub linear struct SharedPushSubscription {
+    consumer: Consumer,
+    priv inbox: DeliveryInbox,
+    priv heartbeat_ms: u64,
+    priv heartbeat_deadline: u64 = 0,
+    priv start_sequence: u64,
+    priv initial_pending: u64,
+    priv created: str,
+    priv created_here: bool = false,
+    priv draining: bool = false,
+    priv stopped: bool = false,
+    priv ack_none: bool = false,
+    priv auto_ack: bool = false,
+}
+
+pub fn SharedPushSubscription.sid(sub: SharedPushSubscription) -> u64 { sub.inbox.sid }
+
+pub fn SharedPushSubscription.initial_consumer_pending(sub: SharedPushSubscription) -> u64 { sub.initial_pending }
+
+priv fn shared_push(info: ConsumerInfo, inbox: DeliveryInbox) -> SharedPushSubscription {
+    SharedPushSubscription {
+        created: info.created.clone(), initial_pending: initial_push_pending(info),
+        consumer: info.consumer(), inbox, ack_none: info.config.ack_policy == .None, heartbeat_ms: push_heartbeat(info), start_sequence: initial_ordered_sequence(info),
+    }
+}
+
+pub fn SharedJetStream.subscribe_push(s: SharedJetStream, stream: str, cfg: ConsumerConfig)
+    -> SharedPushSubscription needs { Messaging, Inboxes, std.sys.Random } fails { Error } {
+    create_shared_push(s, stream, cfg, 0)?
+}
+
+priv fn create_shared_push(s: SharedJetStream, stream: str, cfg: ConsumerConfig, limit: u64,
+                           requested: RequestedPolicies = RequestedPolicies {})
+    -> SharedPushSubscription needs { Messaging, Inboxes, std.sys.Random } fails { Error } {
+    let config = cfg.clone()
+    if config.deliver_subject.is_empty() { config.deliver_subject = Inboxes.new_subject()? }
+    validate_consumer_config(config)?
+    let box = Inboxes.push_inbox(config.deliver_subject, config.deliver_group, limit)?
+    errdefer Inboxes.release(box)
+    let info = s.create_consumer(stream, config) catch {
+        Error { kind: .Conflict, .. } if !cfg.deliver_group.is_empty() && !cfg.durable_name.is_empty() &&
+                                         cfg.deliver_subject.is_empty() => {
+            // A queue created concurrently chooses one shared delivery
+            // subject. Check compatibility before joining the winner.
+            let key = Consumer { stream: stream.clone(), name: cfg.durable_name.clone() }
+            let existing = s.consumer_info(key)?
+            verify_subscription(cfg, existing.config, requested)?
+            let member = subscribe_existing_shared(s.context, existing)?
+            Inboxes.release(box)
+            return member
+        },
+        e => fail e,
+    }
+    if info.config.deliver_subject != config.deliver_subject {
+        fail Error { kind: .Conflict, reason: "consumer uses a different delivery subject" }
+    }
+    let sub = shared_push(info, box)
+    sub.created_here = true
+    sub
+}
+
+pub fn SharedJetStream.bind_push(s: SharedJetStream, key: Consumer)
+    -> SharedPushSubscription needs { Messaging, Inboxes } fails { Error } {
+    let info = s.consumer_info(key)?
+    subscribe_existing_shared(s.context, info)?
+}
+
+priv fn subscribe_existing_shared(js: JetStream, info: ConsumerInfo)
+    -> SharedPushSubscription needs { Messaging, Inboxes } fails { Error } {
+    can_bind_push(info)?
+    let box = Inboxes.push_inbox(info.config.deliver_subject, info.config.deliver_group, 0)?
+    errdefer Inboxes.release(box)
+    Messaging.flush(js.timeout_ms)?
+    shared_push(info, box)
+}
+
+priv fn shared_flow_control(m: Message) needs { Messaging } fails { Error } {
+    let stalled = m.headers.get("Nats-Consumer-Stalled")
+    if !stalled.is_empty() { Messaging.publish(stalled, "", Headers {}, "")? }
+    if !m.reply.is_empty() && m.reply != stalled { Messaging.publish(m.reply, "", Headers {}, "")? }
+}
+
+pub fn SharedPushSubscription.next(mut sub: SharedPushSubscription, timeout_ms: u64)
+    -> Message needs { Messaging, Inboxes, std.sys.Clock } fails { Error } {
+    shared_push_until(mut sub, deadline_ms(timeout_ms), .None)?
+}
+
+pub fn SharedPushSubscription.next_with_context(mut sub: SharedPushSubscription, ctx: Option<RequestContext>)
+    -> Message needs { Messaging, Inboxes, std.sys.Clock } fails { Error } {
+    let deadline = resolve_deadline(ctx, false)?
+    shared_push_until(mut sub, deadline, .None) catch { e => fail context_error(move e, deadline) }
+}
+
+priv fn shared_push_until(mut sub: SharedPushSubscription, deadline: u64, expected: Option<u64>)
+    -> Message needs { Messaging, Inboxes, std.sys.Clock } fails { Error } {
+    if sub.stopped { fail no_subscription() }
+    // A slow callback or a paused reader is not a missed heartbeat.
+    // The shared driver can already have both data and heartbeats queued.
+    if sub.heartbeat_deadline <= std.sys.Clock.now() { sub.heartbeat_deadline = heartbeat_deadline(sub.heartbeat_ms) }
+    loop {
+        let until = if sub.draining { deadline } else { std.num.min(deadline, sub.heartbeat_deadline) }
+        let msg = Inboxes.next_before(sub.inbox, until) catch {
+            Error { kind: .Timeout, .. } if until < deadline => {
+                sub.heartbeat_deadline = 0
+                fail missed_heartbeat()
+            },
+            e => fail e,
+        }
+        renew_heartbeat(sub.heartbeat_ms, mut sub.heartbeat_deadline)
+        match delivery_kind(msg)? {
+            .Data => { msg.ack_disabled = sub.ack_none; return msg },
+            .Control => {
+                check_push_position(expected, msg.headers)?
+                shared_flow_control(msg)?
+            },
+            .End => fail failure_status(msg.headers),
+        }
+    }
+}
+
+pub fn SharedPushSubscription.drain(mut sub: SharedPushSubscription) needs { Inboxes } fails { Error } {
+    if sub.stopped || sub.draining { return }
+    Inboxes.drain(sub.inbox)?
+    sub.draining = true
+    disarm_heartbeat(mut sub.heartbeat_ms, mut sub.heartbeat_deadline)
+}
+
+pub fn SharedPushSubscription.stop(mut sub: SharedPushSubscription) needs { Inboxes } {
+    if sub.stopped || !Inboxes.owns(sub.inbox) { return }
+    Inboxes.release(sub.inbox)
+    sub.stopped = true
+    disarm_heartbeat(mut sub.heartbeat_ms, mut sub.heartbeat_deadline)
+}
+
+pub fn SharedPushSubscription.is_closed(sub: SharedPushSubscription) -> bool { sub.stopped }
+
+pub fn SharedPushSubscription.next_optional(mut sub: SharedPushSubscription, timeout_ms: u64)
+    -> Option<Message> needs { Messaging, Inboxes, std.sys.Clock } fails { Error } {
+    if sub.stopped { return .None }
+    let msg = sub.next(timeout_ms) catch {
+        Error { kind: .NoSubscription, .. } if sub.draining => {
+            sub.stopped = true
+            return .None
+        },
+        e => fail e,
+    }
+    .Some(msg)
+}
+
+/// Acknowledge successful callbacks unless the application has already
+/// sent a final acknowledgement. Synchronous next remains manual.
+pub fn SharedPushSubscription.auto_acknowledge(mut sub: SharedPushSubscription, enabled: bool) {
+    sub.auto_ack = enabled
+}
+
+pub fn SharedPushSubscription.consume(mut sub: SharedPushSubscription, idle_ms: u64,
+                                      handle: (mut Message) -> Flow fails E)
+    -> u64 needs { Messaging, Inboxes, std.sys.Clock } fails { Error, E } {
+    let count: u64 = 0
+    while sub.next_optional(idle_ms)? is .Some(msg) {
+        count += 1
+        let flow = handle(mut msg)?
+        if sub.auto_ack && !msg.acked && !sub.ack_none { msg.ack_shared()? }
+        match flow {
+            .Continue => {},
+            .Drain => sub.drain()?,
+            .Stop => { sub.stop(); break },
+        }
+    }
+    count
+}
+
+pub fn release_shared_push(move sub: SharedPushSubscription) needs { Inboxes } {
+    let SharedPushSubscription { inbox, stopped, .. } = sub
+    if !stopped { Inboxes.release(inbox) }
+}
+
+/// Deliver data to a caller-owned channel. The receiver acknowledges it.
+/// A zero limit runs until the subscription or channel closes. A full
+/// channel reports SlowConsumer without stalling the connection driver.
+pub fn SharedPushSubscription.forward_to(mut sub: SharedPushSubscription, output: std.sync.Channel<Message>,
+                                         limit: u64, idle_ms: u64)
+    -> u64 needs { Messaging, Inboxes, std.sys.Clock } fails { Error } {
+    let count = 0u64
+    while !output.is_closed() && (limit == 0 || count < limit) {
+        let .Some(msg) = sub.next_optional(idle_ms)? else { break }
+        match output.try_send(move msg) {
+            .Ok(_) => count += 1,
+            .Err(.Closed { .. }) => break,
+            .Err(.Full { .. }) => fail Error { kind: .SlowConsumer, sid: sub.sid(), reason: "push channel full" },
+        }
+    }
+    count
+}

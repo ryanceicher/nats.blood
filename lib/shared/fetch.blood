@@ -1,0 +1,100 @@
+namespace nats
+
+priv struct RemotePull {
+    inbox: DeliveryInbox,
+    progress: FetchProgress,
+    draining: bool = false,
+    rolling_ms: u64 = 0,
+}
+
+/// A streaming pull owned by one application task. The shared driver
+/// continues to service other calls between messages. Always release it.
+pub linear struct SharedFetch {
+    priv pull: RemotePull,
+}
+
+pub fn SharedClient.start_fetch(bus: SharedClient, js: JetStream, key: Consumer, options: FetchOptions)
+    -> SharedFetch needs { std.sys.Clock } fails { Error } {
+    start_shared_fetch(bus, js, key, options, .None)?
+}
+
+priv fn start_shared_fetch(bus: SharedClient, js: JetStream, key: Consumer, options: FetchOptions,
+                           limit: Option<u64>, submit_by: u64 = std.u64.MAX)
+    -> SharedFetch needs { std.sys.Clock } fails { Error } {
+    let deadline = std.num.min(submit_by, std.num.min(options.deadline_ns, deadline_ms(bus.timeout_ms)))
+    let job = pull_job(js, key, options, true, limit)
+    let .Started(value) = call_before(bus, move job, deadline)? else { fail driver_closed() }
+    SharedFetch { pull: value.take() }
+}
+
+pub fn SharedJetStream.start_fetch(s: SharedJetStream, key: Consumer, opts: FetchOptions)
+    -> SharedFetch needs { Pulls } fails { Error } {
+    Pulls.start_pull(s.context, key, opts)?
+}
+
+pub fn SharedFetch.received(f: SharedFetch) -> u64 { f.pull.progress.received }
+pub fn SharedFetch.bytes(f: SharedFetch) -> u64 { f.pull.progress.bytes }
+pub fn SharedFetch.pin_id(f: SharedFetch) -> str { f.pull.progress.pin_id.clone() }
+pub fn SharedFetch.finished(f: SharedFetch) -> bool { f.pull.progress.done }
+
+priv fn remote_pending(pull: RemotePull) -> u64 needs { Pulls } fails { Error } {
+    if pull.progress.done { return 0 }
+    Pulls.pending_pull(pull.inbox) catch {
+        Error { kind: .NoSubscription, .. } if pull.draining => 0,
+        e => fail e,
+    }
+}
+
+pub fn SharedFetch.pending(f: SharedFetch) -> u64 needs { Pulls } fails { Error } {
+    remote_pending(f.pull)?
+}
+
+priv fn read_remote(mut pull: RemotePull, deadline: u64)
+    -> Option<Message> needs { Messaging, Pulls, std.sys.Clock } fails { Error } {
+    while !pull.progress.done {
+        let expires = pull.progress.deadline
+        let hb = pull.progress.heartbeat_deadline
+        let until = if pull.draining { deadline } else { std.num.min(deadline, std.num.min(hb, expires)) }
+        let m = Pulls.read_pull(pull.inbox, until) catch {
+            Error { kind: .NoSubscription, .. } if pull.draining => { pull.progress.done = true; return .None },
+            Error { kind: .Timeout, .. } if !pull.draining && until == hb && hb < expires => fail missed_heartbeat(),
+            e => fail e,
+        }
+        if pull.rolling_ms != 0 && !pull.draining {
+            pull.progress.deadline = deadline_ms(pull.rolling_ms + 1000)
+        }
+        match track_delivery(mut pull.progress, m)? {
+            .Data => return .Some(m),
+            .Control => shared_flow_control(m)?,
+            .End if pull.rolling_ms != 0 => { pull.progress.done = false },
+            .End => return .None,
+        }
+    }
+    .None
+}
+
+pub fn SharedFetch.next(mut f: SharedFetch) -> Option<Message> needs { Messaging, Pulls, std.sys.Clock } fails { Error } {
+    errdefer { f.pull.progress.done = true }
+    read_remote(mut f.pull, std.u64.MAX)?
+}
+
+pub fn SharedFetch.next_timeout(mut f: SharedFetch, timeout_ms: u64)
+    -> Option<Message> needs { Messaging, Pulls, std.sys.Clock } fails { Error } {
+    read_remote(mut f.pull, deadline_ms(timeout_ms))?
+}
+
+priv fn drain_remote(mut pull: RemotePull) needs { Pulls } fails { Error } {
+    if pull.draining || pull.progress.done { return }
+    Pulls.drain_pull(pull.inbox, .None)?
+    pull.draining = true
+    disarm_progress(mut pull.progress)
+}
+
+pub fn SharedFetch.drain(mut f: SharedFetch) needs { Pulls } fails { Error } {
+    drain_remote(mut f.pull)?
+}
+
+pub fn release_shared_fetch(move f: SharedFetch) needs { Pulls } {
+    let SharedFetch { pull } = f
+    Pulls.release_pull(pull.inbox)
+}

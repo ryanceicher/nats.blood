@@ -1,0 +1,159 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn verify_remaining(mut c: Client, p: PullConsumer) needs { Network } fails { Error } {
+    let info = p.js.consumer_info(mut c, p.key)?
+    check(info.num_pending == 50 && info.num_ack_pending == 0 && info.num_waiting == 0,
+          "after stop limit, pending ${info.num_pending}, unacked ${info.num_ack_pending}, waiting ${info.num_waiting}")?
+}
+
+priv fn receive_and_confirm(r: MessageReceiver) needs { Messaging, std.sys.Clock } fails { Error } {
+    let .Some(m) = r.next(5000)? else { fail invalid("iterator closed below stop limit") }
+    m.double_ack_shared(5000)?
+}
+
+priv fn fifty_readers(r: MessageReceiver) needs { Messaging, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let tasks: Vec<u64> = []
+    for i in 0..50 { tasks.push(i) }
+    let results = std.tasks.par_map(tasks) { _ => try receive_and_confirm(r) }
+    check(results.len() == 50, "lost concurrent reader")?
+    for result in results { if result is .Err(e) { fail e.clone() } }
+    check(r.next(5000)?.is_none() && r.is_closed(), "next after stop limit did not return closed")?
+}
+
+priv fn concurrent_next_calls(bus: SharedClient, p: PullConsumer, opts: ConsumeOptions)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let feed = p.messages_shared(opts)?
+        with_receiver(feed.receiver(50)) { r => fifty_readers(r)? }?
+    }
+}
+
+priv fn stop_at_fifty(mut c: Client, p: PullConsumer, callbacks: bool, concurrent: bool) needs { TestHost } fails { Error } {
+    let config = ConsumeOptions { fetch: FetchOptions { batch: 40 }, stop_after: 50 }
+    for _ in 0..100 { let _ = p.js.publish(mut c, "FOO.A", "msg")? }
+    if concurrent {
+        with_shared(opts()?, SharedOptions {}) { bus => concurrent_next_calls(bus, p, config)? }?
+    } else if callbacks {
+        let n = p.consume(mut c, config, 5000) { conn, msg => msg.ack(mut conn)?; .Continue }?
+        check(n == 50, "auto stop at $n")?
+        wait_ms(10)?
+    } else {
+        let it = p.messages(mut c, config)?
+        defer release_messages(mut c, move it)
+        for _ in 0..50 {
+            let m = next_delivery(mut c, mut it, 5000)?
+            m.double_ack(mut c, 5000)?
+        }
+        check(it.next(mut c, 5000)?.is_none(), "expected closed after 50")?
+    }
+    verify_remaining(mut c, p)?
+}
+
+priv fn verify_pull_limits(mut c: Client, sid: u64, n: u64) needs { Network } fails { Error } {
+    for i in 0..n {
+        let r = next_for(mut c, sid, 100) catch { e => fail js_diagnostic(move e, "request ${i + 1} of $n") }
+        check(r.text()?.contains("\"max_bytes\":1024"), "wrong request size")?
+    }
+    let extra = try next_for(mut c, sid, 100)
+    if extra is .Ok(r) { fail invalid("unexpected request after $n pulls - ${r.text()?}") }
+    want_error(extra, .Timeout)?
+}
+
+priv fn byte_limit_deliveries(mut c: Client, mut it: Messages, callbacks: bool) needs { Network } fails { Error } {
+    if callbacks {
+        let count = 0u64
+        let trial = try it.consume(mut c, 100) { conn, m =>
+            m.ack(mut conn)?
+            count += 1
+            .Continue
+        }
+        want_error(trial, .Timeout)?
+        check(count == 10, "received $count of 10")?
+    } else {
+        for _ in 0..10 { let m = next_delivery(mut c, mut it, 2000)?; m.ack(mut c)? }
+    }
+}
+
+priv fn pull_count_and_bytes(mut c: Client, p: PullConsumer, callbacks: bool, small_only: bool)
+    needs { Network } fails { Error } {
+    let sid = monitor_fetches(mut c, p)?
+    let cfg = ConsumeOptions { fetch: FetchOptions { batch: if small_only { 2 } else { 10 }, max_bytes: 1024 },
+                               prefetch_mode: .Window, prefetch: if small_only { 1 } else { 5 } }
+    let it = p.messages(mut c, cfg)?
+    defer release_messages(mut c, move it)
+    let small = Message.new("FOO.A", "msg")
+    for _ in 0..10 { let _ = p.js.publish_msg(mut c, small)? }
+    byte_limit_deliveries(mut c, mut it, callbacks)?
+    if small_only { return }
+    verify_pull_limits(mut c, sid, 2)?
+    let large = Message.new("FOO.B", repeated("x", 950))
+    for _ in 0..10 { let _ = p.js.publish_msg(mut c, large)? }
+    byte_limit_deliveries(mut c, mut it, callbacks)?
+    verify_pull_limits(mut c, sid, if callbacks { 10 } else { 9 }) catch {
+        e => fail js_diagnostic(move e, "active pull ${it.active.progress.received}/${it.active.progress.batch} (${it.active.progress.bytes} bytes), ${it.outstanding_pulls()} outstanding"),
+    }
+    it.stop(mut c)
+}
+
+@derive(Copy, std.Json)
+priv struct ObservedBatch { batch: u64 }
+
+priv fn verify_pull_batch(mut c: Client, sid: u64, n: u64, timeout: u64) needs { Network } fails { Error } {
+    let m = next_for(mut c, sid, timeout)?
+    let request = decode_json<ObservedBatch>(m.data.view_of())?
+    check(request.batch == n, "wanted pull of $n, got ${request.batch}")?
+}
+
+priv fn ack_eight(r: MessageReceiver, first: std.sync.WaitFlag)
+    -> u64 needs { Messaging, std.sys.Clock } fails { Error } {
+    let count = 0u64
+    r.consume(15000, { _r, _e => }) { m =>
+        m.ack_shared()?
+        count += 1
+        if count == 2 { first.notify_all() }
+        .Continue
+    }?
+}
+
+priv fn observe_batch_expiry(mut c: Client, r: MessageReceiver, bus: SharedClient, p: PullConsumer, sid: u64)
+    needs { TestHost, Messaging } fails { Error } {
+    let first = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move first)
+    let until = deadline_ms(15000)
+    scope {
+        let reader = fork { ack_eight(r, first)? }
+        let observed = try {
+            verify_pull_batch(mut c, sid, 8, 3000)?
+            check(first.wait_timeout(3000000000), "missing first two deliveries")?
+            for _ in 0..2 { verify_pull_batch(mut c, sid, 6, 3000)? }
+            let end = deadline_ms(1000)
+            bus.force_reconnect(1000)?
+            verify_pull_batch(mut c, sid, 6, remaining_ms(end)?)?
+            for _ in 0..6 { let _ = p.js.publish(mut c, "test", "msg")? }
+            check(r.wait_closed(remaining_ms(until)?), "delivery did not stop after eight messages")?
+        }
+        if observed.is_err() { r.stop() }
+        let result = std.tasks.Task.join(move reader)
+        joined(move observed)?
+        let n = joined(move result)?
+        check(n == 8 && r.is_closed() && r.failure().is_none(), "stop_after received $n of eight after reconnect")?
+    }
+}
+
+priv fn receive_during_reconnect(mut c: Client, bus: SharedClient, p: PullConsumer, sid: u64) needs { TestHost } fails { Error } {
+    let cfg = ConsumeOptions { fetch: FetchOptions { batch: 10, wait_ms: 2000 }, stop_after: 8 }
+    provide { Messaging.Shared(bus) } {
+        let feed = p.messages_shared(cfg)?
+        with_receiver(feed.receiver(10)) { r => observe_batch_expiry(mut c, r, bus, p, sid)? }?
+    }
+}
+
+priv fn stop_after_reconnect(mut c: Client) needs { TestHost } fails { Error } {
+    let s = test_stream(mut c, "TEST", "test")?
+    defer { let _ = try s.js.delete_stream(mut c, "TEST") }
+    let p = test_pull(mut c, s, "C")?
+    let sid = monitor_fetches(mut c, p)?
+    for _ in 0..2 { let _ = p.js.publish(mut c, "test", "msg")? }
+    with_shared(quick_options()?, SharedOptions {}) { bus => receive_during_reconnect(mut c, bus, p, sid)? }?
+}

@@ -1,0 +1,183 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn monitor_fetches(mut c: Client, p: PullConsumer) -> u64 needs { Network } fails { Error } {
+    subscribe(mut c, "$$JS.API.CONSUMER.MSG.NEXT.${p.key.stream}.${p.key.name}")?
+}
+
+priv fn next_delivery(mut c: Client, mut it: Messages, timeout: u64) -> Message needs { Network } fails { Error } {
+    let .Some(m) = it.next(mut c, timeout)? else { fail invalid("iterator closed before delivery") }
+    m
+}
+
+priv fn measure_delivery(mut c: Client, p: PullConsumer) -> u64 needs { Network } fails { Error } {
+    let _ = p.js.publish(mut c, "FOO.123", "m0")?
+    let m = fetch_one(mut c, p)?
+    m.ack(mut c)?
+    m.subject.len() + m.reply.len() + m.data.len()
+}
+
+priv fn simple_deliveries(mut c: Client, p: PullConsumer, row: str, callbacks: bool)
+    needs { Network } fails { Error } {
+    let opts = ConsumeOptions {}
+    if row == "batch" { opts.fetch.batch = if callbacks { 4 } else { 3 } }
+    if row == "one" { opts.fetch.batch = 1 }
+    if row == "expiry" { opts.fetch.wait_ms = 2000 }
+    let byte_bound = row == "bytes" || row == "single byte limit"
+    let per_batch = if row == "bytes" { 2u64 } else { 1u64 }
+    if byte_bound {
+        opts.fetch.batch = 1000000
+        opts.fetch.max_bytes = per_batch * measure_delivery(mut c, p)?
+    }
+    let sid = monitor_fetches(mut c, p)?
+    let feed = p.messages(mut c, opts)?
+    defer release_messages(mut c, move feed)
+    push_five(mut c, p.js)?
+    if callbacks {
+        let n = 0u64
+        let got = feed.consume(mut c, 2000) { conn, m =>
+            n += 1
+            check(m.text()? == "m$n", "order at $n")?
+            m.ack(mut conn)?
+            if n == 5 { .Stop } else { .Continue }
+        }?
+        check(got == 5, "expected five callback deliveries")?
+    } else {
+        for i in 1..=5 {
+            let m = next_delivery(mut c, mut feed, 2000)?
+            check(m.text()? == "m$i", "order at $i")?
+            m.ack(mut c)?
+        }
+        feed.stop(mut c)
+        feed.stop(mut c)
+        check(feed.next(mut c, 5000)?.is_none(), "next after stop")?
+    }
+    flush(mut c)?
+    let pulls = subscription_stats(c, sid)?.queued
+    if byte_bound { check(pulls >= (5 + per_batch - 1) / per_batch, "$pulls pulls for byte limit")? }
+    if row == "one" && !callbacks { check(pulls == 5, "$pulls pulls with batch size one")? }
+    unsubscribe(mut c, sid)?
+}
+
+priv fn delete_during_consumption(mut c: Client, p: PullConsumer, callbacks: bool) needs { Network } fails { Error } {
+    let feed = p.messages(mut c, ConsumeOptions {})?
+    defer release_messages(mut c, move feed)
+    push_five(mut c, p.js)?
+    if callbacks {
+        let n = 0u64
+        let result = try feed.consume(mut c, 5000) { conn, _m =>
+            n += 1
+            if n == 5 { p.js.delete_consumer(mut conn, p.key)? }
+            .Continue
+        }
+        want_error(result, .Deleted)?
+        check(n == 5, "delivery count before deletion")?
+    } else {
+        for _ in 0..5 {
+            let m = next_delivery(mut c, mut feed, 2000)?
+            m.ack(mut c)?
+        }
+        p.js.delete_consumer(mut c, p.key)?
+        want_error(try feed.next(mut c, 5000), .Deleted)?
+    }
+    push_five(mut c, p.js)?
+    wait_ms(50)?
+    if !callbacks { check(feed.next(mut c, 500)?.is_none(), "iterator still delivering after deletion")? }
+}
+
+priv fn pull_missing_heartbeat(mut c: Client, p: PullConsumer, callbacks: bool) needs { Network } fails { Error } {
+    p.js.delete_consumer(mut c, p.key)?
+    let opts = ConsumeOptions {
+        fetch: FetchOptions { batch: 128, wait_ms: 30000, heartbeat_ms: .Some(500) }, error_on_missing_heartbeat: true,
+    }
+    let it = p.messages(mut c, opts)?
+    defer release_messages(mut c, move it)
+    let start = std.sys.Clock.now()
+    if callbacks {
+        want_error(try it.consume(mut c, 5000) { _conn, _m => .Continue }, .NoResponders)?
+        want_error(try it.consume(mut c, 5000) { _conn, _m => .Continue }, .MissedHeartbeat)?
+    } else { want_error(try it.next(mut c, 5000), .MissedHeartbeat)? }
+    let elapsed = std.sys.Clock.now() - start
+    check(elapsed >= 1000000000 && elapsed <= 1500000000, "heartbeat expired after $elapsed ns")?
+}
+
+priv fn competing_feeds(mut c: Client, p: PullConsumer) needs { Network } fails { Error } {
+    let a = p.messages(mut c, ConsumeOptions {})?
+    defer release_messages(mut c, move a)
+    let b = p.messages(mut c, ConsumeOptions {})?
+    defer release_messages(mut c, move b)
+    push_five(mut c, p.js)?
+    wait_ms(10)?
+    a.drain(mut c)?
+    b.drain(mut c)?
+    let left = a.consume(mut c, 1000) { conn, m => m.ack(mut conn)?; .Continue }?
+    let right = b.consume(mut c, 1000) { conn, m => m.ack(mut conn)?; .Continue }?
+    check(left + right == 5 && left > 0 && right > 0, "split $left/$right")?
+}
+
+priv fn pull_lifecycle_row(row: str, callbacks: bool) needs { TestHost } fails { Error } {
+    if row == "negative batch" {
+        type_rejected("negative_pull_batch", "type_mismatch")?
+        want_error(try FetchOptions.checked(.Messages(-1), FetchParameters {}), .Invalid)?
+        return
+    }
+    if row == "negative expiry" {
+        type_rejected("negative_pull_wait", "type_mismatch")?
+        want_error(try FetchOptions.checked(.Messages(1), FetchParameters { max_wait_ns: .Some(-1000000) }), .Invalid)?
+        return
+    }
+    if row == "restart" || row == "short next" {
+        pull_scenario(PullScenario { callbacks, ack: !callbacks, short_next: row == "short next" })?
+        return
+    }
+    let c = connect_with(quick_options()?)?
+    defer close(move c)
+    if row == "expiry/reconnect" { stop_after_reconnect(mut c)?; return }
+    let s = test_stream(mut c, "foo", "FOO.*")?
+    defer { let _ = try s.js.delete_stream(mut c, "foo") }
+    let p = ephemeral_pull(mut c, s, "")?
+    if row == "double subscribe" { competing_feeds(mut c, p)? }
+    else if row == "delete" { delete_during_consumption(mut c, p, callbacks)? }
+    else if row == "resubscribe" {
+        simple_deliveries(mut c, p, "base", callbacks)?
+        wait_ms(10)?
+        simple_deliveries(mut c, p, "base", callbacks)?
+    } else if row == "heartbeat" { pull_missing_heartbeat(mut c, p, callbacks)? }
+    else if row == "stop limit" || row == "concurrent" { stop_at_fifty(mut c, p, callbacks, row == "concurrent")? }
+    else if row == "stop" || row == "drain" || row.contains("closed") || row.starts_with("graceful") { test_feed_control(mut c, p, row, callbacks)? }
+    else if row == "both limits" || row == "batch status" {
+        pull_count_and_bytes(mut c, p, callbacks, row == "batch status")?
+    } else if row == "invalid heartbeat" {
+        let cfg = ConsumeOptions { fetch: FetchOptions { batch: 128, wait_ms: 30000, heartbeat_ms: .Some(20000) } }
+        want_error(try p.consume(mut c, cfg, 500) { _conn, _m => .Continue }, .Invalid)?
+    } else { simple_deliveries(mut c, p, row, callbacks)? }
+}
+
+// @go jetstream/test/pull.TestPullConsumerMessages reject-js-control
+// @go jetstream/test/pull.TestPullConsumerConsume reject-js-control
+priv fn js_pull_lifecycle() needs { TestHost } fails { Error } {
+    let callbacks = port_id().ends_with("Consume")
+    let rows: Vec<str> = if callbacks {
+        ["base", "double subscribe", "resubscribe", "batch", "one", "delete", "bytes", "stop limit", "expiry/reconnect",
+         "negative batch", "expiry", "negative expiry", "heartbeat", "stop", "drain", "closed after drain", "closed after stop",
+         "already closed", "both limits", "batch status", "invalid heartbeat", "restart"]
+    } else {
+        ["base", "batch", "single byte limit", "delete", "bytes", "one", "stop limit", "concurrent", "resubscribe",
+         "negative batch", "graceful stop", "graceful drain", "heartbeat", "stop", "drain", "both limits", "restart", "short next"]
+    }
+    let issues = ""
+    // Keep the server restarts last. These indexes preserve the upstream
+    // subtest identities when the execution order differs from Go's.
+    let indexes: Vec<u64> = if callbacks {
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 13]
+    } else { [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 15, 16, 17, 18, 10, 11] }
+    let graceful = ""
+    for i in 0..rows.len() {
+        let index = indexes[i]
+        let outcome = try pull_lifecycle_row(rows[i], callbacks)
+        if !callbacks && (index == 12 || index == 13) { go_row(mut graceful, index, outcome) }
+        else { go_row(mut issues, index, outcome) }
+    }
+    if !callbacks { go_row(mut issues, 14, try check(graceful.is_empty(), graceful)) }
+    check(issues.is_empty(), issues)?
+}

@@ -1,0 +1,274 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+// Deliberately invalid calls. The runner checks each named rejection independently.
+namespace nats
+priv fn reject_encode(ch: std.sync.Channel<bool>) {
+    let _ = json_bytes(ch)
+}
+priv fn reject_decode() fails { Error } {
+    let ch = decode_json<std.sync.Channel<bool>>("22")?
+    std.sync.Channel.release(move ch)
+}
+priv fn reject_publish(mut c: Client, ch: std.sync.Channel<bool>) needs { Network } fails { Error } {
+    publish_json(mut c, "foo", ch)?
+}
+priv fn reject_request(mut c: Client, ch: std.sync.Channel<bool>) needs { Network } fails { Error } {
+    let _ = request_json<std.sync.Channel<bool>, bool>(mut c, "foo", ch, 1000)?
+}
+priv fn reject_optional_timeout(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    let _ = bus.request_json<str, bool>("slow", "Hello", Option.None)?
+}
+
+priv fn reject_publish_request(mut c: Client, ch: std.sync.Channel<bool>) needs { Network } fails { Error } {
+    publish_request(mut c, "foo", "bar", json_bytes(ch).view_of())?
+}
+priv fn reject_receive_channel(mut c: Client) needs { Network } fails { Error } {
+    let _ = channel_subscribe(mut c, "foo", "not a chan")?
+}
+priv fn reject_nil_channel(mut c: Client) needs { Network } fails { Error } {
+    let _ = channel_subscribe(mut c, "foo", Option.None)?
+}
+priv fn reject_nil_callback(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    let _ = bus.listen(1, 1000, Option.None)?
+}
+priv fn reject_nil_connection() needs { std.sys.Clock } fails { Error } {
+    SharedClient.publish_json(Option.None, "foo", 1u64)?
+}
+priv fn reject_nil_publish_message(mut c: Client) needs { Network } fails { Error } {
+    publish_msg(mut c, Option.None)?
+}
+priv fn reject_nil_request_message(mut c: Client) needs { Network } fails { Error } {
+    let _ = request_msg(mut c, Option.None, 1000)?
+}
+priv fn reject_nonsubscriber(mut c: Client) needs { Network } fails { Error } {
+    let _ = listen(mut c, 1, 1000, "bar")?
+}
+priv fn reject_empty_callback(mut c: Client) needs { Network } fails { Error } {
+    let _ = listen(mut c, 1, 1000) { => .Stop }?
+}
+
+priv fn reject_unknown_verb() fails { Error } {
+    let _ = control_subject(100u64, "", "")?
+}
+priv fn reject_service_json(ch: std.sync.Channel<bool>) {
+    let _ = ServiceReply.json(ch)
+}
+
+priv fn reject_nil_object_config(mut c: Client) needs { Network } fails { Error } {
+    let js = JetStream {}
+    let _ = js.create_object_store(mut c, Option.None)?
+}
+
+priv fn reject_nil_object_link(mut c: Client, store: ObjectStore) needs { Network } fails { Error } {
+    let _ = store.add_link(mut c, "Nil Object", Option.None)?
+}
+priv fn reject_nil_bucket_link(mut c: Client, store: ObjectStore) needs { Network } fails { Error } {
+    let _ = store.add_bucket_link(mut c, "Nil Bucket", Option.None)?
+}
+
+priv fn reject_negative_retries() {
+    let n: i64 = -1
+    let _ = PublishOptions { retry_attempts: .Some(n) }
+}
+
+priv fn reject_negative_retry_interval() {
+    let n: i64 = -1
+    let _ = PublishOptions { retry_wait_ms: .Some(n) }
+}
+
+priv fn reject_negative_stall(mut c: Client, mut p: AsyncPublisher) needs { Network } fails { Error } {
+    let n: i64 = -1
+    let _ = p.publish_wait(mut c, "FOO.1", "msg 1", PublishOptions {}, n) { move _ => () }?
+}
+
+priv fn reject_sync_stall(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let _ = js.publish_with(mut c, "FOO.1", "msg 1", PublishOptions {}, 1000)?
+}
+
+priv fn reject_empty_push_handler(mut c: Client, mut p: PushConsumer) needs { Network } fails { Error } {
+    let _ = p.consume(mut c, 1000)?
+}
+
+priv fn reject_negative_pull_wait() {
+    let n: i64 = -50
+    let _ = FetchOptions { wait_ms: n }
+}
+
+priv fn reject_negative_heartbeat() {
+    let n: i64 = -2000
+    let _ = FetchOptions { heartbeat_ms: .Some(n) }
+}
+
+priv fn reject_pull_context_and_timeout(mut c: Client, mut p: PullConsumer) needs { Network } fails { Error } {
+    let _ = p.fetch(mut c, FetchOptions { wait_ms: 1000 }, deadline_ms(1000))?
+}
+
+priv fn reject_fetch_bytes_twice(mut c: Client, mut p: PullConsumer) needs { Network } fails { Error } {
+    let _ = p.fetch_bytes(mut c, 1000, 5000, FetchOptions { max_bytes: 1000 })?
+}
+
+priv fn reject_single_max_bytes(mut c: Client, mut p: PullConsumer) needs { Network } fails { Error } {
+    let _ = p.next_msg(mut c, 5000, FetchOptions { max_bytes: 1000 })?
+}
+
+priv fn reject_two_next_deadlines(mut c: Client, mut it: Messages) needs { Network } fails { Error } {
+    let _ = it.next(mut c, 500, deadline_ms(1000))?
+}
+
+priv fn reject_negative_pull_batch() {
+    let negative: i64 = -1
+    let _ = FetchOptions { batch: negative }
+}
+
+priv fn reject_ordered_max_bytes(mut c: Client, mut p: OrderedConsumer) needs { Network } fails { Error } {
+    let _ = p.next_msg(mut c, 5000, FetchOptions { max_bytes: 1000 })?
+}
+
+priv fn reject_ordered_concurrent(mut p: OrderedConsumer)
+    needs { Messaging, Pulls, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    scope {
+        let request = fork { p.fetch_shared(FetchOptions { wait_ms: 100 })? }
+        let _ = try p.fetch_shared(FetchOptions {})
+        let _ = std.tasks.Task.join(move request)
+    }
+}
+
+priv fn reject_ordered_twice(mut c: Client, move p: OrderedConsumer) needs { Network } fails { Error } {
+    let first = p.into_messages(mut c, ConsumeOptions {})?
+    defer release_messages(mut c, move first)
+    let second = p.into_messages(mut c, ConsumeOptions {})?
+    release_messages(mut c, move second)
+}
+
+priv fn reject_ordered_reuse(mut c: Client, move p: OrderedConsumer) needs { Network } fails { Error } {
+    let it = p.into_messages(mut c, ConsumeOptions {})?
+    it.stop(mut c)
+    release_messages(mut c, move it)
+    let _ = p.fetch(mut c, FetchOptions { batch: 5 })?
+}
+
+priv fn reject_ordered_parallel(mut p: OrderedConsumer)
+    needs { Messaging, Pulls, std.sys.Random, std.tasks.Tasks } {
+    let jobs: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let _ = std.tasks.par_map(jobs) { _ => try p.fetch_shared(FetchOptions { wait_ms: 1000 }) }
+}
+
+priv fn reject_ordered_reuse_bytes(mut c: Client, move p: OrderedConsumer) needs { Network } fails { Error } {
+    let it = p.into_messages(mut c, ConsumeOptions {})?
+    it.stop(mut c)
+    release_messages(mut c, move it)
+    let _ = p.fetch_bytes(mut c, 500, 5000)?
+}
+
+priv fn reject_ordered_reuse_nowait(mut c: Client, move p: OrderedConsumer) needs { Network } fails { Error } {
+    let it = p.into_messages(mut c, ConsumeOptions {})?
+    it.stop(mut c)
+    release_messages(mut c, move it)
+    let _ = p.fetch_no_wait(mut c, 5)?
+}
+
+priv fn reject_ordered_reuse_next(mut c: Client, move p: OrderedConsumer) needs { Network } fails { Error } {
+    let it = p.into_messages(mut c, ConsumeOptions {})?
+    it.stop(mut c)
+    release_messages(mut c, move it)
+    let _ = p.next_msg(mut c, 5000)?
+}
+
+priv fn reject_null_stream_config(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let _ = js.create_stream(mut c, Option.None)?
+}
+
+priv fn reject_null_stream_update(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let _ = js.update_stream(mut c, Option.None)?
+}
+
+priv fn reject_null_consumer_update(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let _ = js.update_consumer(mut c, "foo", Option.None)?
+}
+
+priv fn reject_publish_double_deadline(mut c: Client, js: JetStream) needs { Network } fails { Error } {
+    let _ = js.publish(mut c, "foo", "Hello JS", deadline_ms(1000))?
+}
+
+priv fn reject_deadlines_double_ack(mut c: Client, mut m: Message) needs { Network } fails { Error } {
+    m.double_ack(mut c, 1000, deadline_ms(2000))?
+}
+
+priv fn reject_deadlines_nak(mut c: Client, mut m: Message) needs { Network } fails { Error } {
+    m.nak(mut c, 1000, deadline_ms(2000))?
+}
+
+priv fn reject_deadlines_term(mut c: Client, mut m: Message) needs { Network } fails { Error } {
+    m.term(mut c, 1000, deadline_ms(2000))?
+}
+
+priv fn reject_deadlines_in_progress(mut c: Client, mut m: Message) needs { Network } fails { Error } {
+    m.in_progress(mut c, 1000, deadline_ms(2000))?
+}
+
+priv fn reject_fetch_on_push(mut c: Client, mut push: PushSubscription) needs { Network } fails { Error } {
+    let _ = PullConsumer.fetch(mut push, mut c, FetchOptions { batch: 10 })?
+}
+
+priv fn reject_pull_without_deadline(mut c: Client, mut p: PullConsumer) needs { Network } fails { Error } {
+    let _ = p.fetch(mut c, FetchOptions { batch: 10, wait_ms: Option.None })?
+}
+priv fn reject_duplicate_consumer_name(js: JetStream, mut c: Client, key: Consumer) needs { Network } fails { Error } {
+    let sub = js.bind_push(mut c, key, "push2")?
+    release_push(mut c, move sub)
+}
+
+priv fn reject_duplicate_stream_name(js: JetStream, mut c: Client) needs { Network } fails { Error } {
+    let sub = js.bind_push(mut c, Consumer { stream: "foo2", name: "push" }, "foo")?
+    release_push(mut c, move sub)
+}
+
+priv fn reject_negative_inactive_threshold() {
+    let n: i64 = -100000000
+    let _ = ConsumerConfig { inactive_threshold: n }
+}
+
+priv fn reject_ordered_push_durable() {
+    let _ = OrderedConfig { durable_name: "dlc" }
+}
+
+priv fn reject_ordered_push_ack() {
+    let _ = OrderedConfig { ack_policy: AckPolicy.Explicit }
+}
+
+priv fn reject_ordered_push_max_deliver() {
+    let _ = OrderedConfig { max_deliver: 10 }
+}
+
+priv fn reject_ordered_push_subject() {
+    let _ = OrderedConfig { deliver_subject: "some.subject" }
+}
+
+priv fn reject_two_tls_configs(first: TlsOptions, second: TlsOptions) {
+    let _ = Options { tls: [first.clone(), second.clone()] }
+}
+
+priv fn reject_ordered_concurrent_bytes(mut p: OrderedConsumer)
+    needs { Messaging, Pulls, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    scope {
+        let request = fork { p.fetch_bytes_shared(500, 100)? }
+        let _ = try p.fetch_bytes_shared(500, 100)
+        let _ = std.tasks.Task.join(move request)
+    }
+}
+
+priv fn reject_ordered_concurrent_nowait(mut p: OrderedConsumer)
+    needs { Messaging, Pulls, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    scope {
+        let request = fork { p.fetch_shared(FetchOptions { wait_ms: 100 })? }
+        let _ = try p.fetch_no_wait_shared(1)
+        let _ = std.tasks.Task.join(move request)
+    }
+}
+
+priv fn reject_manager_publish(mut c: Client) needs { JetStreamManager } fails { Error } {
+    let _ = JetStreamMessaging.publish(mut c, "foo", "hello")?
+}
+
+priv fn reject_producer_create(mut c: Client) needs { JetStreamMessaging } fails { Error } {
+    let _ = JetStreamManager.create_stream(mut c, .Some(StreamConfig { name: "FOO" }))?
+}

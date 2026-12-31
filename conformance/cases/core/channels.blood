@@ -1,0 +1,159 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn drain_messages(channel: std.sync.Channel<Message>) -> u64 fails { Error } {
+    let n: u64 = 0
+    while channel.try_recv() is .Ok(msg) {
+        check(msg.text()? == "Hello", "wrong channel message")?
+        n += 1
+    }
+    n
+}
+
+// @go test/sub.TestChanSubscriber reject-core
+priv fn channel_subscriber() needs { TestHost } fails { Error } {
+    type_rejected("nil_channel", "type_mismatch")?
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let slot = bus.as_ref()
+        invalid_slot(try slot.channel_subscribe("foo", .None), "channel argument required")?
+        let incoming = std.sync.Channel.new<Message>(128)
+        defer std.sync.Channel.release(move incoming)
+        let sub = slot.channel_subscribe("foo", .Some(incoming))?
+        check(sub.kind() == .Some(.Channel), "channel slot type")?
+        for _ in 0..100 { slot.publish("foo", "Hello")? }
+        slot.flush()?
+        check(drain_messages(incoming)? == 100, "connected channel count")?
+        sub.unsubscribe()?
+    }?
+    let c = open_test()?
+    defer close(move c)
+    let ch = std.sync.Channel.new<Message>(128)
+    defer std.sync.Channel.release(move ch)
+    let _ = channel_subscribe(mut c, "foo", ch)?
+    send_n(mut c, "foo", "Hello", 100)?
+    check(drain_messages(ch)? == 100, "channel count")?
+    ch.close()
+    want_error(try channel_subscribe(mut c, "foo", ch), .Invalid)?
+}
+
+// @go test/sub.TestChanQueueSubscriber core
+priv fn channel_queue_subscriber() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let ch = std.sync.Channel.new<Message>(100)
+    defer std.sync.Channel.release(move ch)
+    let _ = channel_queue_subscribe(mut c, "foo", "bar", ch)?
+    send_n(mut c, "foo", "Hello", 100)?
+    check(drain_messages(ch)? == 100, "queue channel count")?
+}
+
+// @go test/sub.TestChanSubscriberPendingLimits core
+priv fn channel_pending_limit() needs { TestHost } fails { Error } {
+    let pub_conn = open_test()?
+    defer close(move pub_conn)
+    // Direct and shared queue channels cover both Go queue entry points.
+    for mode in 0..3 {
+        let ch = std.sync.Channel.new<Message>(1100)
+        defer std.sync.Channel.release(move ch)
+        let o = opts()?
+        o.pending_messages = 1000
+        let limits = PendingLimits { messages: 1000, bytes: 0 }
+        if mode == 2 {
+            with_shared(o, SharedOptions {}) { bus =>
+                let sid = bus.channel_queue_subscribe("foo", "bar", ch)?
+                check((try bus.set_pending_limits(sid, limits)).is_err(), "channel limit change")?
+                bus.flush()?
+                send_n(mut pub_conn, "foo", "Hello", 1100)?
+                bus.flush()?
+            }?
+        } else {
+            let c = connect_with(o)?
+            defer close(move c)
+            let sid = if mode == 0 { channel_subscribe(mut c, "foo", ch)? }
+                      else { channel_queue_subscribe(mut c, "foo", "bar", ch)? }
+            check((try set_pending_limits(mut c, sid, limits)).is_err(), "channel limit change")?
+            flush(mut c)?
+            send_n(mut pub_conn, "foo", "Hello", 1100)?
+            flush(mut c)?
+        }
+        check(drain_messages(ch)? == 1100, "channel failed beyond configured limit")?
+    }
+}
+
+// @go test/sub.TestQueueChanQueueSubscriber core
+priv fn queue_two_channels() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let a = std.sync.Channel.new<Message>(100)
+    defer std.sync.Channel.release(move a)
+    let b = std.sync.Channel.new<Message>(100)
+    defer std.sync.Channel.release(move b)
+    let _ = channel_queue_subscribe(mut c, "foo", "bar", a)?
+    let _ = channel_queue_subscribe(mut c, "foo", "bar", b)?
+    send_n(mut c, "foo", "Hello", 100)?
+    let left = drain_messages(a)?
+    let right = drain_messages(b)?
+    check(left > 0 && right > 0 && left + right == 100, "queue channel fan-out")?
+}
+
+priv fn channel_owner(close_conn: bool) needs { TestHost } fails { Error } {
+    let channel = MessageChannel.new(100)
+    defer release_message_channel(move channel)
+    let ch = channel.queue
+    let c = open_test()?
+    let result = try {
+        let sid = channel_subscribe(mut c, "foo", ch)?
+        send_n(mut c, "foo", "Hello", 100)?
+        if !close_conn { unsubscribe(mut c, sid)? }
+    }
+    if close_conn {
+        close(move c)
+        joined(move result)?
+    } else {
+        defer close(move c)
+        joined(move result)?
+        check(drain_messages(ch)? == 100, "lost buffered deliveries")?
+        check(ch.try_send(Message.empty()).is_ok(), "user channel should remain writable after unsubscribe")?
+        return
+    }
+    check(drain_messages(ch)? == 100, "lost buffered deliveries")?
+    check(ch.try_send(Message.empty()).is_ok(), "user channel should remain writable")?
+}
+
+// @go test/sub.TestUnsubscribeChanOnSubscriber core
+priv fn unsub_keeps_channel() needs { TestHost } fails { Error } { channel_owner(false)? }
+
+// @go test/sub.TestCloseChanOnSubscriber core
+priv fn close_keeps_channel() needs { TestHost } fails { Error } { channel_owner(true)? }
+
+// @go test/sub.TestSubscriptionTypes core
+priv fn sub_types() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let limits = PendingLimits { messages: 1, bytes: 100 }
+    let a = subscribe(mut c, "foo")?
+    publish(mut c, "foo", "active")?
+    let _ = listen(mut c, a, 500) { mut client, mut m =>
+        check(subscription_info(client, m.sid)?.kind == .Callback, "callback type")?
+        set_pending_limits(mut client, m.sid, limits)?
+        let _ = subscription_stats(client, m.sid)?
+        .Stop
+    }?
+    want_error(try set_pending_limits(mut c, a, limits), .NoSubscription)?
+    want_error(try subscription_stats(c, a), .NoSubscription)?
+    let b = subscribe(mut c, "foo")?
+    check(subscription_info(c, b)?.kind == .Sync, "synchronous type")?
+    set_pending_limits(mut c, b, limits)?
+    let _ = subscription_stats(c, b)?
+    unsubscribe(mut c, b)?
+    want_error(try set_pending_limits(mut c, b, limits), .NoSubscription)?
+    want_error(try subscription_stats(c, b), .NoSubscription)?
+    let ch = std.sync.Channel.new<Message>(1)
+    defer std.sync.Channel.release(move ch)
+    let d = channel_subscribe(mut c, "foo", ch)?
+    check(subscription_info(c, d)?.kind == .Channel, "channel type")?
+    check((try set_pending_limits(mut c, d, limits)).is_err(), "set channel limits")?
+    let pending = try pending_stats(c, d)
+    let cleared = try clear_max_pending(mut c, d)
+    check(pending.is_err() && cleared.is_err(), "Go disallows pending statistics for a channel subscription")?
+}

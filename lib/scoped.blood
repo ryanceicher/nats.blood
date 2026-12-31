@@ -1,0 +1,52 @@
+namespace nats
+
+/// Connect, run the application and flush on success. The socket closes
+/// on all normal and typed error exits. For a long-lived connection with
+/// application-controlled shutdown, use connect_with and close directly.
+@inline
+pub fn with_client<R>(options: Options, body: (mut Client) -> R fails E)
+    -> R needs { Network } fails { Error, E } {
+    let c = connect_with(options)?
+    defer close(move c)
+    let value = body(mut c)?
+    if c.status != .Closed { flush(mut c)? }
+    value
+}
+
+/// Start one driver and wait until it serves commands. With
+/// retry_on_failed_connect the callback may start during backoff. Call
+/// wait_connected to require a session. On success flush writes unless the
+/// callback has already drained or stopped the driver. A failed callback
+/// keeps its original error. Tasks it forks must finish inside the callback.
+@inline
+pub fn with_shared<R>(options: Options, settings: SharedOptions, body: SharedClient -> R fails E)
+    -> R needs { Network, std.tasks.Tasks } fails { Error, E } {
+    let bus = SharedClient.with_options(settings)?
+    defer release_shared(move bus)
+    let result = scope {
+        let driver = fork { bus.run(options)? }
+        defer {
+            bus.stop()
+            let _ = std.tasks.Task.join(move driver)
+        }
+        let _ = bus.stats()?
+        let value = body(bus)?
+        flush_scope(bus)?
+        value
+    }
+    if bus.failure() is .Some(e) { fail e }
+    result
+}
+
+// A callback can leave a successful post in the final queue slot.
+// Retry only the flush barrier, never the already-admitted write.
+priv fn flush_scope(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    let until = deadline_ms(bus.timeout_ms)
+    loop {
+        if bus.is_closed() || bus.status() == .Closed { return }
+        let .Err(e) = try call_before(bus, .Flush, until) else { return }
+        if e.kind != .Busy { fail e }
+        let ns = std.num.min(remaining(until)?, 1000000u64)
+        if bus.stop_connect.wait_cancel(.Some(ns)) { return }
+    }
+}

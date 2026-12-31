@@ -1,0 +1,146 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/sub.TestSyncSubscriptionPending core
+priv fn pending_sync() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    send_n(mut c, "foo", "0123456789", 100)?
+    let full_queue = subscription_stats(c, sid)?
+    check(full_queue.queued == 100 && full_queue.bytes == 1000 && stats(c).pending_msgs == 100, "full pending queue")?
+    for _ in 0..99 { let _ = next_for(mut c, sid, 200)? }
+    let last = subscription_stats(c, sid)?
+    check(last.queued == 1 && last.bytes == 10, "remaining pending delivery")?
+}
+
+// @go test/sub.TestSyncSubscriptionPendingDrain core
+priv fn pending_sync_drain() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let sid = subscribe(mut c, "foo")?
+    send_n(mut c, "foo", "0123456789", 100)?
+    for _ in 0..100 { let _ = next_for(mut c, sid, 500)? }
+    let end = subscription_stats(c, sid)?
+    check(end.queued == 0 && end.bytes == 0 && end.delivered == 100, "no sync pending after delivery")?
+    unsubscribe(mut c, sid)?
+    want_error(try subscription_stats(c, sid), .NoSubscription)?
+}
+
+priv fn drained_callbacks(bus: SharedClient) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    scope {
+        let worker = fork { bus.listen(sid, 2000) { mut _msg => .Continue }? }
+        let action = try {
+            post_n(bus, "foo", "0123456789", 100)?
+            let end = deadline_ms(1500)
+            while bus.subscription_stats(sid)?.delivered < 100 { let _ = remaining(end)?; wait_ms(1)? }
+            let stats = bus.subscription_stats(sid)?
+            check(stats.queued == 0 && stats.bytes == 0 && stats.delivered == 100, "no callback pending")?
+            bus.unsubscribe(sid)?
+            want_error(try bus.subscription_stats(sid), .NoSubscription)?
+        }
+        if action.is_err() { bus.stop() }
+        let calls = std.tasks.Task.join(move worker)
+        joined(move action)?
+        check(joined(move calls)? == 100, "callback count")?
+    }
+}
+
+// @go test/sub.TestAsyncSubscriptionPendingDrain core
+priv fn pending_async_drain() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => drained_callbacks(bus)? }?
+}
+
+// @go test/sub.TestSetPendingLimits core
+priv fn set_sub_limits() needs { TestHost } fails { Error } {
+    let c = open_test()?
+    defer close(move c)
+    let invalid_rejected = true
+    for async_mode in [true, false] {
+        for bytes_only in [true, false] {
+            let sid = subscribe(mut c, "foo")?
+            for pair in [(0i64, 1i64), (1i64, 0i64)] {
+                let (messages, bytes) = pair
+                let bad = try { set_pending_limits(mut c, sid, PendingLimits.from_signed(messages, bytes)?)? }
+                if !(bad is .Err(Error { kind: .Invalid, .. })) { invalid_rejected = false }
+            }
+            let limits = if bytes_only { PendingLimits.from_signed(-1, 250)? }
+                         else { PendingLimits.from_signed(25, -1)? }
+            set_pending_limits(mut c, sid, limits)?
+            send_n(mut c, "foo", "hello", 100)?
+            let count: u64 = if bytes_only { 50 } else { 25 }
+            let s = subscription_stats(c, sid)?
+            check(s.limits.messages == limits.messages && s.limits.bytes == limits.bytes, "limits retained")?
+            check(s.queued == count && s.bytes == count * 5, "only configured limit applied")?
+            if async_mode {
+                let _ = listen(mut c, sid, 500) { mut client, mut m =>
+                    let rest = subscription_stats(client, m.sid)?
+                    check(rest.queued == count - 1 && rest.bytes == (count - 1) * 5, "pending in callback")?
+                    .Stop
+                }?
+            } else { unsubscribe(mut c, sid)? }
+        }
+    }
+    check(invalid_rejected, "Go rejects zero pending limits")?
+}
+
+priv fn header_accounting(mut c: Client, async_mode: bool, headers: bool, body: str)
+    needs { Network } fails { Error } {
+    let m = Message.new("pending.headers", body)
+    m.reply = "pending.reply"
+    let size = body.len()
+    if headers {
+        let value = repeated("x", 4096)
+        m.headers.add("X-Trace", value)?
+        size += "NATS/1.0\r\nX-Trace: $value\r\n\r\n".len()
+    }
+    let sid = subscribe(mut c, m.subject)?
+    set_pending_limits(mut c, sid, PendingLimits { messages: 0, bytes: 2 * size })?
+    for _ in 0..3 { publish_msg(mut c, m)? }
+    flush(mut c)?
+    let initial = subscription_stats(c, sid)?
+    check(initial.dropped == 1 && initial.queued == 2 && initial.bytes == 2 * size, "pending header bytes")?
+    check(has_event(mut c, .SlowConsumer), "slow consumer event")?
+    if async_mode {
+        let seen: u64 = 0
+        let _ = listen(mut c, sid, 1000) { mut client, mut msg =>
+            msg = Message.empty()
+            seen += 1
+            let s = subscription_stats(client, sid)?
+            if seen == 2 {
+                check(s.bytes == 0 && s.queued == 0 && s.delivered == 2, "drained despite callback mutation")?
+                publish_msg(mut client, m)?
+            }
+            if seen == 3 {
+                check(s.dropped == 1 && s.bytes == 0 && s.delivered == 3, "room returned")?
+                .Stop
+            } else { .Continue }
+        }?
+    } else {
+        want_error(try next_for(mut c, sid, 1000), .SlowConsumer)?
+        for _ in 0..2 { let _ = next_for(mut c, sid, 1000)? }
+        let end = subscription_stats(c, sid)?
+        check(end.queued == 0 && end.bytes == 0 && end.delivered == 2, "drained")?
+        publish_msg(mut c, m)?
+        let _ = next_for(mut c, sid, 1000)?
+        check(subscription_stats(c, sid)?.dropped == 1, "room returned")?
+        unsubscribe(mut c, sid)?
+    }
+    check(initial.max_queued == 3 && initial.max_bytes == 3 * size, "Go high-water includes rejected messages")?
+}
+
+// @go test/sub.TestSubscriptionPendingHeaderBytes core
+priv fn header_pending_bytes() needs { TestHost } fails { Error } {
+    let failures = ""
+    for async_mode in [false, true] {
+        for i in 0..3 {
+            let c = open_test()?
+            defer close(move c)
+            let body = if i == 0 { "" } else { "payload" }
+            let outcome = try header_accounting(mut c, async_mode, i != 2, body)
+            go_row(mut failures, if async_mode { i + 3 } else { i }, outcome)
+        }
+    }
+    check(failures.is_empty(), failures)?
+}

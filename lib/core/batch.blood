@@ -1,0 +1,51 @@
+namespace nats
+
+/// Validate a whole batch before publishing any member. This is a Core
+/// operation. A socket error can still leave a successfully sent prefix.
+/// Use JetStream.publish_atomic for transactional storage.
+pub fn publish_batch(mut c: Client, messages: [Message]) needs { Network } fails { Error } {
+    publish_batch_before(mut c, messages, std.u64.MAX)?
+}
+
+priv fn publish_batch_before(mut c: Client, messages: [Message], deadline: u64) needs { Network } fails { Error } {
+    let offline = c.status == .Disconnected && c.options.max_reconnect > 0
+    if !offline { check_open(c)? }
+    let reserved = c.offline.len()
+    let scratch = std.bytes.Bytes.new()
+    for i in 0..messages.len() {
+        let m = messages[i]
+        if i == 0 || messages[i - 1].subject != m.subject { validate_publication(m.subject, c.options.skip_subject_validation)? }
+        let header_len = validate_batch_fields(m)?
+        let size = header_len + m.data.len()
+        if size > max_payload(c) {
+            fail Error { kind: .MaxPayload, reason: "batch publication exceeds server payload limit" }
+        }
+        if header_len != 0 && !c.info.headers {
+            fail Error { kind: .Unsupported, reason: "server does not support headers" }
+        }
+        if offline {
+            scratch.clear()
+            append_control(mut scratch, m.subject, m.reply, header_len, size)
+            let bytes = scratch.len() + size + 2
+            if reserved >= c.options.reconnect_buffer || (!c.options.allow_final_reconnect_frame &&
+               full(c.options.reconnect_buffer, reserved, bytes)) {
+                fail Error { kind: .ReconnectBuffer, reason: "batch exceeds reconnect buffer" }
+            }
+            reserved += bytes
+        }
+    }
+    for m in messages {
+        publish_core_before(mut c, m.subject, m.reply, m.headers, m.data.view_of(), deadline)?
+    }
+}
+
+priv fn validate_batch_entry(m: Message) -> u64 fails { Error } {
+    validate_subject(m.subject, false)?
+    validate_batch_fields(m)?
+}
+
+priv fn validate_batch_fields(m: Message) -> u64 fails { Error } {
+    if !m.reply.is_empty() { validate_subject(m.reply, false)? }
+    if m.headers.is_empty() { return 0 }
+    checked_header_size(m.headers)?
+}

@@ -1,0 +1,29 @@
+namespace nats
+
+// Estimated storage retained by a message, excluding the containing slot.
+// Use the backing buffer capacity so a small slice with a large allocation
+// cannot bypass the queue budget. This is accounting, not an RSS estimate.
+priv fn message_charge(m: Message) -> u64 {
+    publication_charge(m.subject, m.reply, m.headers, m.data)
+}
+
+priv fn publication_charge(subject: str, reply: str, headers: Headers, data: std.bytes.Bytes) -> u64 {
+    // A moved message keeps reserved slots even after a field was removed.
+    subject.len() + reply.len() + data.cap() + header_charge(headers, headers.fields.cap())
+}
+
+priv fn header_charge(headers: Headers, slots: u64) -> u64 {
+    let cost = headers.description.len() + std.mem.size_of<Header>() * slots
+    for h in headers.fields { cost += h.name.len() + h.value.len() }
+    cost
+}
+
+priv fn delivery_charge(m: Message) -> u64 {
+    std.mem.size_of<Pending>() + message_charge(m)
+}
+
+priv fn release_pending(mut stats: Stats, sub: SubscriptionStats) {
+    stats.pending_msgs -= sub.queued
+    stats.pending_bytes -= sub.bytes
+    stats.pending_memory -= sub.pending_memory
+}

@@ -1,0 +1,203 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// @go test/netchan.TestBadChan reject-core
+priv fn encoded_bad_channel() needs { TestHost } fails { Error } {
+    type_rejected("receive_channel", "type_mismatch")?
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let client = EncodedClient.new(.Some(bus), "default")?
+        let bad = Binding.single("not a chan")
+        let opts = SubscriptionOptions { subject: "foo" }
+        for _ in 0..2 {
+            let sent = try client.bind_send("foo", bad) { _ => {} }
+            let received = try client.bind_receive(opts, bad, 1000)
+            let .Err(a) = sent else { fail invalid("bound sender to text") }
+            let .Err(b) = received else { fail invalid("bound receiver to text") }
+            check(a == b && a.kind == .Invalid && a.reason == "channel argument required", "wrong channel error")?
+        }
+    }?
+}
+
+priv fn receive_integers(bus: SharedClient, sid: u64, ch: std.sync.Channel<i32>)
+    -> u64 needs { std.sys.Clock } fails { Error } {
+    let ec = EncodedClient.new(.Some(bus), "default")?
+    ec.receive_channel(sid, Binding.channel(ch), 1000)?
+}
+
+priv fn integer_channel(bus: SharedClient, group: str, count: u64, bad: bool)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let ec = EncodedClient.new(.Some(bus), "default")?
+    let sid = ec.queue_subscribe("foo", group)?
+    let ch = std.sync.Channel.new<i32>(count)
+    defer std.sync.Channel.release(move ch)
+    bus.auto_unsubscribe(sid, count)?
+    scope {
+        let consumer = fork { receive_integers(bus, sid, ch)? }
+        let sent = try {
+            wait_listening(bus, sid)?
+            check(bus.subscription_info(sid)?.queue == group, "wrong channel queue")?
+            if bad { ec.publish("foo", Binding.single("Hello World"))? }
+            else { for _ in 0..count { ec.publish("foo", Binding.single(22i32))? } }
+            ec.flush()?
+        }
+        let consumed = std.tasks.Task.join(move consumer)
+        joined(move sent)?
+        let expected = if bad { 0u64 } else { count }
+        check(joined(move consumed)? == expected && ch.len() == expected, "decoded channel depth")?
+    }
+    if bad {
+        let errors = 0u64
+        while bus.next_event() is .Some(e) {
+            if e.sid == sid && e.cause == .Some(.Decode) { errors += 1 }
+        }
+        check(errors == 1, "expected one channel decode error")?
+    } else {
+        for _ in 0..count {
+            let .Ok(n) = ch.recv_timeout(1000000000) else { fail invalid("missing delivery") }
+            check(n == 22i32, "wrong channel value")?
+        }
+    }
+    ch.close()
+}
+
+// @go test/netchan.TestSimpleRecvChan core
+// @go test/netchan.TestQueueRecvChan core
+// @go test/netchan.TestRecvChanMultipleMessages core
+priv fn encoded_receives() needs { TestHost } fails { Error } {
+    let group = if port_id().contains("Queue") { "bar" } else { "" }
+    let count = if port_id().contains("Multiple") { 10u64 } else { 1u64 }
+    with_shared(opts()?, SharedOptions {}) { bus => integer_channel(bus, group, count, false)? }?
+}
+
+// @go test/netchan.TestDecoderErrRecvChan core
+priv fn encoded_channel_error() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => integer_channel(bus, "", 1, true)? }?
+}
+
+priv fn close_bound_receiver(bus: SharedClient, unsub: bool) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let ec = EncodedClient.new(.Some(bus), "default")?
+    let ch = std.sync.Channel.new<i32>(1)
+    defer std.sync.Channel.release(move ch)
+    let sid = ec.subscribe("foo")?
+    scope {
+        let receiver = fork { receive_integers(bus, sid, ch)? }
+        let result = try {
+            wait_listening(bus, sid)?
+            if unsub { bus.unsubscribe(sid)? }
+            else {
+                ch.close()
+                ec.publish("foo", Binding.single(22i64))?
+                ec.flush()?
+            }
+        }
+        let stopped = std.tasks.Task.join(move receiver)
+        joined(move result)?
+        check(joined(move stopped)? == 0 && ch.len() == 0, "value sent to closed channel")?
+    }
+    bus.flush()?
+    let state = bus.snapshot()?
+    check(state.subscriptions == 0 && state.waiting_calls == 0, "retained an encoded receiver")?
+}
+
+// @go test/netchan.TestRecvChanPanicOnClosedChan core
+// @go test/netchan.TestRecvChanAsyncLeakGoRoutines core
+// @go test/netchan.TestRecvChanLeakGoRoutines core
+priv fn encoded_channel_release() needs { TestHost } fails { Error } {
+    let unsub = port_id().ends_with("TestRecvChanLeakGoRoutines")
+    let before = resource_baseline()?
+    with_shared(opts()?, SharedOptions {}) { bus => close_bound_receiver(bus, unsub)? }?
+    check_released(before, "encoded receiver leak")?
+    // Check a raw channel subscription's direct sender lifetime as well.
+    let c = open_test()?
+    defer close(move c)
+    flush(mut c)?
+    let live = resource_baseline()?
+    let targets = c.outputs.len()
+    let ch = std.sync.Channel.new<Message>(1)
+    defer std.sync.Channel.release(move ch)
+    let sid = channel_subscribe(mut c, "foo", ch)?
+    if unsub { unsubscribe(mut c, sid)? }
+    else {
+        ch.close()
+        publish_json(mut c, "foo", 22i64)?
+        flush(mut c)?
+    }
+    check(!is_subscribed(c, sid) && c.outputs.len() == targets, "retained sender after channel close")?
+    check_released(live, "leaked sender")?
+}
+
+priv fn send_integer(bus: SharedClient) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let sid = bus.subscribe("foo")?
+    let ch = std.sync.Channel.new<i32>(1)
+    defer std.sync.Channel.release(move ch)
+    scope {
+        let producer = fork {
+            let ec = EncodedClient.new(.Some(bus), "default")?
+            ec.bind_send("foo", Binding.channel(ch)) { _ => {} }?
+        }
+        let sent = ch.try_send(22i32)
+        ch.close()
+        check(joined(std.tasks.Task.join(move producer))? == 1 && sent.is_ok(), "channel send")?
+        let m = bus.next_for(sid, 1000)?
+        check(m.text()? == "22" && m.decode_json<i32>()? == 22i32, "decoded value")?
+    }
+}
+
+// @go test/netchan.TestSimpleSendChan core
+priv fn enc_send_channel() needs { TestHost } fails { Error } {
+    with_shared(opts()?, SharedOptions {}) { bus => send_integer(bus)? }?
+}
+
+priv fn failed_sender<T: WireValue + std.Portable>(bus: SharedClient, ch: std.sync.Channel<T>,
+        errors: std.sync.Channel<Error>) -> u64 needs { std.sys.Clock } fails { Error } {
+    let ec = EncodedClient.new(.Some(bus), "default")?
+    ec.bind_send("foo", Binding.channel(ch)) { e => let _ = errors.try_send(e.clone()) }?
+}
+
+priv fn send_failure(bus: SharedClient, oversized: bool) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let errors = std.sync.Channel.new<Error>(1)
+    defer std.sync.Channel.release(move errors)
+    let kind = if oversized { ErrorKind.MaxPayload } else { ErrorKind.Closed }
+    if oversized {
+        let ch = std.sync.Channel.new<std.bytes.Bytes>(1)
+        defer std.sync.Channel.release(move ch)
+        scope {
+            let producer = fork { failed_sender(bus, ch, errors)? }
+            let body = std.bytes.Bytes.with_capacity(2097152)
+            body.push_str(repeated("x", 2097152))
+            let sent = ch.try_send(move body)
+            ch.close()
+            let result = std.tasks.Task.join(move producer)
+            check(sent.is_ok(), "queue oversized payload")?
+            want_error(result, kind)?
+        }
+    } else {
+        let ch = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ch)
+        scope {
+            let producer = fork { failed_sender(bus, ch, errors)? }
+            let sent = try {
+                let end = deadline_ms(100)
+                while std.sys.Clock.now() < end {
+                    let _ = ch.try_send(true)
+                    wait_ms(1)?
+                }
+                bus.stop()
+                let _ = ch.try_send(true)
+            }
+            ch.close()
+            let result = std.tasks.Task.join(move producer)
+            joined(move sent)?
+            want_error(result, kind)?
+        }
+    }
+    let .Ok(e) = errors.recv_timeout(1000000000) else { fail invalid("missing channel publish error") }
+    check(e.kind == kind, "wrong channel publish error")?
+}
+
+// @go test/netchan.TestFailedChannelSend core
+priv fn enc_send_failure() needs { TestHost } fails { Error } {
+    for oversized in [false, true] {
+        with_test_driver(opts()?) { bus => send_failure(bus, oversized)? }?
+    }
+}

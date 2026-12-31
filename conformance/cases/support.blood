@@ -1,0 +1,182 @@
+namespace nats
+
+priv fn check(ok: bool, label: str) fails { Error } {
+    if !ok { fail invalid("assertion failed - $label") }
+}
+
+priv bundle TestHost = { Network, std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { Network, std.os.Libc, std.tasks.PoolTasks } {
+        let id = std.sys.Env.arg(0) ?? ""
+        try {
+            run_port(id)?
+            std.sys.Stdio.write_out("PORT_OK $id\n")?
+            0
+        } catch {
+            Error { reason, kind: .Unsupported, code: 777, .. } => {
+                std.sys.Stdio.eprintln("PORT_SKIP $reason")
+                77
+            },
+            Error { reason, kind, code, err_code, .. } => {
+                std.sys.Stdio.eprintln("PORT_ERROR $kind ($code, $err_code) $reason")
+                1
+            },
+            std.sys.IoError { .. } => 2,
+        }
+    }
+}
+
+priv fn setting(key: str) -> str needs { std.sys.Env } fails { Error } {
+    let .Some(value) = std.sys.Env.var(key) else { fail invalid("missing $key") }
+    if value.is_empty() { fail invalid("empty $key") }
+    value.clone()
+}
+
+priv fn opts() -> Options needs { std.sys.Env } fails { Error } {
+    Options { servers: [setting("NATS_ADDR")?] }
+}
+
+priv fn open_test() -> Client needs { Network, std.sys.Env } fails { Error } {
+    connect_with(opts()?)?
+}
+
+priv fn repeated(text: str, count: u64) -> str {
+    let result = ""
+    for _ in 0..count { result.push(text) }
+    result
+}
+
+priv fn port_skip(reason: str) fails { Error } {
+    fail Error { kind: .Unsupported, code: 777, reason: reason.clone() }
+}
+
+priv fn port_id() -> str needs { std.sys.Env } { std.sys.Env.arg(0) ?? "" }
+
+priv fn connect_failure(o: Options) -> Error needs { Network } fails { Error } {
+    let result = try connect_with(o)
+    match move result {
+        .Err(e) => e,
+        .Ok(c) => { close(move c); fail invalid("expected connect to fail") },
+    }
+}
+
+priv fn has_event(mut c: Client, kind: EventKind) -> bool {
+    while next_event(mut c) is .Some(e) {
+        if e.kind == kind { return true }
+    }
+    false
+}
+
+priv fn wait_disconnected(mut c: Client, timeout_ms: u64) needs { Network } fails { Error } {
+    let end = deadline_ms(timeout_ms)
+    while status(c) == .Connected {
+        if (try pump(mut c, end)) is .Err(e) {
+            if status(c) != .Disconnected { fail e }
+        }
+    }
+    check(status(c) == .Disconnected, "expected disconnected state")?
+}
+
+priv fn wait_ms(ms: u64) fails { Error } {
+    let flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
+    retry_pause(ms, flag)?
+}
+
+priv fn control(command: str) needs { std.sys.Stdio } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    try {
+        std.sys.Stdio.write_out("CONTROL $command\n")?
+        let _ = std.sys.Stdio.read_in(mut b)?
+    } catch { std.sys.IoError { .. } => fail invalid("fixture pipe closed") }
+    check(std.bytes.eq(b.view_of(), "+\n"), "fixture did not acknowledge $command")?
+}
+
+priv fn joined<T>(move result: Result<T, Error>) -> T fails { Error } {
+    match move result {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn want_error<T>(result: Result<T, Error>, kind: ErrorKind) fails { Error } {
+    let .Err(e) = result else { fail invalid("expected $kind, got success") }
+    check(e.kind == kind, "wanted $kind, got ${e.kind} - ${e.reason}")?
+}
+
+priv fn quick_options() -> Options needs { std.sys.Env } fails { Error } {
+    let o = opts()?
+    o.reconnect_wait_ms = 25
+    o.reconnect_jitter_ms = 0
+    o.reconnect_tls_jitter_ms = 0
+    o.randomize = false
+    o.connect_timeout_ms = 1000
+    o
+}
+
+priv fn await_kind(events: EventListener, kind: EventKind, timeout: u64) -> Event
+    needs { std.sys.Clock } fails { Error } {
+    let end = deadline_ms(timeout)
+    while events.next(remaining_ms(end)?)? is .Some(e) {
+        if e.kind == kind { return e }
+    }
+    fail invalid("event stream closed before $kind")
+}
+
+// The connection broadcasts Closed just before the shared driver closes
+// its command queue. Wait for that teardown to complete as well.
+priv fn expect_closed(bus: SharedClient) needs { std.sys.Clock } fails { Error } {
+    check(bus.status() == .Closed, "unexpected terminal status")?
+    let end = deadline_ms(1000)
+    while !bus.is_closed() {
+        if std.sys.Clock.now() >= end { fail invalid("driver still accepting commands after close") }
+        wait_ms(1)?
+    }
+}
+
+// Used only where an application deliberately breaks the connection. The
+// test itself owns the assertions about driver failure and terminal events.
+@inline
+priv fn with_test_driver(o: Options, body: SharedClient -> () fails E)
+    needs { Network, std.tasks.Tasks } fails { Error, E } {
+    let bus = SharedClient.with_options(SharedOptions {})?
+    defer release_shared(move bus)
+    scope {
+        let worker = fork { bus.run(o)? }
+        defer { bus.stop(); let _ = std.tasks.Task.join(move worker) }
+        bus.flush()?
+        body(bus)?
+    }
+}
+
+// Row numbers are zero-based indexes into subtests.json for the active Go
+// function. Emit a row only after its Blood assertions actually ran. The
+// runner rejects duplicate indexes and never infers success from a parent.
+priv fn row_outcome(index: u64, result: Result<(), Error>, limited: bool) needs { std.sys.Stdio } {
+    if result is .Err(e) {
+        let detail = std.json.encode("${e.kind} (${e.code}, ${e.err_code}) ${e.reason}")
+        std.sys.Stdio.eprintln("PORT_ROW $index fail $detail")
+    } else {
+        let outcome = if limited { "partial" } else { "pass" }
+        std.sys.Stdio.eprintln("PORT_ROW $index $outcome")
+    }
+}
+
+priv fn go_row(mut errors: str, index: u64, result: Result<(), Error>) needs { std.sys.Stdio } {
+    row_outcome(index, result, false)
+    test_issues(mut errors, "row $index", result)
+}
+
+priv fn limited_row(mut errors: str, index: u64, result: Result<(), Error>) needs { std.sys.Stdio } {
+    row_outcome(index, result, true)
+    test_issues(mut errors, "row $index", result)
+}
+
+priv fn row_ok(index: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("PORT_ROW $index pass")
+}
+
+priv fn row_partial(index: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("PORT_ROW $index partial")
+}

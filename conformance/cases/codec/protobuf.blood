@@ -1,0 +1,233 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+// Map the Person application schema to the library's schema-free records.
+// Go's deterministic map order is used solely for the wire comparisons.
+priv fn pb_fields(name: str, age: u64, address: str) -> ProtoMessage {
+    let p = ProtoMessage {}
+    if !name.is_empty() { p.add_bytes(1, name) }
+    if age > 0 { p.add_uint(2, age) }
+    if !address.is_empty() { p.add_bytes(3, address) }
+    p
+}
+
+priv fn pb_encode(p: PortPerson) -> ProtoMessage fails { Error } {
+    let msg = pb_fields(p.name, p.age, p.address)
+    for key in ordered_keys(p.children.keys_view()) {
+        let .Some(child) = p.children.get_view(key) else { fail invalid("child missing") }
+        let entry = ProtoMessage {}
+        entry.add_bytes(1, key)
+        entry.add_message(2, pb_fields(child.name, child.age, child.address))?
+        msg.add_message(10, entry)?
+    }
+    msg
+}
+
+priv fn pb_decode(msg: ProtoMessage) -> PortPerson fails { Error } {
+    let p = PortPerson { name: msg.text(1)?, age: msg.uint(2)?, address: msg.text(3)? }
+    for field in msg.fields {
+        if field.number != 10 { continue }
+        let entry = ProtoMessage.decode(field.value.bytes()?.view_of())?
+        let child = entry.child(2)?
+        p.children.insert(entry.text(1)?, PortChild { name: child.text(1)?, age: child.uint(2)?, address: child.text(3)? })
+    }
+    p
+}
+
+priv fn pb_message(p: PortPerson, vector: str) -> ProtoMessage needs { std.sys.Env } fails { Error } {
+    let msg = pb_encode(p)?
+    check(std.bytes.eq(msg.encode()?.view_of(), go_sample(vector)?), "$vector encoding differs from Go")?
+    msg
+}
+
+priv fn pb_named(name: str) -> PortPerson { PortPerson { name: name.clone(), age: 0, address: "" } }
+
+// @go test/protobuf.TestEncProtoMarshalStruct vectors
+priv fn protobuf_person() needs { TestHost } fails { Error } {
+    let p = sample_person()
+    p.assets = Map.new()
+    let msg = pb_message(p, "PB_PERSON")?
+    let expected = go_sample("PB_PERSON")?
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let ec = EncodedClient.new(.Some(bus), "protobuf")?
+        let sid = ec.subscribe("protobuf_test")?
+        ec.publish("protobuf_test", Binding.single(move msg))?
+        let n = ec.listen<ProtoMessage>(sid, 1000) { m, move record =>
+            check(std.bytes.eq(m.data.view_of(), expected), "binary delivery mismatch")?
+            check_person(pb_decode(record)?, p)?
+            Flow.Stop
+        }?
+        check(n == 1, "missing typed callback")?
+    }?
+}
+
+priv fn pb_empty_exchange(bus: SharedClient, p: PortPerson, move reply: ProtoMessage)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let ec = EncodedClient.new(.Some(bus), "protobuf")?
+    let sid = ec.subscribe("nil_test")?
+    scope {
+        let responder = fork {
+            let server = EncodedClient.new(.Some(bus), "protobuf")?
+            server.listen<Option<ProtoMessage>>(sid, 1000) { m, move v =>
+                check(v.is_none() && m.data.len() == 0 && !m.reply.is_empty(), "nil request")?
+                server.publish(m.reply, Binding.single(reply.clone()))?
+                Flow.Stop
+            }?
+        }
+        let empty = Binding.single<Option<ProtoMessage>>(.None)
+        let result = try ec.request<Option<ProtoMessage>, ProtoMessage>("nil_test", empty, 100)
+        check(joined(std.tasks.Task.join(move responder))? == 1, "expected one request")?
+        let message = joined(move result)?
+        check_person(pb_decode(message)?, p)?
+    }
+}
+
+// @go test/protobuf.TestEncProtoNilRequest vectors
+priv fn protobuf_no_request() needs { TestHost } fails { Error } {
+    let p = PortPerson { name: "Anatolii", age: 25, address: "Ukraine, Nikolaev" }
+    let answer = pb_message(p, "PB_NIL_REPLY")?
+    with_shared(opts()?, SharedOptions {}) { bus => pb_empty_exchange(bus, p, move answer)? }?
+}
+
+priv fn pb_callback(bus: SharedClient, sid: u64, send_reply: bool, reply: ProtoMessage)
+    needs { std.sys.Clock } fails { Error } {
+    let ec = EncodedClient.new(.Some(bus), "protobuf")?
+    let received = 0u64
+    let n = ec.listen<ProtoMessage>(sid, 2000) { m, move data =>
+        received += 1
+        check(data.text(1)? == "Ivan" && m.subject == "foo" && m.reply.is_empty() == (received == 1),
+              "wrong name, reply or subject")?
+        if received == 2 && send_reply { ec.publish(m.reply, Binding.single(reply.clone()))? }
+        if received == 2 { Flow.Stop } else { Flow.Continue }
+    }?
+    check(n == 2, "expected publish and request callbacks")?
+}
+
+priv fn pb_round_trip(bus: SharedClient, move send: ProtoMessage, answer: ProtoMessage)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let ec = EncodedClient.new(.Some(bus), "protobuf")?
+    let first = ec.subscribe("foo")?
+    let second = ec.subscribe("foo")?
+    scope {
+        let one = fork { pb_callback(bus, first, true, answer)? }
+        let two = fork { pb_callback(bus, second, false, answer)? }
+        let result = try {
+            let input = Binding.single(move send)
+            ec.publish("foo", input)?
+            let output: ProtoMessage = ec.request("foo", input, 2000)?
+            check(output.text(1)? == "Kozlovic", "response")?
+        }
+        let a = std.tasks.Task.join(move one)
+        let b = std.tasks.Task.join(move two)
+        joined(move result)?
+        joined(move a)?
+        joined(move b)?
+    }
+    let gob = EncodedClient.new(.Some(bus), "gob")?
+    let queue = gob.queue_subscribe("bar", "baz")?
+    scope {
+        let responder = fork {
+            let server = EncodedClient.new(.Some(bus), "gob")?
+            server.listen_raw(queue, 2000) { mut m =>
+                check(m.text()? == "Ivan", "raw input")?
+                bus.publish_msg(Message.new(m.reply, "Kozlovic"))?
+                Flow.Stop
+            }?
+        }
+        let result = try gob.request_msg("bar", Message.new("", "Ivan"), 2000)
+        check(joined(std.tasks.Task.join(move responder))? == 1, "missing raw callback")?
+        let output = joined(move result)?
+        check(output.text()? == "Kozlovic", "raw message response")?
+    }
+    check(bus.snapshot()?.last_error.is_none(), "unexpected connection error")?
+}
+
+// @go test/enc.TestEncodedConnRequest vectors
+priv fn protobuf_two_callbacks() needs { TestHost } fails { Error } {
+    let send = pb_message(pb_named("Ivan"), "PB_REQUEST")?
+    let answer = pb_message(pb_named("Kozlovic"), "PB_REPLY")?
+    with_shared(opts()?, SharedOptions {}) { bus => pb_round_trip(bus, move send, answer)? }?
+}
+
+// @go test/enc.TestPublishErrorAfterInvalidPublishMessage vectors
+priv fn protobuf_after_error() needs { TestHost } fails { Error } {
+    let expected = go_sample("PB_NAMED")?
+    with_shared(opts()?, SharedOptions {}) { bus =>
+        let ec = EncodedClient.new(.Some(bus), "protobuf")?
+        let sid = ec.subscribe("test")?
+        let valid = Binding.single(pb_encode(pb_named("Anatolii"))?)
+        ec.publish("test", valid)?
+        want_error(try ec.publish("test", Binding.single("foo")), .Invalid)?
+        ec.publish("test", valid)?
+        bus.flush()?
+        check(bus.subscription_stats(sid)?.queued == 2, "invalid argument reached broker")?
+        for _ in 0..2 {
+            let m = bus.next_for(sid, 1000)?
+            check(std.bytes.eq(m.data.view_of(), expected), "invalid publication data")?
+        }
+    }?
+}
+
+priv fn enc_empty_handler() -> Flow { .Continue }
+
+priv fn enc_unsupported_handler(_subject: str, _value: str) -> Flow { .Stop }
+
+priv fn register_string_handler(ec: EncodedClient, target: Option<Binding<str>>)
+    -> EncodedSubscription<str> from { ec, target } needs { std.sys.Clock } fails { Error } {
+    ec.subscribe_callback("bar", target) catch {
+        NotCallable {} => fail invalid("a function binding raised NotCallable"),
+        e => fail e,
+    }
+}
+
+priv fn reject_callback_value(ec: EncodedClient) needs { std.sys.Clock } fails { Error } {
+    // A separate failure effect models the programmer error caught with
+    // recover in Go. An ordinary subscription error must not satisfy it.
+    let data = Option.Some(Binding.single("bar"))
+    let _ = ec.subscribe_callback("foo", data) catch {
+        NotCallable {} => return,
+        e => fail e,
+    }
+    fail invalid("accepted data as a callback")
+}
+
+// @go test/enc.TestVariousFailureConditions reject-vectors
+priv fn protobuf_failures() needs { TestHost } fails { Error } {
+    type_rejected("nil_connection", "type_mismatch")?
+    type_rejected("nonsubscriber", "type_mismatch")?
+    type_rejected("empty_callback", "argument_arity_mismatch")?
+    let data = pb_message(pb_named("Ivan"), "PB_REQUEST")?
+    with_test_driver(opts()?) { bus =>
+        want_error(try EncodedClient.new(.None, "protobuf"), .Invalid)?
+        want_error(try EncodedClient.new(.Some(bus), "foo"), .Invalid)?
+        let ec = EncodedClient.new(.Some(bus), "protobuf")?
+        let entry = Option.Some(Binding.callback<str>(.Subject(enc_unsupported_handler)))
+        let sub = register_string_handler(ec, entry)?
+        let sid = sub.sid()
+        let events = bus.watch_events(EventFilter { kinds: [.ServerError] })?
+        defer release_listener(move events)
+        let person = Binding.single(move data)
+        bus.auto_unsubscribe(sid, 1)?
+        ec.publish("bar", person)?
+        let count = sub.listen(1000)?
+        check(count == 0, "bad Protobuf payload reached the string handler")?
+        let bad = Binding.single("foo")
+        want_error(try ec.publish_request("foo", "bar", bad), .Invalid)?
+        want_error(try ec.request<str, ProtoMessage>("foo", bad, 2000), .Invalid)?
+        bus.flush()?
+        stop_observed(bus)?
+        want_error(try EncodedClient.new(.Some(bus), "protobuf"), .Closed)?
+        want_error(try ec.publish_request("foo", "bar", person), .Closed)?
+        want_error(try ec.request<ProtoMessage, ProtoMessage>("foo", person, 2000), .Closed)?
+        want_error(try ec.subscribe("foo"), .Closed)?
+        want_error(try register_string_handler(ec, entry), .Closed)?
+        let .Err(missing) = try register_string_handler(ec, .None) else { fail invalid("accepted missing handler") }
+        check(missing.kind == .Invalid && missing.reason.contains("handler required"), "missing callback diagnostic")?
+        let empty = Option.Some(Binding.callback<str>(.Notify(enc_empty_handler)))
+        let .Err(arity) = try register_string_handler(ec, empty) else { fail invalid("accepted no-argument handler") }
+        check(arity.kind == .Invalid && arity.reason.contains("at least one argument"), "callback arity diagnostic")?
+        reject_callback_value(ec)?
+        let .Some(err) = events.try_next() else { fail invalid("missing typed decode error") }
+        check(err.sid == sid && err.cause == .Some(.Decode), "wrong typed decode error")?
+    }?
+}

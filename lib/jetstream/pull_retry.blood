@@ -1,0 +1,56 @@
+namespace nats
+
+// A stream's leader may be ready several seconds before the consumer's
+// NEXT interest is re-established across routes. A 503 terminates this
+// request. The continuous reader can recover with a new inbox.
+priv fn next_pull_retry(attempt: u64) -> u64 needs { std.sys.Clock } {
+    let delay: u64 = match attempt {
+        1 => 100,
+        2 => 200,
+        3 => 400,
+        4 => 800,
+        _ => 1000,
+    }
+    deadline_ms(delay)
+}
+
+// Keep the scheduled retry across short Next calls. Expiring the caller's
+// wait leaves the reader resumable without issuing a hot loop of pulls.
+priv fn await_pull_retry(mut scheduled: u64, deadline: u64) needs { std.sys.Clock } fails { Error } {
+    if scheduled == 0 { return }
+    let end = std.num.min(scheduled, deadline)
+    if (try remaining(end)) is .Ok(ns) {
+        let timer = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move timer)
+        let _ = timer.wait_cancel(.Some(ns))
+        if std.tasks.scope_cancelled() { fail caller_cancelled() }
+    }
+    let _ = remaining(deadline)?
+    scheduled = 0
+}
+
+// The CREATE reply can beat propagation of NEXT interest on another route.
+// Allow a short grace period on the first blocking fetch of a new managed
+// subscription. An explicit 503 with no data proves the server did not
+// accept the pull. collect_fetch preserves partial data as a successful
+// MessageBatch with an error, so it never reaches the retry branch.
+priv fn first_subscription_fetch(js: JetStream, mut c: Client, key: Consumer, move opts: FetchOptions, route_until: u64)
+    -> MessageBatch needs { Network } fails { Error } {
+    let limit = std.num.min(opts.deadline_ns, std.num.min(route_until, deadline_ms(opts.wait_ms)))
+    let local = deadline_ms(std.num.min(opts.wait_ms, 86400000u64) + 1000)
+    let delay = 10u64
+    loop {
+        let page = js.fetch(mut c, key, opts) catch {
+            e => {
+                if e.kind != .NoResponders || e.code != 503 || delay > 40 { fail e }
+                let scheduled = deadline_ms(delay)
+                if scheduled >= limit { fail e }
+                await_pull_retry(mut scheduled, limit)?
+                opts.deadline_ns = std.num.min(opts.deadline_ns, local)
+                delay *= 2
+                continue
+            },
+        }
+        return page
+    }
+}

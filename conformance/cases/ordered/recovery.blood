@@ -1,0 +1,122 @@
+// Copyright 2012-2026 The NATS Authors. Apache-2.0. Adapted to Blood.
+namespace nats
+
+priv fn verify_ordered_sequence(m: Message, n: u64) fails { Error } {
+    let md = m.metadata()?
+    check(md.stream_seq == n && m.text()? == "m${(n - 1) % 5 + 1}", "expected delivery $n, got ${md.stream_seq}")?
+}
+
+priv fn ordered_callback_restart(js: SharedJetStream, ready: std.sync.WaitFlag)
+    needs { Messaging, Pulls, std.sys.Clock, std.sys.Random } fails { Error } {
+    let feed = js.ordered_messages("foo", OrderedConfig {}, ConsumeOptions {})?
+    defer { let _ = release_shared_messages(move feed) }
+    let n = 0u64
+    let count = feed.consume(20000) { msg =>
+        n += 1
+        verify_ordered_sequence(msg, n)?
+        if n == 5 { ready.notify_all() }
+        if n == 10 { .Stop } else { .Continue }
+    }?
+    check(count == 10 && n == count, "received $count of 10 after restart")?
+}
+
+priv fn ordered_restart_on_bus(bus: SharedClient, callbacks: bool, bounded: bool)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    provide { Messaging.Shared(bus) } {
+        let js = JetStream {}.shared()
+        let _ = js.create_stream(StreamConfig { name: "foo", subjects: ["FOO.*"] })?
+        defer { let _ = try js.delete_stream("foo") }
+        if callbacks {
+            let ready = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move ready)
+            scope {
+                let reader = fork { ordered_callback_restart(js, ready)? }
+                let sent = try {
+                    push_five_shared(js)?
+                    check(ready.wait_cancel(.Some(5000000000)), "missing first five messages")?
+                    restart_stream("foo", false)?
+                    push_five_shared(js)?
+                }
+                let received = std.tasks.Task.join(move reader)
+                joined(move sent)?
+                joined(move received)?
+            }
+        } else {
+            let p = js.ordered_consumer("foo", OrderedConfig {})?
+            let opts = ConsumeOptions { stop_after: if bounded { 10 } else { 0 } }
+            let pending = try { if bounded { push_five_shared(js)? } }
+            if pending is .Err(e) { let _ = release_shared_ordered(move p); fail e.clone() }
+            let feed = p.into_messages_shared(opts)?
+            defer { let _ = release_shared_messages(move feed) }
+            if !bounded { push_five_shared(js)? }
+            let cut = if bounded { 3u64 } else { 5u64 }
+            for i in 1..=10 {
+                if i == cut + 1 {
+                    restart_stream("foo", false)?
+                    for _ in 0..(if bounded { 4u64 } else { 1u64 }) { push_five_shared(js)? }
+                }
+                let .Some(msg) = feed.next(5000)? else { fail invalid("closed before $i") }
+                verify_ordered_sequence(msg, i)?
+            }
+            if bounded { check(feed.next(5000)?.is_none(), "limit lost across restart")? }
+        }
+    }
+}
+
+priv fn ordered_across_restart(callbacks: bool, bounded: bool) needs { TestHost } fails { Error } {
+    let o = opts()?
+    o.max_reconnect = std.u64.MAX
+    with_shared(o, SharedOptions {}) { bus => ordered_restart_on_bus(bus, callbacks, bounded)? }?
+}
+
+priv fn ordered_recovery(mut c: Client, s: Stream, row: str, callbacks: bool) needs { Network } fails { Error } {
+    let cfg = OrderedConfig {}
+    let opts = ConsumeOptions {}
+    if row == "start" {
+        push_five(mut c, s.js)?
+        cfg.deliver_policy = .ByStartSequence
+        cfg.opt_start_seq = 3
+    }
+    if row == "missing" && !callbacks { opts.fetch.heartbeat_ms = .Some(1000) }
+    let p = {
+        let p = s.ordered_consumer(mut c, cfg)?
+        errdefer release_ordered(mut c, move p)
+        if row == "missing" { s.js.delete_consumer(mut c, p.key())? }
+        move p
+    }
+    let key = p.key()
+    let feed = p.into_messages(mut c, opts)?
+    defer release_messages(mut c, move feed)
+    if row == "early" { wait_ms(500)?; s.js.delete_consumer(mut c, key)? }
+    if row != "start" { push_five(mut c, s.js)? }
+    let n = if row == "start" { 2u64 } else { 0u64 }
+    if callbacks {
+        let goal = if row == "early" { 5u64 } else { 10u64 }
+        let _ = feed.consume(mut c, 5000) { conn, msg =>
+            n += 1
+            verify_ordered_sequence(msg, n)?
+            if n == 5 && n < goal {
+                if row == "start" { wait_ms(500)?; let _ = s.js.consumer_info(mut conn, key)? }
+                if row != "missing" { s.js.delete_consumer(mut conn, key)? }
+                push_five(mut conn, s.js)?
+            }
+            if n == goal { .Stop } else { .Continue }
+        }?
+        check(n == goal, "stopped at stream sequence $n")?
+        if row == "missing" {
+            let notified = false
+            while next_event(mut c) is .Some(event) {
+                if event.error() is .Some(e) && e.kind == .NoResponders { notified = true }
+            }
+            check(notified, "recovered without notifying the application of no responders")?
+        }
+    } else {
+        for i in 1..=10 {
+            if i == 6 {
+                if row != "missing" { s.js.delete_consumer(mut c, key)? }
+                push_five(mut c, s.js)?
+            }
+            verify_ordered_sequence(next_delivery(mut c, mut feed, 5000)?, i)?
+        }
+    }
+}
