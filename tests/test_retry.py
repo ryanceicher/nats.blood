@@ -35,6 +35,26 @@ class Retry(unittest.TestCase):
             with self.subTest(mode=mode):
                 execute(local_env("127.0.0.1:1"), mode, binary=VERIFY, timeout=3, BLOOD_RT_LOCKDEP="strict")
 
+    def test_startup_retries_backup_after_protocol_error(self):
+        with socket.create_server(("127.0.0.1", 0)) as backup:
+            backup.settimeout(4)
+            address = "127.0.0.1:%d" % backup.getsockname()[1]
+            with scripted("startup-retry", binary=VERIFY, NATS_NEXT=address,
+                          BLOOD_RT_LOCKDEP="strict") as (_, seed, _):
+                seed.sendall(b"INFO {bad}\r\n")
+                # Only the backup can retry. Withhold its first greeting.
+                silent, _ = backup.accept()
+                with silent:
+                    silent.settimeout(3)
+                    self.assertEqual(silent.recv(1), b"")
+                retry, _ = backup.accept()
+                with retry, retry.makefile("rb") as reader:
+                    retry.settimeout(3)
+                    handshake(retry, reader)
+                    for _ in range(2):  # Subscription restore and the scope's final flush.
+                        self.assertEqual(reader.readline(), b"PING\r\n")
+                        retry.sendall(b"PONG\r\n")
+
     @unittest.skipUnless(sys.platform == "linux" and Path("/proc/net/tcp").is_file(), "uses the Linux TCP state table")
     def test_stop_interrupts_pending_connect(self):
         # Fill a local listen queue without accepting. A second TCP handshake
