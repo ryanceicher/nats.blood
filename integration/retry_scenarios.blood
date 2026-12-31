@@ -122,6 +122,19 @@ priv fn max_subscriptions() needs { nats.Network, std.sys.Env } fails { nats.Err
     expect(nats.next_for(mut c, first, 500)?.text()? == "ok", "allowed subscription after limit")?
 }
 
+priv fn startup_retry(replace: bool) needs { nats.Network, std.sys.Env, std.tasks.Tasks } fails { nats.Error } {
+    let backup = std.sys.Env.var("NATS_NEXT") ?? ""
+    let opts = nats.Options {
+        servers: [std.sys.Env.var("NATS_ADDR") ?? "", backup.clone()],
+        randomize: false, retry_on_failed_connect: true, max_reconnect: 1,
+        connect_timeout_ms: 500, reconnect_wait_ms: if replace { 30000 } else { 1 }, reconnect_jitter_ms: 0,
+    }
+    nats.with_shared(opts, nats.SharedOptions {}) { bus =>
+        if replace { bus.set_server_pool([backup.clone()])? }
+        bus.wait_connected(3000)?
+        expect(bus.stats()?.reconnects == 0, "first connection counted as a reconnect")?
+    }?
+}
 
 // Replace the seed while the driver is waiting after its first failure.
 // A secure URL must still govern a replacement with a plain scheme.

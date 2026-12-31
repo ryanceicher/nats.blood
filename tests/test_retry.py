@@ -35,6 +35,47 @@ class Retry(unittest.TestCase):
             with self.subTest(mode=mode):
                 execute(local_env("127.0.0.1:1"), mode, binary=VERIFY, timeout=3, BLOOD_RT_LOCKDEP="strict")
 
+    def test_startup_retries_backup_after_protocol_error(self):
+        with socket.create_server(("127.0.0.1", 0)) as backup:
+            backup.settimeout(4)
+            address = "127.0.0.1:%d" % backup.getsockname()[1]
+            with scripted("startup-retry", binary=VERIFY, NATS_NEXT=address,
+                          BLOOD_RT_LOCKDEP="strict") as (_, seed, _):
+                seed.sendall(b"INFO {bad}\r\n")
+                # Only the backup can retry. Withhold its first greeting.
+                silent, _ = backup.accept()
+                with silent:
+                    silent.settimeout(3)
+                    self.assertEqual(silent.recv(1), b"")
+                retry, _ = backup.accept()
+                with retry, retry.makefile("rb") as reader:
+                    retry.settimeout(3)
+                    handshake(retry, reader)
+                    for _ in range(2):  # Subscription restore and the scope's final flush.
+                        self.assertEqual(reader.readline(), b"PING\r\n")
+                        retry.sendall(b"PONG\r\n")
+
+    def test_startup_preserves_error_when_retries_run_out(self):
+        # Removing the malformed seed during backoff also retires its diagnostic.
+        for mode, expected in (("startup-retry", b"invalid server INFO JSON"),
+                               ("startup-replace", b"ErrorKind.Timeout")):
+            with self.subTest(mode=mode), socket.create_server(("127.0.0.1", 0)) as backup:
+                backup.settimeout(4)
+                address = "127.0.0.1:%d" % backup.getsockname()[1]
+                with scripted(mode, binary=VERIFY, NATS_NEXT=address, expected_exit=1,
+                              BLOOD_RT_LOCKDEP="strict") as (proc, seed, _):
+                    seed.sendall(b"INFO {bad}\r\n")
+                    for _ in range(2):  # Initial attempt and the one allowed retry.
+                        silent, _ = backup.accept()
+                        with silent:
+                            silent.settimeout(3)
+                            self.assertEqual(silent.recv(1), b"")
+                    _, error = proc.communicate(timeout=2)
+                    self.assertIn(expected, error)
+                backup.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    backup.accept()[0].close()
+
     @unittest.skipUnless(sys.platform == "linux" and Path("/proc/net/tcp").is_file(), "uses the Linux TCP state table")
     def test_stop_interrupts_pending_connect(self):
         # Fill a local listen queue without accepting. A second TCP handshake
