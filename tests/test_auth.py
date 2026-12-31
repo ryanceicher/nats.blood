@@ -1,5 +1,6 @@
 """Authenticating against ephemeral Go-generated NKeys and JWT accounts."""
 import os
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -79,6 +80,19 @@ class Authentication(unittest.TestCase):
                 flags=["--user", "second-user", "--pass", "second-password"]) as second:
             execute(first, "auth-callback", binary=VERIFY, NATS_FIRST="nats://" + first["NATS_ADDR"],
                     NATS_ADDR=first["NATS_ADDR"] + "," + second["NATS_ADDR"])
+
+    def test_stalled_backup_preserves_credential_error(self):
+        # Complete TCP establishment but withhold INFO so the dial times out
+        # independently of how quickly the OS refuses a closed port.
+        with server() as env, socket.create_server(("127.0.0.1", 0)) as stalled:
+            stalled.settimeout(2)
+            address = "127.0.0.1:%d" % stalled.getsockname()[1]
+            for servers, error in [(address, b"Timeout"),
+                                   (env["NATS_ADDR"] + "," + address, b"cannot open credentials")]:
+                with self.subTest(servers=servers):
+                    execute(env, "info", NATS_ADDR=servers, NATS_NO_RANDOMIZE="1", NATS_CONNECT_TIMEOUT_MS="250",
+                            NATS_CREDS=str(self.root / "missing.creds"), error=error)
+                    stalled.accept()[0].close()
 
     def test_token_in_user_home(self):
         with server(flags=["--auth", "fixture-token"]) as env:

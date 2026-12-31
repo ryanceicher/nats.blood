@@ -233,9 +233,9 @@ priv fn initial_connection(source: Options, listeners: Listeners, stop: std.sync
                     if options.retry_on_failed_connect {
                         broadcast(listeners, error_event(.ReconnectFailed, e))
                     }
-                    // A refused backup address must not obscure the original
-                    // broker's diagnostic or a credential provider failure.
-                    if e.kind != .Disconnected || failure.kind == .Disconnected { failure = e }
+                    // Keep broker and credential diagnostics when a backup refuses or times out.
+                    let unavailable = e.kind == .Disconnected || e.kind == .Timeout
+                    if !unavailable || failure.kind == .Disconnected { failure = e }
                 },
             }
         }
