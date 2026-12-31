@@ -12,7 +12,7 @@ priv fn managed_lifetimes(js: nats.JetStream, mut c: nats.Client)
     js.delete_consumer(mut c, sub.consumer)?
     cfg.deliver_subject = nats.inbox(mut c)
     let current = js.create_consumer(mut c, "LEASE", cfg)?
-    expect(old.created != current.created, "expected a new consumer generation")?
+    expect(old.config.deliver_subject != current.config.deliver_subject, "expected a new delivery subject")?
     expect((try sub.unsubscribe(mut c)) is .Err(nats.Error { kind: .Conflict, .. }), "accepted a stale subscription")?
     let borrowed = js.managed_push(mut c, "LEASE", cfg)?
     defer nats.release_push(mut c, move borrowed)

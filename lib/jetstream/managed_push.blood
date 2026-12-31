@@ -70,7 +70,9 @@ priv fn managed_push_selected(js: JetStream, mut c: Client, stream: str, cfg: Co
     // Skip-lookup upserts can refer to someone else's durable. Only claim
     // ownership after a creation for which the identity is known.
     if !opts.skip_lookup || subscription_name(cfg).is_empty() {
-        c.leases.insert(sid, ConsumerLease { js: js.clone(), key: info.consumer(), created: info.created })
+        c.leases.insert(sid, ConsumerLease {
+            js: js.clone(), key: info.consumer(), identity: push_identity(info),
+        })
     }
     sub
 }
@@ -90,9 +92,7 @@ priv fn remove_lease(mut c: Client, sid: u64, deadline: u64) needs { Network } f
     // Never claim a replacement or delete it on behalf of the old handle.
     let msg = lease_call(mut c, lease, "INFO", until)?
     let current = decode_json<ConsumerInfo>(msg.data.view_of())?
-    if current.created != lease.created || current.consumer() != lease.key {
-        fail Error { kind: .Conflict, reason: "consumer was replaced before unsubscribe" }
-    }
+    check_push_identity(lease.key, lease.identity, current)?
     let deleted = lease_call(mut c, lease, "DELETE", until)?
     let result = decode_json<Success>(deleted.data.view_of())?
     if !result.success { fail Error { kind: .JetStream, reason: "consumer deletion failed" } }
@@ -113,5 +113,26 @@ pub fn PushSubscription.unsubscribe(mut sub: PushSubscription, mut c: Client) ne
 priv fn drain_leases(mut c: Client, deadline: u64) needs { Network } fails { Error } {
     if c.stats.pending_msgs != 0 || c.status != .Draining { return }
     for sid in c.leases.keys() { remove_lease(mut c, sid, deadline)? }
+}
+
+test "managed push rejects a replacement created in the same clock tick" {
+    let current = ConsumerInfo {
+        stream_name: "TASKS", name: "worker", created: "same",
+        config: ConsumerConfig { deliver_subject: "in.first", deliver_group: "workers" },
+    }
+    let key = current.consumer()
+    let owned = push_identity(current)
+    check_push_identity(key, owned, current)?
+    current.config.deliver_subject = "in.next"
+    assert (try check_push_identity(key, owned, current)) is .Err(Error { kind: .Conflict, .. })
+    current.config.deliver_subject = "in.first"
+    current.config.deliver_group = "others"
+    assert (try check_push_identity(key, owned, current)) is .Err(Error { kind: .Conflict, .. })
+    current.config.deliver_group = "workers"
+    current.created = "later"
+    assert (try check_push_identity(key, owned, current)) is .Err(Error { kind: .Conflict, .. })
+    current.created = "same"
+    current.name = "different"
+    assert (try check_push_identity(key, owned, current)) is .Err(Error { kind: .Conflict, .. })
 }
 

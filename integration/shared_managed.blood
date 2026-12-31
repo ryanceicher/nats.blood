@@ -84,7 +84,8 @@ priv fn check_worker_generation(js: nats.SharedJetStream)
     cfg.deliver_subject = "in.next"
     let replacement = js.create_consumer("MANAGED", cfg)?
     expect((try w.unsubscribe()) is .Err(nats.Error { kind: .Conflict, .. }), "unsubscribed a replaced worker")?
-    expect(js.consumer_info(key)?.created == replacement.created && w.is_closed(), "removed a successor")?
+    let live = js.consumer_info(key)?
+    expect(live.created == replacement.created && live.config.deliver_subject == "in.next" && w.is_closed(), "removed a successor")?
     js.delete_consumer(key)?
 }
 
