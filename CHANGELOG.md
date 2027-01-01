@@ -2,9 +2,9 @@
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/). The public API is experimental during initial development.
 
-## 0.2.0 (unreleased)
+## 0.2.0
 
-First experimental release candidate for `ryanceicher/nats.blood`. Applications install the `nats` package from `lib/`. The root package builds the optional development CLI.
+First experimental release of `ryanceicher/nats.blood`. Applications install the `nats` package from `lib/`. The root package builds the optional development CLI.
 
 ### Added
 
