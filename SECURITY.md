@@ -14,6 +14,6 @@ A useful private report includes the affected revision, Blood version, OS, AWS-L
 ## Operating the client
 
 - Read the [connection and credential guide](docs/security.md). Require a verified TLS connection across trust boundaries. The native adapters statically link [pinned AWS-LC libraries](lib/package.blood). Rebuild to apply library updates. These bindings are unaudited and unsuitable for production.
-- Pin the Git revision, review the native code and commit the Blood dependency lockfile. The compiler is [pre-alpha](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Its guarantees can change.
+- Pin the Git revision, review the native code and commit the Blood dependency lockfile. The compiler is [pre-alpha](https://github.com/anomalyco/blood/releases/tag/v0.0.30). Its guarantees can change.
 - Scope subjects and JetStream API permissions to each application. Use an isolated broker for examples, integration tests, benchmark workloads and backup rehearsals.
 - Treat server messages, event details, trace payloads, diagnostic archives and message subjects as potentially sensitive. Remove identifying data before sharing them.

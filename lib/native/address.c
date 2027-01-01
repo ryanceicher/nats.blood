@@ -1,5 +1,7 @@
-// Borrow the connected descriptor to report its local endpoint. The Blood
-// runtime supplies local_port but no full getsockname result.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,6 +15,35 @@
 #include <sys/socket.h>
 #endif
 
+#if defined(__linux__)
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+// Net.socket owns fd but cannot select a protocol. Atomically install the
+// nonblocking MPTCP socket at that number, keeping ownership and close-on-exec
+// intact without requiring every application to provide std.os.Libc.
+int32_t bn_mptcp_socket(int32_t fd, int32_t family) {
+#if defined(__linux__)
+    const int mptcp = 262; // IPPROTO_MPTCP, also on older libc headers.
+    int sock = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, mptcp);
+    if (sock < 0) return 0;
+    int result;
+    do {
+        result = dup3(sock, fd, O_CLOEXEC);
+    } while (result < 0 && errno == EINTR);
+    close(sock);
+    return result >= 0;
+#else
+    (void)fd;
+    (void)family;
+    return 0;
+#endif
+}
+
+// Borrow the connected descriptor to report its local endpoint. The Blood
+// runtime supplies local_port but no full getsockname result.
 int32_t bn_local_addr(uint64_t raw, unsigned char *out, size_t capacity) {
     struct sockaddr_storage addr;
 #if defined(_WIN32)

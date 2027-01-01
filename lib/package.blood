@@ -6,9 +6,9 @@ Package {
             "bn_tls_new", "bn_tls_add_der", "bn_tls_handshake", "bn_tls_feed",
             "bn_tls_pending_output", "bn_tls_drain", "bn_tls_write", "bn_tls_read",
             "bn_tls_verify_error", "bn_tls_version", "bn_tls_details", "bn_tls_shutdown", "bn_tls_free",
-            "bn_sign_user", "bn_local_addr", "socket", "connect", "getsockopt",
+            "bn_sign_user", "bn_local_addr", "bn_mptcp_socket", "connect", "getsockopt",
         ]
-        // Match Blood 0.0.28's tls.awslc and crypto.awslc pins. Keep the NATS
+        // Match Blood 0.0.30's tls.awslc and crypto.awslc pins. Keep the NATS
         // adapter for TLS 1.2, client certificates and peer fingerprints.
         archives: [
             Archive {

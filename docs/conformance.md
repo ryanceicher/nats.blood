@@ -78,9 +78,9 @@ A missing registration, fixture error, process crash, invalid result, runner tim
 
 ## Running the Blood tests
 
-Run commands from the repository root with the [workspace pin](../workspace.blood), currently Blood 0.0.28. The recorded comparison used Linux x86-64, Blood 0.0.19, NATS Server 2.15.4, Go 1.27.5 and Python 3.14. The regression target compares a fresh run with that record and leaves the historical files intact.
+Run commands from the repository root with the [workspace pin](../workspace.blood), currently Blood 0.0.30. The recorded comparison used Linux x86-64, Blood 0.0.19, NATS Server 2.15.4, Go 1.27.5 and Python 3.14. The regression target compares a fresh run with that record and leaves the historical files intact.
 
-In [the callback order case](../conformance/cases/core/order.blood), the caller opens and closes a raw loopback connection before counting file descriptors. [Blood's networking runtime](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/std/sys/net.blood#L640-L649) caches a cancellation handle on the thread's first scoped network wait. The case still requires all NATS sockets, pollers and driver tasks to return to that baseline after reconnect and shutdown.
+In [the callback order case](../conformance/cases/core/order.blood), the caller opens and closes a raw loopback connection before counting file descriptors. [Blood's networking runtime](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/std/sys/net.blood#L675-L687) caches a cancellation handle on the thread's first scoped network wait. The case still requires all NATS sockets, pollers and driver tasks to return to that baseline after reconnect and shutdown.
 
 See the [build prerequisites](README.md#build-from-a-checkout). The first build can download dependencies. No running NATS account is required. The fixtures create temporary local brokers, stores, accounts, keys and certificates.
 

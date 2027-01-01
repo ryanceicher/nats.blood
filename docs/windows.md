@@ -1,6 +1,6 @@
 # Windows x64
 
-Windows support is experimental. [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) targets 64-bit Windows 10 and 11. The first local checks used Windows executables under Wine 11.23. The [manual Windows CI job](../.github/workflows/ci.yml) runs the native compiler and SDK on a Windows host. Check its result for the revision you intend to use.
+Windows support is experimental. [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) targets 64-bit Windows 10 and 11. The first local checks used Windows executables under Wine 11.23. The [manual Windows CI job](../.github/workflows/ci.yml) runs the native compiler and SDK on a Windows host. Check its result for the revision you intend to use.
 
 | Goal | Command |
 | --- | --- |
@@ -59,12 +59,12 @@ This route supports single-package applications where NATS supplies the only nat
 
 ## Build on Windows
 
-Use an x64 Visual Studio Developer PowerShell session with the C++ desktop workload, the Windows 10 or 11 SDK, LLVM with Clang and LLD, Python 3.11+ and PowerShell 7. See [Blood's Windows prerequisites](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/docs/windows-bootstrap.md). Keep LF line endings in the checkout.
+Use an x64 Visual Studio Developer PowerShell session with the C++ desktop workload, the Windows 10 or 11 SDK, LLVM with Clang and LLD, Python 3.11+ and PowerShell 7. See [Blood's Windows prerequisites](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/docs/windows-bootstrap.md). Keep LF line endings in the checkout.
 
 The [installer](../tools/install-blood.ps1) verifies the pinned release ZIP and requires a new destination. Set `BLOOD_ARCHIVE` to an existing ZIP to use a local copy.
 
 ```powershell
-$blood = Join-Path $env:LOCALAPPDATA 'nats-blood-0.0.28'
+$blood = Join-Path $env:LOCALAPPDATA 'nats-blood-0.0.30'
 ./tools/install-blood.ps1 $blood
 $env:PATH = "$blood\bin;$env:PATH"
 python tools/windows.py
@@ -93,7 +93,7 @@ Use the Microsoft SDK headers for this build. Blood checks the preprocessed C of
 Set `NATS_REPO` to the Git URL and `NATS_REV` to a reviewed full commit ID. Run the following in the application workspace and keep its lockfile.
 
 ```powershell
-blood toolchain use 0.0.28
+blood toolchain use 0.0.30
 blood pkg add "$env:NATS_REPO" --rev "$env:NATS_REV" --path lib --name nats --allow-ffi --caps Clock,Env,Fs,Net,Random,Scheduler
 blood pkg lock
 blood pkg fetch

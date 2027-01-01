@@ -8,6 +8,16 @@ priv struct PublicationGroup {
     bytes: u64,
 }
 
+priv fn publication_group(count: u64, budget: u64, first_bytes: u64) -> Option<PublicationGroup> {
+    if count <= 1 || full(budget, std.mem.size_of<Message>() * count, first_bytes) { return .None }
+    // Vec may reserve extra slots. Check the actual charge before issuing
+    // the first ticket, while we can still use a single send.
+    let messages: Vec<Message> = Vec.with_capacity(count)
+    let bytes = batch_charge(messages)
+    if full(budget, bytes, first_bytes) { return .None }
+    .Some(PublicationGroup { messages, tickets: Vec.with_capacity(count), bytes })
+}
+
 priv fn stage_publication(q: PublishQueue, mut window: PublishWindow, mut slots: PublicationTargets,
                           mut group: PublicationGroup, move entry: QueuedPublication,
                           observe: PublishResult -> ()) needs { std.sys.Clock } {
@@ -47,18 +57,13 @@ priv fn submit_group(q: PublishQueue, mut window: PublishWindow, mut slots: Publ
 
 priv fn send_group(q: PublishQueue, limit: u64, mut p: SharedAsyncPublisher, mut slots: PublicationTargets,
                    move first: QueuedPublication, observe: PublishResult -> ()) needs { std.sys.Clock, Inboxes } {
-    let count = std.num.min(128u64, q.commands.len() + 1)
+    let count = if queued_size(first.message) > limit { 1u64 } else { std.num.min(128u64, q.commands.len() + 1) }
     let budget = p.window.inbox.batch_bytes.to_u64()
     let extra = p.window.base.len() + 21
-    if count == 1 || queued_size(first.message) > limit ||
-       first.target.bytes + extra + std.mem.size_of<Message>() * count > budget {
+    let .Some(group) = publication_group(count, budget, first.target.bytes + extra) else {
         send_queued(q, mut p, mut slots, move first, observe)
         return
     }
-    let group = PublicationGroup {
-        messages: Vec.with_capacity(count), tickets: Vec.with_capacity(count), bytes: 0,
-    }
-    group.bytes = batch_charge(group.messages)
     stage_publication(q, mut p.window, mut slots, mut group, move first) { item => observe(item) }
     for _ in 1..count {
         if q.abort.is_set() || std.tasks.scope_cancelled() { break }

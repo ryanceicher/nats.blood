@@ -2,7 +2,7 @@
 
 Use an explicit `tls://` or `wss://` URL when the broker is outside a trusted development environment. TCP on port 4222 is the default. The `nats://` scheme can upgrade when a server requires TLS, but a plain connection can otherwise send a password, bearer token or message in clear text. For HTTP authentication headers, use `wss://`.
 
-The [Blood 0.0.28 release](https://github.com/anomalyco/blood/releases/tag/v0.0.28) describes its crypto and TLS bindings as pre-alpha and unaudited. This client uses the same static AWS-LC libraries with its own native adapter. It has had no independent security audit. Do not use it in production.
+The [Blood 0.0.30 release](https://github.com/anomalyco/blood/releases/tag/v0.0.30) describes its crypto and TLS bindings as pre-alpha and unaudited. This client uses the same static AWS-LC libraries with its own native adapter. It has had no independent security audit. Do not use it in production.
 
 ## Server identity
 

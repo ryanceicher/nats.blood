@@ -6,7 +6,7 @@ The client is distributed under the [Apache License 2.0](../LICENSE). Verify a d
 
 ## Run the samples
 
-Install the pinned Blood 0.0.28 toolchain, Clang, LLD and C development headers. Run these commands in the extracted workspace. The first fetch verifies the pinned AWS-LC archive for the host. Keep the package cache for offline builds. Blood and its TLS bindings are pre-alpha and unaudited. Use this starter for evaluation only.
+Install the pinned Blood 0.0.30 toolchain, Clang 16+, LLD and C development headers. Linux and macOS ARM64 targets require Clang 18+ or Apple Clang 17+. Run these commands in the extracted workspace. The first fetch verifies the pinned AWS-LC archive for the host. Keep the package cache for offline builds. Blood and its TLS bindings are pre-alpha and unaudited. Use this starter for evaluation only.
 
 ```sh
 blood pkg fetch

@@ -104,7 +104,7 @@ pub fn AsyncPublisher.complete(mut p: AsyncPublisher, mut c: Client) -> Vec<Publ
 /// Retire locally. Call complete first to collect outstanding results.
 /// Already-buffered publications are still sent on the next flush.
 pub fn release_publisher(mut c: Client, move p: AsyncPublisher) {
-    let AsyncPublisher { window } = p
+    let AsyncPublisher { window, .. } = p
     if window.inbox.owner == c.inbox_id { retire(mut c, window.inbox.sid) }
 }
 

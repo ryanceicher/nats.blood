@@ -1,8 +1,6 @@
 namespace nats
 
-// Linux UAPI linux/in.h and linux/tcp.h. The Blood standard library
-// exposes socket and getsockopt but not these two protocol constants.
-priv const IPPROTO_MPTCP: i32 = 262
+// Linux UAPI linux/tcp.h. Older headers may lack this option.
 priv const TCP_IS_MPTCP: i32 = 43
 
 /// Opt into Linux Multipath TCP for this scope, including reconnects.
@@ -25,13 +23,16 @@ pub layer Dialer.Multipath(enabled: bool): Dialer
 
 priv fn start_multipath(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart
     needs { std.sys.Net, Native } fails { Error } {
-    let family = if addr.is_v6() { std.os.AF_INET6 } else { std.os.AF_INET }
-    let flags = std.os.SOCK_STREAM | std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC
-    let raw = Native.socket(family, flags, IPPROTO_MPTCP) catch {
-        _ => fail Error { kind: .Unsupported, reason: "multipath socket unavailable" }
-    }
-    let fd = std.os.from_raw(raw)
+    // Keep descriptor ownership in Net. Only a fresh host socket can be
+    // replaced, before it is connected, registered or shared.
+    let unavailable = Error { kind: .Unsupported, reason: "multipath socket unavailable" }
+    let fd = std.sys.Net.socket(addr.family(), .Stream) catch { _ => fail unavailable }
     errdefer std.sys.Net.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let family = if addr.is_v6() { std.os.AF_INET6 } else { std.os.AF_INET }
+    if std.sys.Net.native_fd(fd).is_none() || Native.mptcp_socket(raw, family) == 0 {
+        fail unavailable
+    }
     let (name, n) = std.os.sockaddr_encode(addr)
     if (try Native.connect(raw, name, n)) is .Err(e) {
         if e.code != std.os.EINPROGRESS && e.code != std.os.EINTR {
@@ -60,4 +61,21 @@ priv fn query_multipath(fd: std.os.Fd) -> Option<bool> needs { Native } {
 pub fn multipath_tcp(c: Client) -> Option<bool> {
     if c.status != .Connected && c.status != .Draining { return .None }
     c.wire.stream.socket.multipath
+}
+
+test "multipath falls back to the active network for virtual sockets" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, Native } {
+        let addr = std.sys.SocketAddr.localhost(4222)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let mptcp = std.os.target() is .Linux
+        let started = start_route(addr, mut mptcp)?
+        let fd = match move started {
+            .Connected { fd } => fd,
+            .InProgress { fd } => fd,
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        assert !mptcp
+        assert fd.borrow().virtual_id().is_some()
+    }
 }

@@ -1,6 +1,6 @@
 # Writing a NATS application in Blood
 
-Start with `make examples`. The [sample package](../examples/package.blood) opts in to `Dep { name: "nats", allow_ffi: true }`. The [workspace](../workspace.blood) lists both packages and pins Blood 0.0.28. To use a separate workspace, copy the entire [library directory](../lib), including its package manifest and native sources, add it to your workspace members, and declare the same dependency in your application. Run `blood pkg lock` and `blood pkg fetch` to prepare a new workspace. The manifest pins AWS-LC for TLS and NKey signing.
+Start with `make examples`. The [sample package](../examples/package.blood) opts in to `Dep { name: "nats", allow_ffi: true }`. The [workspace](../workspace.blood) lists both packages and pins Blood 0.0.30. To use a separate workspace, copy the entire [library directory](../lib), including its package manifest and native sources, add it to your workspace members, and declare the same dependency in your application. Run `blood pkg lock` and `blood pkg fetch` to prepare a new workspace. The manifest pins AWS-LC for TLS and NKey signing.
 
 Use [the sample entry point](../examples/main.blood) to see how to provide `nats.Network` and `std.tasks.PoolTasks`. The CLI interprets environment variables. The library takes [`Options`](../lib/core/options.blood) explicitly and defaults to `nats://127.0.0.1:4222`. Treat URLs containing credentials, private seeds, TLS keys, application headers and payloads as secrets.
 
@@ -44,7 +44,7 @@ priv fn process(subject: str, trace: str, id: u64) needs { nats.Messaging } fail
 }
 ```
 
-Use a named function like `handle_orders(bus)` when installing the shared layer. With Blood 0.0.28, wiring `Messaging.Shared(bus)` directly inside the inlined `with_shared` callback can trigger `layer_captures_borrow`. The named function takes a read borrow that covers the full `provide` block.
+Use a named function like `handle_orders(bus)` when installing the shared layer. With Blood 0.0.30, wiring `Messaging.Shared(bus)` directly inside the inlined `with_shared` callback can trigger `layer_captures_borrow`. The named function takes a read borrow that covers the full `provide` block.
 
 The test provides `Orders.Recording` and runs without a broker. The [shared layer](../lib/shared/requester.blood) also supplies `Pulls`, `Inboxes`, `ConnectionInfo` and `PushEvents` for JetStream. Different bindings can coexist in different task scopes. The lifetime of the object you supply determines who shares its state.
 

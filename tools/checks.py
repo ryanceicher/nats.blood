@@ -92,7 +92,7 @@ def blood(verb):
         diagnose(verb, report)
     except (json.JSONDecodeError, TypeError, KeyError) as exc:
         sys.stderr.buffer.write(result.stdout)
-        raise ValueError(f"Expected Blood 0.0.28 JSON. Run blood {verb} for details.") from exc
+        raise ValueError(f"Expected JSON from the pinned Blood compiler. Run blood {verb} for details.") from exc
     if result.returncode:
         raise ValueError(f"blood {verb} exited {result.returncode}. Run blood {verb} for details.")
     if verb != "test":

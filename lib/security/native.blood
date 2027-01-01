@@ -4,7 +4,7 @@ namespace nats
 // pointer-plus-length slices and remain borrowed only during the call.
 priv shareable extern service Native {
     // Keep the three Linux multipath calls inside the library's FFI boundary.
-    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn mptcp_socket(fd: i32, family: i32) -> i32 = "bn_mptcp_socket";
     fn connect(fd: i32, addr: std.os.SockAddrIn, len: u32) -> i32 fails { std.os.Errno } = "connect";
     fn getsockopt(fd: i32, level: i32, name: i32, mut value: std.os.SockValue, mut len: std.os.SockLen)
         -> i32 fails { std.os.Errno } = "getsockopt";

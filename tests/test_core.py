@@ -1,8 +1,15 @@
+import ctypes
 import json
+import os
+import shlex
 import socket
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
-from support import GO, VERIFY, execute, handshake, local_env, scripted, server, worker
+from support import GO, ROOT, VERIFY, execute, handshake, local_env, scripted, server, worker
 
 
 class Core(unittest.TestCase):
@@ -123,6 +130,43 @@ class Core(unittest.TestCase):
             handshake(conn, reader)
             out, _ = p.communicate(timeout=3)
             self.assertRegex(out, rb"mptcp=(false|unknown)")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux multipath socket adapter")
+    def test_multipath_before_connect(self):
+        # Transport setup reapplies O_NONBLOCK after connect. Check the
+        # descriptor earlier, when a blocking connect would stall the dialer.
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as owned:
+            path = Path(tmp) / "address.so"
+            compiler = shlex.split(os.environ.get("CC", "cc"))
+            subprocess.run([*compiler, "-shared", "-fPIC", ROOT / "lib/native/address.c", "-o", path], check=True)
+            replace = ctypes.CDLL(str(path)).bn_mptcp_socket
+            fd = owned.fileno()
+            self.assertEqual(replace(fd, -1), 0)
+            self.assertEqual(owned.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL), socket.IPPROTO_TCP)
+            protocol = getattr(socket, "IPPROTO_MPTCP", 262)
+            try:
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM, protocol).close()
+            except OSError as e:
+                self.skipTest(f"multipath socket unavailable: {e}")
+            self.assertEqual(replace(fd, socket.AF_INET), 1)
+            self.assertEqual(owned.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL), protocol)
+            self.assertFalse(os.get_blocking(fd))
+            self.assertFalse(os.get_inheritable(fd))
+
+    @unittest.skipUnless(sys.platform == "linux" and Path("/proc/self/fdinfo").is_dir(), "uses Linux fdinfo")
+    def test_multipath_socket_ownership(self):
+        # Inspect the live subscription before shutdown can hide a leaked
+        # descriptor or a missing close-on-exec flag on the replacement.
+        with server() as env, worker(env, "sub", "probe", 1, NATS_MPTCP="1") as proc:
+            root = Path("/proc", str(proc.pid))
+            sockets = [fd.name for fd in (root / "fd").iterdir() if int(fd.name) > 2 and fd.is_socket()]
+            self.assertEqual(len(sockets), 1)
+            info = (root / "fdinfo" / sockets[0]).read_text().splitlines()
+            flags = next(int(line.split()[1], 8) for line in info if line.startswith("flags:"))
+            self.assertTrue(flags & os.O_CLOEXEC)
+            self.assertTrue(flags & os.O_NONBLOCK)
+            execute(env, "pub", "probe", "ok")
+            self.assertEqual(proc.communicate(timeout=3)[0], b"probe: ok\n")
 
     def test_multipath_tcp_negotiation(self):
         # Linux UAPI IPPROTO_MPTCP and TCP_IS_MPTCP. Older Linux kernels

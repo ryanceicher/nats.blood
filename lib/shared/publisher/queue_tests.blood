@@ -1,5 +1,13 @@
 namespace nats
 
+test "publish groups budget every reserved slot before issuing a ticket" {
+    let messages: Vec<Message> = Vec.with_capacity(11)
+    let bytes = std.mem.size_of<Message>() * messages.cap()
+    assert publication_group(11, bytes + 63, 64).is_none()
+    let .Some(group) = publication_group(11, bytes + 64, 64) else { assert false; return }
+    assert group.bytes == bytes && group.messages.is_empty() && group.tickets.is_empty()
+}
+
 test "release without a publish task resolves queued futures" {
     let js = JetStream { max_pending: 2, max_retry_bytes: 50, retain_published: true }
     let (a, b) = {

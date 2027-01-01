@@ -124,7 +124,10 @@ priv fn queue_budget(bus: nats.SharedClient)
     defer nats.release_publish_queue(move q)
     let values: Vec<nats.PubAckFuture> = []
     defer std.Vec.drain_with(move values) { move f => nats.release_pub_ack(move f) }
-    for n in [5u64, 8, 800, 1300, 3, 7, 9, 1800, 4096, 12, 15] {
+    // Both payload-limit probes must fit the 2048-byte command budget
+    // including spare capacity. Blood 0.0.30 rounds 1800 bytes up to 2048.
+    let sizes = [5u64, 8, 800, 1300, 3, 7, 9, 1536, 4096, 12, 15]
+    for n in sizes {
         let data = std.bytes.Bytes.new()
         data.resize(n, 97)
         values.push_linear(q.publish("small", data.view_of())?)
@@ -135,15 +138,17 @@ priv fn queue_budget(bus: nats.SharedClient)
     for i in 0..values.len() {
         let value = values[i].wait(100)?
         let .Some(m) = value.take_message() else { fail invalid("missing original after rejection") }
+        expect(m.data.len() == sizes[i], "retained publication size changed")?
         if i == 8 {
-            expect(m.data.len() == 4096 && value.result is .Err(nats.Error { kind: .Busy, .. }), "missing driver budget rejection")?
+            expect(value.result is .Err(nats.Error { kind: .Busy, .. }), "missing driver budget rejection")?
         } else if i == 3 || i == 7 {
-            expect(m.data.len() > 1024 && value.result is .Err(nats.Error { kind: .MaxPayload, .. }), "missing broker limit rejection")?
+            expect(value.result is .Err(nats.Error { kind: .MaxPayload, .. }), "missing payload limit rejection")?
         } else {
             seq += 1
             expect(value.ack()?.seq == seq, "valid message rejected with oversized neighbor")?
         }
     }
+    expect(bus.queue_stats().byte_rejections == 1, "unexpected command byte rejections")?
     expect(q.pending() == 0 && q.pending_bytes() == 0 && js.stream_info("SMALL")?.state.messages == seq,
            "small publisher leaked reservations")?
     expect((try q.run(bus)) is .Err(nats.Error { kind: .Invalid, .. }), "publisher restarted")?
