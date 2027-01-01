@@ -7,10 +7,10 @@ Install [`nats`](lib/README.md) from `lib/`. The [library manifest](lib/package.
 | Stage | What you need |
 | --- | --- |
 | Fetch the source | Git for the [revision-based install](README.md#add-the-client-to-an-application), or a [starter archive](docs/starter.md) |
-| Compile | [Blood 0.0.28](workspace.blood), [Clang 16+](docs/testing.md#choosing-clang), C development headers and the [AWS-LC 5.19.0 archive](https://github.com/anomalyco/awslc/releases/tag/v5.19.0-1) fetched by Blood. Add LLD for the full LTO release profile. |
+| Compile | [Blood 0.0.30](workspace.blood), [Clang](docs/testing.md#choosing-clang) 16+ on x64 or Clang 18+ (Apple Clang 17+) on Linux and macOS ARM64, C development headers and the [AWS-LC 5.19.0 archive](https://github.com/anomalyco/awslc/releases/tag/v5.19.0-1) fetched by Blood. Add LLD for the full LTO release profile. |
 | Run | A reachable NATS server. Use a trusted system certificate store or an explicit CA bundle for TLS. Enable JetStream for streams, KV or Object Store. |
 
-The [native adapters](lib/native) provide socket address handling, TLS and NKey signing. The [package manifest](lib/package.blood) pins the same symbol-prefixed static AWS-LC archives as Blood's [`tls.awslc`](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/pkg/tls/awslc/README.md) on Linux (glibc) and macOS x64/ARM64 and Windows x64. The archive also contains Argon2, which the client does not link. A pin for a platform is not a test result. Read the [capability grants](lib/README.md#using-this-package) before adding the package.
+The [native adapters](lib/native) handle socket addresses, Linux Multipath TCP setup, TLS and NKey signing. The [package manifest](lib/package.blood) pins the same symbol-prefixed static AWS-LC archives as Blood's [`tls.awslc`](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/tls/awslc/README.md) on Linux (glibc) and macOS x64/ARM64 and Windows x64. The archive also contains Argon2, which the client does not link. A pin for a platform is not a test result. Read the [capability grants](lib/README.md#using-this-package) before adding the package.
 
 Fetch the archive once per host with `blood pkg fetch` before working offline. A missing target archive fails the build. Applications need no system OpenSSL library. Rebuild to pick up AWS-LC fixes. When distributing a binary include `LICENSE.aws-lc` and `NOTICE.aws-lc` from the archive's `licenses/` directory.
 

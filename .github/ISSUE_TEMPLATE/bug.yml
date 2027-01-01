@@ -10,7 +10,7 @@ body:
     attributes:
       label: Environment
       description: Include the Git revision, blood --version, OS, CPU architecture, NATS Server version, transport and client mode.
-      placeholder: Linux x86-64, Blood 0.0.28, NATS Server 2.15.4, TLS, SharedClient
+      placeholder: Linux x86-64, Blood 0.0.30, NATS Server 2.15.4, TLS, SharedClient
     validations:
       required: true
   - type: textarea

@@ -18,7 +18,7 @@
 ## Working in Blood
 
 Read the official skill before editing Blood. Use `.agents/skills/blood/SKILL.md`
-or `~/.blood/toolchains/v0.0.28/share/skill/SKILL.md`. Run commands from the
+or `~/.blood/toolchains/v0.0.30/share/skill/SKILL.md`. Run commands from the
 workspace root in series. The compiler shares a store. Start with `blood guide`
 and `blood guide list`. Check examples against the pinned compiler.
 

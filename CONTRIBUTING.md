@@ -14,7 +14,7 @@ When proposing a feature, describe the application that needs it. Links to [NATS
 
 ## Set up a checkout
 
-Use Blood 0.0.28. The primary build runs on Linux x86-64. You can [build and test Windows x64](docs/windows.md) on Linux or Windows. Check the [dependencies for your task](dependencies.md#for-contributors) and [toolchain instructions](docs/testing.md#reproduce-ci). Run commands at the workspace root. Use `blood guide` to explore the language and [AGENTS.md](AGENTS.md) to orient a coding agent.
+Use Blood 0.0.30. The primary build runs on Linux x86-64. You can [build and test Windows x64](docs/windows.md) on Linux or Windows. Check the [dependencies for your task](dependencies.md#for-contributors) and [toolchain instructions](docs/testing.md#reproduce-ci). Run commands at the workspace root. Use `blood guide` to explore the language and [AGENTS.md](AGENTS.md) to orient a coding agent.
 
 ```sh
 make help

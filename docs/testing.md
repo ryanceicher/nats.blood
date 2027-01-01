@@ -25,11 +25,11 @@ Use `blood guide effects` for services in [main.blood](../main.blood) and `blood
 
 The client job checks the proposed source tree and all commits introduced by the change. Run `make repo-check REPO_BASE="$(git rev-parse origin/main)"` to compare with a fetched base branch. In a local checkout without a remote, use the full ID of the last reviewed commit. Omit `REPO_BASE` to check only the index.
 
-The default [CI workflow](../.github/workflows/ci.yml) runs on Ubuntu 24.04. The [toolchain step](../.github/actions/setup/action.yml) installs Clang, LLD, the Clang sanitizer runtime, the OpenSSL command for test certificates and pkg-config. Only the `nats.c` benchmark needs OpenSSL development headers (`libssl-dev`). Install those packages with Make, Bash, Git, a C toolchain, Python 3.11.4+, curl, tar, coreutils and [the Go version in the fixture module](../bench/go.mod). On Linux x86-64 and ARM64 the [installer](../tools/install-blood.sh) checks the [0.0.28 compiler archive](https://github.com/anomalyco/blood/releases/tag/v0.0.28) against a pinned SHA-256 before extraction. Point `BLOOD_ARCHIVE` to a local copy for offline installation. The destination must be new.
+The default [CI workflow](../.github/workflows/ci.yml) runs on Ubuntu 24.04. The [toolchain step](../.github/actions/setup/action.yml) installs Clang, LLD, the Clang sanitizer runtime, the OpenSSL command for test certificates and pkg-config. Only the `nats.c` benchmark needs OpenSSL development headers (`libssl-dev`). Install those packages with Make, Bash, Git, a C toolchain, Python 3.11.4+, curl, tar, coreutils and [the Go version in the fixture module](../bench/go.mod). On Linux x86-64 and ARM64 the [installer](../tools/install-blood.sh) checks the [0.0.30 compiler archive](https://github.com/anomalyco/blood/releases/tag/v0.0.30) against a pinned SHA-256 before extraction. Point `BLOOD_ARCHIVE` to a local copy for offline installation. The destination must be new.
 
 ```sh
-tools/install-blood.sh "$HOME/blood-0.0.28"
-export PATH="$HOME/blood-0.0.28:$PATH"
+tools/install-blood.sh "$HOME/blood-0.0.30"
+export PATH="$HOME/blood-0.0.30:$PATH"
 export BLOOD_THREADS=1 BLOOD_NO_VERDICT_CACHE=1
 blood pkg fetch
 blood pkg fetch --offline
@@ -44,13 +44,15 @@ The workflow checks the client and the upstream regression suite in separate job
 
 ### Changing the toolchain
 
-1. Read `blood guide upgrading`. Check the [upstream skill](https://github.com/anomalyco/blood/tree/c3b7430d145ebedb7248e0b92a86780d14c8c211/skills/blood) against the release. For local discovery copy the full release `share/skill/` directory to the ignored `.agents/skills/blood/` with the release's MIT `LICENSE` alongside `SKILL.md`. Refresh `.version`, `std.sig`, `pkg.sig` and examples together. If a reference differs, verify with a compiler test.
+1. Read `blood guide upgrading`. Check the [upstream skill](https://github.com/anomalyco/blood/tree/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/skills/blood) against the release. For local discovery copy the full release `share/skill/` directory to the ignored `.agents/skills/blood/` with the release's MIT `LICENSE` alongside `SKILL.md`. Refresh `.version`, `std.sig`, `pkg.sig` and examples together. If a reference differs, verify with a compiler test.
 2. Compare the [library archive digests](../lib/package.blood) with `pkg/tls/awslc/package.blood` at the pinned compiler revision. Check the MinGW source revision against the Windows archive's `metadata.json` with [the Windows build](windows.md#build-from-linux).
 3. Recheck installer digests, [CI](../.github/workflows/ci.yml), [sanitizer assumptions](#runtime-diagnostics), `make package-check` and `make starter-check`. Repeat the package checks for changes to dependency metadata.
 
 ### Choosing Clang
 
-Blood 0.0.28 [warns about incorrect optimized code](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/compiler/drive_core/toolchain/link_toolchain.blood#L677-L689) with upstream Clang 23.1.0 through 23.1.6. For release builds use the Ubuntu 24.04 toolchain above or [LLVM 23.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.8) with its matching LLD. On Linux, Blood can pick a versioned driver such as `clang-23` even when `clang --version` reports a different compiler. To choose a specific installation, set `BLOOD_CC` to the full path of its Clang driver and put that installation's `bin` first on `PATH`.
+Use Clang 16+ for x86-64. [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) requires Clang 18+ for Linux and macOS ARM64 targets, including cross-builds. Apple Clang 17+ also works on macOS ARM64. Ubuntu 24.04 ships Clang 18.
+
+Blood 0.0.30 [warns about incorrect optimized code](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/compiler/drive_core/toolchain/link_toolchain.blood#L682-L694) with upstream Clang 23.1.0 through 23.1.6. For release builds use the Ubuntu 24.04 toolchain above or [LLVM 23.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.8) with its matching LLD. On Linux, Blood can pick a versioned driver such as `clang-23` even when `clang --version` reports a different compiler. To choose a specific installation, set `BLOOD_CC` to the full path of its Clang driver and put that installation's `bin` first on `PATH`.
 
 ### Windows x64
 
@@ -145,7 +147,7 @@ The [live mutual TLS test](../tests/test_tls.py) checks a server reload, new tru
 
 ## Runtime diagnostics
 
-All three sanitizer targets use the pinned Blood 0.0.28 compiler and standard library. Each target runs native Blood tests, the examples and the live integration tests. They stop on a sanitizer finding. The project supplies no sanitizer exclusions. The precompiled AWS-LC objects have no sanitizer instrumentation. A clean run covers the schedules and inputs exercised in that run.
+All three sanitizer targets use the pinned Blood 0.0.30 compiler and standard library. Each target runs native Blood tests, the examples and the live integration tests. They stop on a sanitizer finding. The project supplies no sanitizer exclusions. The precompiled AWS-LC objects have no sanitizer instrumentation. A clean run covers the schedules and inputs exercised in that run.
 
 | Target | Diagnostic | Additional check |
 | --- | --- | --- |

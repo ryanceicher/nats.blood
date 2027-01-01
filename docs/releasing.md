@@ -59,7 +59,7 @@ Only after `v0.2.0` is available on GitHub, try the following in a fresh directo
 ```sh
 blood new hello
 cd hello
-blood toolchain use 0.0.28
+blood toolchain use 0.0.30
 blood pkg add github:ryanceicher/nats.blood@v0.2.0 --path lib --name nats \
   --allow-ffi --caps Clock,Env,Fs,Net,Random,Scheduler
 blood pkg lock

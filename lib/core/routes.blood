@@ -1,6 +1,6 @@
 namespace nats
 
-// With both address families present keep at most two sockets open. The
+// With both address families present run at most two connection attempts. The
 // first entry in the resolver's answer selects the preferred family. A
 // refusal advances that lane at once. A stalled route never consumes the
 // entire budget for the other addresses.

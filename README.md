@@ -2,7 +2,7 @@
 
 An independent [NATS](https://nats.io) client for Blood. Publish and subscribe, serve requests, or use JetStream for durable delivery, Key Value and Object Store.
 
-**Experimental** · [0.2.0](CHANGELOG.md) · Blood 0.0.28 · Linux x86-64 · [Windows x64](docs/windows.md) · [Apache-2.0](LICENSE)
+**Experimental** · [0.2.0](CHANGELOG.md) · Blood 0.0.30 · Linux x86-64 · [Windows x64](docs/windows.md) · [Apache-2.0](LICENSE)
 
 [Install](#add-the-client-to-an-application) · [Docs](docs/README.md) · [Examples](examples/README.md) · [API reference](docs/api.md) · [Compatibility](docs/parity.md) · [Support](CONTRIBUTING.md#support)
 
@@ -30,16 +30,16 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { nats.Error, std.sys.I
 
 ## Add the client to an application
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang and [C development headers](dependencies.md#for-applications). The library lives in [`lib/`](lib/README.md). Blood fetches a pinned [AWS-LC archive](https://github.com/anomalyco/awslc/releases/tag/v5.19.0-1) for TLS and NKey signing. You can use the library independently of the CLI and Go test tools.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang and [C development headers](dependencies.md#for-applications). The library lives in [`lib/`](lib/README.md). Blood fetches a pinned [AWS-LC archive](https://github.com/anomalyco/awslc/releases/tag/v5.19.0-1) for TLS and NKey signing. You can use the library independently of the CLI and Go test tools.
 
-Upgrading from an earlier build? Read the [0.0.28 trust and offline build changes](docs/README.md#upgrading-from-blood-0027). Applications on [0.0.26](docs/README.md#upgrading-from-blood-0026) or [0.0.21](docs/README.md#upgrading-from-blood-0021) should also check transitive grants and typed listeners.
+See [upgrading to Blood 0.0.30](docs/README.md#upgrading-to-blood-0030) for older checkout pins and the new ARM64 compiler requirements. Applications on 0.0.27 or earlier should also review the [trust and offline build changes](docs/README.md#upgrading-from-blood-0027).
 
 Review the [native code and permissions](lib/README.md). Set `NATS_REPO` to this repository’s Git URL and `NATS_REV` to a full commit ID, or [get both from your local clone](docs/README.md#install-from-a-local-checkout). Outside the client checkout, run
 
 ```sh
 blood new hello
 cd hello
-blood toolchain use 0.0.28
+blood toolchain use 0.0.30
 blood pkg add "$NATS_REPO" --rev "$NATS_REV" --path lib --name nats \
   --allow-ffi --caps Clock,Env,Fs,Net,Random,Scheduler
 blood pkg lock

@@ -27,7 +27,8 @@ First experimental release candidate for `ryanceicher/nats.blood`. Applications 
 
 - Replaced the system OpenSSL dependency with [Blood's pinned AWS-LC archives](docs/README.md#upgrading-from-blood-0027) for TLS and NKey signing. Run `blood pkg fetch` before a frozen build. The Windows build no longer requires vcpkg.
 - Use `std.sys.TlsRoots` for system trust. Move `SSL_CERT_FILE` and `SSL_CERT_DIR` overrides to `ca_file` or `ca_files`. A broker certificate with `CA:TRUE` now fails verification.
-- [Upgraded to Blood 0.0.28](docs/README.md#upgrading-from-blood-0021) for the workspace, CI, package checks and sanitizer runs. Typed JSON and encoded listeners now require `std.Storable` on decoded payloads. Generic callers may need to add the bound. Applications on 0.0.26 should check [transitive grants](docs/README.md#upgrading-from-blood-0026).
+- [Upgraded to Blood 0.0.30](docs/README.md#upgrading-to-blood-0030) for the workspace, CI, package checks and sanitizer runs. Linux and macOS ARM64 builds now require Clang 18+ or Apple Clang 17+.
+- [Typed JSON and encoded listeners](docs/README.md#upgrading-from-blood-0021) now require `std.Storable` on decoded payloads. Generic callers may need to add the bound. Applications on 0.0.26 should check [transitive grants](docs/README.md#upgrading-from-blood-0026).
 - The CLI reports `NotPermitted` separately from `Denied` in JSON I/O errors.
 - Process up to four already buffered replies together for small groups of shared TCP requests. TLS and WebSocket connections keep their existing read limits.
 - Reuse matching delivery lines, write headers directly into the output buffer and reduce allocation in JetStream confirmations. Large plaintext publishes can use vectored writes starting at 64 KiB.
@@ -38,6 +39,7 @@ First experimental release candidate for `ryanceicher/nats.blood`. Applications 
 
 ### Fixed
 
+- The shared publish queue accounts for extra vector capacity before batching so a valid message can still be sent individually under a tight command budget.
 - Read the local Windows endpoint through a pinned Winsock handle and avoid replaying an offline batch after an ambiguous send failure.
 - Limit cleanup of the previous ordered consumer during shared failover. A timeout retiring it is reported by `release_shared_messages`.
 - Preserved lookup errors such as `.Deleted` and `.NotFound` in `SharedObjectStore.get_string`. Only a successfully downloaded object with invalid text produces the UTF-8 error.
@@ -63,4 +65,4 @@ First experimental release candidate for `ryanceicher/nats.blood`. Applications 
 
 ### Known limitations
 
-Blood 0.0.28 is pre-alpha. Linux x86-64 is the primary test platform. [Linux ARM64](docs/testing.md#linux-arm64) and [Windows x64](docs/windows.md) are experimental. Two upstream test ports remain partial because this client always verifies TLS certificates. Review the [compatibility notes](docs/parity.md) and [runtime diagnostics](docs/testing.md#runtime-diagnostics) before adoption.
+Blood 0.0.30 is pre-alpha. Linux x86-64 is the primary test platform. [Linux ARM64](docs/testing.md#linux-arm64) and [Windows x64](docs/windows.md) are experimental. Two upstream test ports remain partial because this client always verifies TLS certificates. Review the [compatibility notes](docs/parity.md) and [runtime diagnostics](docs/testing.md#runtime-diagnostics) before adoption.
